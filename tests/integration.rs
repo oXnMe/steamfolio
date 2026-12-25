@@ -1870,3 +1870,36 @@ fn test_shareable_json_and_markdown_export_sanitize_and_import_roundtrip() {
             .any(|c| c.contains("待分类")));
     }
 }
+
+#[test]
+fn test_updater_semver_changelog_and_bundle_detection() {
+    use steamfolio::updater::{
+        find_macos_app_bundle, is_newer_version, parse_latest_from_changelog, parse_semver,
+        parse_version_from_cargo_toml,
+    };
+
+    assert_eq!(parse_semver("v1.0.1"), Some((1, 0, 1)));
+    assert_eq!(parse_semver("1.2.10-beta.1"), Some((1, 2, 10)));
+    assert!(is_newer_version("1.0.1", "v1.0.2"));
+    assert!(is_newer_version("1.0.2", "v1.0.10"));
+    assert!(!is_newer_version("1.0.10", "v1.0.2"));
+    assert!(!is_newer_version("1.0.1", "v1.0.1"));
+
+    let sample_cl = "# Changelog\n\n## [v1.2.0] - 2026-12-26\n\n### 新增\n- 自动更新功能\n\n## [v1.0.1] - 2026-12-25\n- 旧修复\n";
+    let (ver, notes) = parse_latest_from_changelog(sample_cl).unwrap();
+    assert_eq!(ver, "1.2.0");
+    assert!(notes.contains("自动更新功能"));
+    assert!(!notes.contains("旧修复"));
+
+    let sample_toml = "[package]\nname = \"steamfolio\"\nversion = \"1.2.0\"\n";
+    assert_eq!(parse_version_from_cargo_toml(sample_toml).as_deref(), Some("1.2.0"));
+
+    assert_eq!(
+        find_macos_app_bundle(Path::new("/Applications/SteamFolio.app/Contents/MacOS/steamfolio")),
+        Some(std::path::PathBuf::from("/Applications/SteamFolio.app"))
+    );
+    assert_eq!(
+        find_macos_app_bundle(Path::new("/Users/dev/project/target/release/steamfolio")),
+        None
+    );
+}

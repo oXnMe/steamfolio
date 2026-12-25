@@ -11,5 +11,6 @@ pub mod single_instance;
 pub mod steam_tags;
 pub mod steam_writer;
 pub mod ui;
+pub mod updater;
 pub mod vdf_parser;
 pub mod web;

@@ -23,6 +23,10 @@ use crate::models::{
     SteamAccount,
 };
 use crate::service::SteamCateService;
+use crate::updater::{
+    apply_downloaded_update_and_relaunch, check_for_update, download_update_asset, UpdateInfo,
+    UpdateInstallProgress, CURRENT_VERSION,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
@@ -32,7 +36,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, IconName, Sizable as _, TitleBar, WindowExt as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, IconName, Sizable as _, TitleBar, WindowExt as _};
 use gpui_kit::{
     actions, div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, App,
     ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
@@ -198,8 +202,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use theme::{
     accent_border, accent_color, accent_tint, canvas_bg, deterministic_cover_gradient,
-    dim_pill_tone, hairline, muted_color, ok_color, pill, recessed_well, status_dot, subtle_color,
-    svg_icon, text_bright, text_color, warn_color, PillTone, RADIUS_MD, RADIUS_SM,
+    dim_pill_tone, hairline, muted_color, ok_border, ok_color, ok_tint, pill, recessed_well,
+    status_dot, subtle_color, svg_icon, text_bright, text_color, warn_color, PillTone, RADIUS_MD,
+    RADIUS_SM,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon-64.png");
@@ -582,6 +587,12 @@ pub struct SteamFolioApp {
     pub task_progress: Arc<Mutex<TaskProgress>>,
     pub cancel_flag: Arc<AtomicBool>,
 
+    // Auto-update state (Direct GitHub -> gh-proxy.com -> fastly.jsdelivr.net)
+    pub available_update: Option<UpdateInfo>,
+    pub update_checking: bool,
+    pub update_check_done: bool,
+    pub update_install: Arc<Mutex<UpdateInstallProgress>>,
+
     // Persistent GPUI InputState entities
     pub col_search_input: Entity<InputState>,
     pub game_search_input: Entity<InputState>,
@@ -725,6 +736,10 @@ impl SteamFolioApp {
             rules_status_text: "所有修改自动保存并即时生效".into(),
             task_progress: Arc::new(Mutex::new(TaskProgress::default())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            available_update: None,
+            update_checking: false,
+            update_check_done: false,
+            update_install: Arc::new(Mutex::new(UpdateInstallProgress::default())),
             col_search_input,
             game_search_input,
             steam_path_input,
@@ -741,7 +756,341 @@ impl SteamFolioApp {
         app.spawn_initial_hydration(window, cx);
         app.spawn_steam_status_watcher(window, cx);
         app.spawn_mcp_sync_watcher(window, cx);
+        app.spawn_auto_update_check(false, window, cx);
         app
+    }
+
+    /// Automatic background update check on launch (or manual check from About dialog):
+    /// 1) Direct GitHub API -> 2) gh-proxy.com -> 3) fastly.jsdelivr.net
+    pub fn spawn_auto_update_check(
+        &mut self,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        cx.notify();
+
+        let proxy_url = self.config.proxy_url.clone();
+        let rt = Arc::clone(&self.runtime);
+        let lang = self.ui_lang();
+        cx.spawn_in(window, async move |this, cx| {
+            // Defer silent startup check slightly so frame-1 hydration gets 100% priority
+            if !manual {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let res = check_for_update(CURRENT_VERSION, &proxy_url).await;
+                let _ = tx.send(res);
+            });
+            let result = rx.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.update_checking = false;
+                app.update_check_done = true;
+                match result {
+                    Ok(Ok(Some(info))) => {
+                        app.available_update = Some(info.clone());
+                        if manual {
+                            app.open_update_dialog(window, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        app.available_update = None;
+                        if manual {
+                            window.push_notification(
+                                Notification::success(lang.t(
+                                    "当前已是最新版本",
+                                    "目前已是最新版本",
+                                    "SteamFolio is up to date",
+                                )),
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if manual {
+                            window.push_notification(
+                                Notification::warning(format!(
+                                    "{}: {}",
+                                    lang.t("检查更新失败", "檢查更新失敗", "Update check failed"),
+                                    e
+                                )),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Update confirmation dialog displaying version diff, mirror source, release notes, and
+    /// one-click automatic download + in-place self-replacement.
+    pub fn open_update_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        let lang = self.ui_lang();
+        let entity = cx.entity().clone();
+        let notes = if info.notes.trim().is_empty() {
+            lang.t(
+                "包含最新功能改进与问题修复。",
+                "包含最新功能改進與問題修復。",
+                "Includes the latest improvements and bug fixes.",
+            )
+            .to_string()
+        } else {
+            info.notes.clone()
+        };
+        let release_url = info.release_url.clone();
+        let info_install = info.clone();
+        let installing = self.update_install.lock().unwrap().active;
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let e_dl = entity.clone();
+            let info_dl = info_install.clone();
+            let rel_url = release_url.clone();
+            dialog
+                .title(lang.t("发现新版本", "發現新版本", "Update Available"))
+                .w(px(500.0))
+                .child(
+                    v_flex()
+                        .gap(px(12.0))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(pill(format!("v{}", CURRENT_VERSION), PillTone::Muted))
+                                        .child(div().text_xs().text_color(muted_color()).child("→"))
+                                        .child(pill(info.tag.clone(), PillTone::Ok)),
+                                )
+                                .child(pill(
+                                    format!(
+                                        "{}: {}",
+                                        lang.t("线路", "線路", "Source"),
+                                        info.source.label()
+                                    ),
+                                    PillTone::Accent,
+                                )),
+                        )
+                        .child(
+                            recessed_well()
+                                .p(px(12.0))
+                                .max_h(px(220.0))
+                                .overflow_y_scrollbar()
+                                .text_xs()
+                                .text_color(text_color())
+                                .child(notes.clone()),
+                        )
+                        .child(div().text_xs().text_color(muted_color()).child(lang.t(
+                            "点击下方按钮将自动下载新版本并原地替换当前应用，完成后自动重启。",
+                            "點擊下方按鈕將自動下載新版本並原地替換目前應用程式，完成後自動重啟。",
+                            "Downloading will automatically replace the current app in place and relaunch.",
+                        ))),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("upd-open-rel")
+                                .ghost()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label(lang.t("查看 Release", "檢視 Release", "Release Page"))
+                                .on_click(move |_, _, _| {
+                                    let _ = open::that(&rel_url);
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::new("upd-cancel")
+                                        .secondary()
+                                        .small()
+                                        .label(lang.t("稍后", "稍後", "Later"))
+                                        .on_click(|_, window, cx| {
+                                            window.close_dialog(cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new("upd-install-now")
+                                        .primary()
+                                        .small()
+                                        .disabled(installing)
+                                        .icon(gpui_kit::assets::IconName::HardDriveUpload)
+                                        .label(lang.t(
+                                            "立即下载并更新",
+                                            "立即下載並更新",
+                                            "Download & Update",
+                                        ))
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            e_dl.update(cx, |app, cx| {
+                                                app.start_self_update(info_dl.clone(), window, cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    /// Download the new release binary (Direct / gh-proxy.com auto-fallback), verify it,
+    /// stage atomic in-place self-replacement, and quit cleanly so the new version relaunches.
+    pub fn start_self_update(
+        &mut self,
+        info: UpdateInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let mut st = self.update_install.lock().unwrap();
+            if st.active {
+                return;
+            }
+            *st = UpdateInstallProgress {
+                active: true,
+                downloaded: 0,
+                total: 0,
+                stage: format!("正在连接下载 {}...", info.tag),
+                error: None,
+                ready_to_quit: false,
+            };
+        }
+
+        let prog = Arc::clone(&self.update_install);
+        let data_dir = self.service.data_dir.clone();
+        let proxy_url = self.config.proxy_url.clone();
+        let rt = Arc::clone(&self.runtime);
+        let tag_label = info.tag.clone();
+
+        rt.spawn(async move {
+            let prog_cb = Arc::clone(&prog);
+            let tag_c = tag_label.clone();
+            let dl_res = download_update_asset(&info, &data_dir, &proxy_url, move |dl, tot, src| {
+                let mut p = prog_cb.lock().unwrap();
+                p.downloaded = dl;
+                p.total = tot;
+                if tot > 0 {
+                    p.stage = format!(
+                        "正在通过 {} 下载 {}（{:.1} / {:.1} MB）...",
+                        src,
+                        tag_c,
+                        dl as f64 / 1_048_576.0,
+                        tot as f64 / 1_048_576.0
+                    );
+                } else if dl > 0 {
+                    p.stage = format!(
+                        "正在通过 {} 下载 {}（{:.1} MB）...",
+                        src,
+                        tag_c,
+                        dl as f64 / 1_048_576.0
+                    );
+                } else {
+                    p.stage = format!("正在连接 {} 下载 {}...", src, tag_c);
+                }
+            })
+            .await;
+
+            match dl_res {
+                Ok(staged_path) => {
+                    {
+                        let mut p = prog.lock().unwrap();
+                        p.stage = format!("下载完成，正在准备替换并重启至 {}...", tag_label);
+                    }
+                    let dd = data_dir.clone();
+                    let apply_res = tokio::task::spawn_blocking(move || {
+                        apply_downloaded_update_and_relaunch(&staged_path, &dd)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{}", e)));
+
+                    let mut p = prog.lock().unwrap();
+                    match apply_res {
+                        Ok(()) => {
+                            p.ready_to_quit = true;
+                            p.stage = format!("正在重启到 {}...", tag_label);
+                        }
+                        Err(e) => {
+                            p.active = false;
+                            p.error = Some(e.to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mut p = prog.lock().unwrap();
+                    p.active = false;
+                    p.error = Some(e.to_string());
+                }
+            }
+        });
+
+        let prog_poll = Arc::clone(&self.update_install);
+        let lang = self.ui_lang();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let snap = prog_poll.lock().unwrap().clone();
+                if snap.ready_to_quit {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        window.push_notification(
+                            Notification::success(lang.t(
+                                "新版本已就绪，正在替换并自动重启...",
+                                "新版本已就緒，正在替換並自動重啟...",
+                                "Update ready — replacing and relaunching...",
+                            )),
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    let _ = cx.update(|_, cx| cx.quit());
+                    break;
+                }
+                let done_err = !snap.active;
+                let _ = this.update_in(cx, |_, window, cx| {
+                    if let Some(ref err) = snap.error {
+                        window.push_notification(
+                            Notification::error(format!(
+                                "{}: {}",
+                                lang.t("自动更新失败", "自動更新失敗", "Auto-update failed"),
+                                err
+                            )),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+                if done_err {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.notify();
     }
 
     /// Push-driven zero-polling live sync for HTTP MCP mutations:
@@ -2999,11 +3348,19 @@ impl SteamFolioApp {
             total_cols,
         );
 
+        let entity = cx.entity().clone();
+        let avail_update = self.available_update.clone();
+        let is_checking_upd = self.update_checking;
+        let is_installing_upd = self.update_install.lock().unwrap().active;
+
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let icon = icon.clone();
             let diag_copy = diag_copy.clone();
             let data_dir_str = data_dir_str.clone();
             let steam_path_str = steam_path_str.clone();
+            let e_upd = entity.clone();
+            let e_chk = entity.clone();
+            let avail_update = avail_update.clone();
             dialog
                 .title(lang.t("关于 SteamFolio", "關於 SteamFolio", "About SteamFolio"))
                 .w(px(540.0))
@@ -3093,7 +3450,70 @@ impl SteamFolioApp {
                                                 .child(pill(
                                                     format!("v{}", env!("CARGO_PKG_VERSION")),
                                                     PillTone::Accent,
-                                                )),
+                                                ))
+                                                .child(if let Some(ref upd) = avail_update {
+                                                    let tag_txt = upd.tag.clone();
+                                                    div()
+                                                        .id("about-update-pill")
+                                                        .px(px(8.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(999.0))
+                                                        .cursor_pointer()
+                                                        .bg(ok_tint())
+                                                        .border_1()
+                                                        .border_color(ok_border())
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ok_color())
+                                                        .hover(|s| s.opacity(0.88))
+                                                        .child(if is_installing_upd {
+                                                            lang.t("正在更新...", "正在更新...", "Updating...").to_string()
+                                                        } else {
+                                                            format!(
+                                                                "{} {} · {}",
+                                                                lang.t("发现新版本", "發現新版本", "Update"),
+                                                                tag_txt,
+                                                                lang.t("点击更新", "點擊更新", "Install")
+                                                            )
+                                                        })
+                                                        .on_click(move |_, window, cx| {
+                                                            window.close_dialog(cx);
+                                                            e_upd.update(cx, |app, cx| {
+                                                                app.open_update_dialog(window, cx);
+                                                            });
+                                                        })
+                                                        .into_any_element()
+                                                } else if is_checking_upd {
+                                                    pill(
+                                                        lang.t("检查更新中...", "檢查更新中...", "Checking..."),
+                                                        PillTone::Muted,
+                                                    )
+                                                    .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .id("about-check-upd")
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(999.0))
+                                                        .cursor_pointer()
+                                                        .bg(rgba(0xffffff08))
+                                                        .border_1()
+                                                        .border_color(hairline())
+                                                        .text_xs()
+                                                        .text_color(muted_color())
+                                                        .hover(|s| {
+                                                            s.border_color(accent_border())
+                                                                .text_color(text_bright())
+                                                        })
+                                                        .child(lang.t("检查更新", "檢查更新", "Check Updates"))
+                                                        .on_click(move |_, window, cx| {
+                                                            window.close_dialog(cx);
+                                                            e_chk.update(cx, |app, cx| {
+                                                                app.spawn_auto_update_check(true, window, cx);
+                                                            });
+                                                        })
+                                                        .into_any_element()
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -4135,6 +4555,66 @@ impl SteamFolioApp {
                             })),
                     )
                     .child(div().w(px(1.0)).h(px(11.0)).bg(hairline()))
+                    .when_some(
+                        {
+                            let up = self.update_install.lock().unwrap().clone();
+                            if up.active {
+                                let pct = if up.total > 0 {
+                                    format!(" {:.0}%", (up.downloaded as f64 / up.total as f64) * 100.0)
+                                } else {
+                                    String::new()
+                                };
+                                Some((
+                                    format!("{}{}", lang.t("更新中", "更新中", "Updating"), pct),
+                                    true,
+                                ))
+                            } else {
+                                self.available_update.as_ref().map(|u| {
+                                    (
+                                        format!(
+                                            "{} {}",
+                                            lang.t("新版本", "新版本", "Update"),
+                                            u.tag
+                                        ),
+                                        false,
+                                    )
+                                })
+                            }
+                        },
+                        |el, (badge_label, is_busy_upd)| {
+                            el.child(
+                                h_flex()
+                                    .id("sb-update-badge")
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(7.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .cursor_pointer()
+                                    .bg(ok_tint())
+                                    .border_1()
+                                    .border_color(ok_border())
+                                    .text_color(ok_color())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .hover(|s| s.opacity(0.88))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(lang.t(
+                                            "点击自动下载并替换更新",
+                                            "點擊自動下載並替換更新",
+                                            "Click to download and install update",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .child(status_dot(ok_color()))
+                                    .child(badge_label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !is_busy_upd {
+                                            this.open_update_dialog(window, cx);
+                                        }
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .id("sb-about-btn")
@@ -4156,6 +4636,38 @@ impl SteamFolioApp {
     }
 
     fn render_progress_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let up = self.update_install.lock().unwrap().clone();
+        if up.active {
+            let pct = if up.total > 0 {
+                ((up.downloaded as f32 / up.total as f32) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            return Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(16.0))
+                    .py(px(9.0))
+                    .bg(ok_tint())
+                    .border_b_1()
+                    .border_color(ok_border())
+                    .child(status_dot(ok_color()))
+                    .child(div().text_sm().text_color(text_bright()).child(up.stage))
+                    .when(up.total > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ok_color())
+                                .child(format!("{:.0}%", pct)),
+                        )
+                        .child(div().flex_1().child(Progress::new("live-update-progress").value(pct)))
+                    }),
+            );
+        }
+
         let tp = self.task_progress.lock().unwrap().clone();
         if !tp.running {
             return None;

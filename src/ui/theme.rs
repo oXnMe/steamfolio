@@ -95,6 +95,12 @@ pub fn accent_hover_tint() -> Hsla {
 pub fn accent_border() -> Hsla {
     rgba(0x6090ff5c).into()
 }
+pub fn ok_tint() -> Hsla {
+    rgba(0x34c78e22).into()
+}
+pub fn ok_border() -> Hsla {
+    rgba(0x34c78e5c).into()
+}
 pub fn danger_hover_tint() -> Hsla {
     rgba(0xea646436).into()
 }
