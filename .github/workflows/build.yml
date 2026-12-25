@@ -184,14 +184,42 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout (for CHANGELOG.md)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Extract Release Notes from CHANGELOG.md
+        id: notes
+        run: |
+          bash scripts/extract_changelog.sh "${GITHUB_REF_NAME}" release-notes.md
+          if [ -s release-notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            echo "=== Extracted Release Notes ==="
+            cat release-notes.md
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (from CHANGELOG.md)
+        if: steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v3
         with:
+          name: "SteamFolio ${{ github.ref_name }}"
+          body_path: release-notes.md
+          files: release-artifacts/*
+          generate_release_notes: false
+
+      - name: Create GitHub Release (auto-generated fallback)
+        if: steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          name: "SteamFolio ${{ github.ref_name }}"
           files: release-artifacts/*
           generate_release_notes: true

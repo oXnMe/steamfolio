@@ -653,12 +653,14 @@ impl SteamFolioApp {
         subs.push(cx.subscribe(&col_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.rebuild_filtered_collections(cx);
+                this.reset_col_scroll();
                 cx.notify();
             }
         }));
         subs.push(cx.subscribe(&game_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.rebuild_filtered_games(cx);
+                this.reset_game_scroll();
                 cx.notify();
             }
         }));
@@ -1419,6 +1421,22 @@ impl SteamFolioApp {
 
         self.rebuild_filtered_collections(cx);
         self.rebuild_filtered_games(cx);
+    }
+
+    pub fn reset_game_scroll(&self) {
+        let mut state = self.game_scroll.0.borrow_mut();
+        state
+            .base_handle
+            .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+        state.deferred_scroll_to_item = None;
+    }
+
+    pub fn reset_col_scroll(&self) {
+        let mut state = self.col_scroll.0.borrow_mut();
+        state
+            .base_handle
+            .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+        state.deferred_scroll_to_item = None;
     }
 
     pub fn rebuild_filtered_collections(&mut self, cx: &App) {
@@ -3335,6 +3353,7 @@ impl SteamFolioApp {
                                                     this.selected_collection = Some(cname.clone());
                                                     this.switch_tab(ActiveTab::Library, cx);
                                                     this.rebuild_filtered_games(cx);
+                                                    this.reset_game_scroll();
                                                     cx.notify();
                                                 }
                                                 CmdAction::InspectGame(aid) => {

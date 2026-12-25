@@ -332,6 +332,7 @@ impl SteamFolioApp {
                                                 e.update(cx, |this, cx| {
                                                     this.selected_collection = None;
                                                     this.rebuild_filtered_games(cx);
+                                                    this.reset_game_scroll();
                                                     cx.notify();
                                                 });
                                             })
@@ -575,6 +576,7 @@ impl SteamFolioApp {
                                             e_click.update(cx, |this, cx| {
                                                 this.selected_collection = Some(cname_click.clone());
                                                 this.rebuild_filtered_games(cx);
+                                                this.reset_game_scroll();
                                                 cx.notify();
                                             });
                                         })
@@ -1067,6 +1069,7 @@ impl SteamFolioApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.game_filter = flt;
                                         this.rebuild_filtered_games(cx);
+                                        this.reset_game_scroll();
                                         cx.notify();
                                     }))
                             })),
@@ -1091,6 +1094,7 @@ impl SteamFolioApp {
                                             this.game_search_input
                                                 .update(cx, |s, cx| s.set_value("", window, cx));
                                             this.rebuild_filtered_games(cx);
+                                            this.reset_game_scroll();
                                             cx.notify();
                                         })),
                                 )
