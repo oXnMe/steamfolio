@@ -196,7 +196,11 @@ impl SteamFolioApp {
                         div()
                             .text_xs()
                             .text_color(muted_color())
-                            .child("本地已发现账号（点击切换后重新扫描即可）"),
+                            .child(lang.t(
+                                "本地已发现账号（点击切换后重新扫描即可）",
+                                "本機已發現帳號（點擊切換後重新掃描即可）",
+                                "Detected local Steam accounts (click to switch, then re-scan)",
+                            )),
                     )
                     .child(if self.snapshot_loading && self.accounts.is_empty() {
                         v_flex()
@@ -208,7 +212,11 @@ impl SteamFolioApp {
                             .p(px(16.0))
                             .text_xs()
                             .text_color(muted_color())
-                            .child("未检测到本地 Steam 账号，请点击右上角「修改路径」检查 Steam 安装目录。")
+                            .child(lang.t(
+                                "未检测到本地 Steam 账号，请点击右上角「修改路径」检查 Steam 安装目录。",
+                                "未偵測到本機 Steam 帳號，請點擊右上角「修改路徑」檢查 Steam 安裝目錄。",
+                                "No local Steam accounts detected. Click Path above to verify your Steam folder.",
+                            ))
                             .into_any_element()
                     } else {
                         v_flex()
@@ -223,7 +231,11 @@ impl SteamFolioApp {
                                 } else if !acc.account_name.is_empty() {
                                     acc.account_name.clone()
                                 } else {
-                                    format!("账号 {}", acc.account_id)
+                                    format!(
+                                        "{} {}",
+                                        lang.t("账号", "帳號", "Account"),
+                                        acc.account_id
+                                    )
                                 };
                                 let initial = persona
                                     .chars()
@@ -306,7 +318,10 @@ impl SteamFolioApp {
                                                             .child(persona),
                                                     )
                                                     .when(acc.most_recent, |el| {
-                                                        el.child(pill("最近登录", PillTone::Ok))
+                                                        el.child(pill(
+                                                            lang.t("最近登录", "最近登入", "Recent"),
+                                                            PillTone::Ok,
+                                                        ))
                                                     }),
                                             )
                                             .child(
@@ -557,15 +572,17 @@ impl SteamFolioApp {
                         self.cache_summary.clone(),
                     ))
                     .child(
-                        Button::new("btn-clear-cache")
-                            .ghost()
-                            .small()
-                            .disabled(is_busy_right)
-                            .icon(IconName::Delete)
-                            .label(lang.t("清理缓存", "清理快取", "Clear Cache"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_clear_cache_dialog(window, cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-clear-cache")
+                                .ghost()
+                                .small()
+                                .disabled(is_busy_right)
+                                .icon(IconName::Delete)
+                                .label(lang.t("清理缓存", "清理快取", "Clear Cache"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_clear_cache_dialog(window, cx);
+                                })),
+                        ),
                     ),
             )
             .child(if self.snapshot_loading {
@@ -590,7 +607,7 @@ impl SteamFolioApp {
                             .child(kpi_tile(
                                 self.stats.total.to_string(),
                                 lang.t("库项目总计", "庫項目總計", "Total Items"),
-                                accent_color(),
+                                text_bright(),
                             ))
                             .child(kpi_tile(
                                 self.stats.visible_games.to_string(),
@@ -600,21 +617,34 @@ impl SteamFolioApp {
                             .child(kpi_tile(
                                 self.stats.collections_count.to_string(),
                                 lang.t("生成分类数", "產生分類數", "Collections"),
-                                purple_color(),
+                                accent_color(),
                             ))
                             .child(kpi_tile(
                                 self.stats.installed.to_string(),
                                 lang.t("本地已安装", "本機已安裝", "Installed"),
-                                text_bright(),
+                                rgb(0x38bdf8).into(),
                             )),
                     )
-                    .child(composition_bar(&[
-                        (lang.t("可见游戏", "可見遊戲", "Games"), self.stats.visible_games, ok_color()),
-                        (lang.t("已隐藏", "已隱藏", "Hidden"), self.stats.hidden, subtle_color()),
-                        (lang.t("原声音轨", "原聲音軌", "OST"), self.stats.soundtracks, purple_color()),
-                        (lang.t("软件/工具", "軟體/工具", "Tools"), self.stats.software_tools, accent_color()),
-                        (lang.t("已下架", "已下架", "Delisted"), self.stats.delisted, warn_color()),
-                    ]))
+                    .child({
+                        let comp_segments = [
+                            (lang.t("可见游戏", "可見遊戲", "Games"), self.stats.visible_games, ok_color()),
+                            (lang.t("已隐藏", "已隱藏", "Hidden"), self.stats.hidden, subtle_color()),
+                            (lang.t("原声音轨", "原聲音軌", "OST"), self.stats.soundtracks, purple_color()),
+                            (lang.t("软件/工具", "軟體/工具", "Tools"), self.stats.software_tools, rgb(0xe879a8).into()),
+                            (lang.t("已下架", "已下架", "Delisted"), self.stats.delisted, warn_color()),
+                        ];
+                        let seg_total: usize = comp_segments.iter().map(|(_, n, _)| *n).sum();
+                        let total_str = match lang {
+                            crate::i18n::UiLang::ZhCn => format!("共 {} 项", seg_total),
+                            crate::i18n::UiLang::ZhTw => format!("共 {} 項", seg_total),
+                            crate::i18n::UiLang::En => format!("{} total", seg_total),
+                        };
+                        composition_bar(
+                            lang.t("库结构构成分布", "庫結構組成分布", "Library Composition"),
+                            total_str,
+                            &comp_segments,
+                        )
+                    })
                     .into_any_element()
             })
             .child(
@@ -642,30 +672,38 @@ impl SteamFolioApp {
                         .child(
                             h_flex()
                                 .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(svg_icon(IconName::CircleCheck, 16.0, ok_color()))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(svg_icon(IconName::CircleCheck, 16.0, ok_color())),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(rgb(0xd1fae5))
                                         .child(lang.t(
                                             "扫描就绪，可进入「预览与整理」查看 Steam 侧边栏排序与游戏详情。",
                                             "掃描就緒，可進入「預覽與整理」檢視 Steam 側邊欄排序與遊戲詳情。",
-                                            "Ready — open Preview & Organize to inspect your Steam sidebar & game details.",
+                                            "Ready — inspect sidebar sorting & game details in Preview.",
                                         )),
                                 ),
                         )
                         .child(
-                            Button::new("btn-scan-next")
-                                .primary()
-                                .small()
-                                .icon(IconName::ArrowRight)
-                                .label(lang.t("预览与整理", "預覽與整理", "Preview & Organize"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.switch_tab(ActiveTab::Library, cx);
-                                })),
+                            div().flex_shrink_0().child(
+                                Button::new("btn-scan-next")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ArrowRight)
+                                    .label(lang.t("预览与整理", "預覽與整理", "Open Preview"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.switch_tab(ActiveTab::Library, cx);
+                                    })),
+                            ),
                         ),
                 )
             });

@@ -26,7 +26,7 @@ impl SteamFolioApp {
         let diff_list = if let Some(ref err) = self.diff.error {
             empty_box(err.clone()).into_any_element()
         } else if self.diff.items.is_empty() {
-            empty_box("暂无变更项").into_any_element()
+            empty_box(lang.t("暂无变更项", "暫無變更項", "No pending changes")).into_any_element()
         } else {
             let count = self.diff.items.len();
             let e = entity.clone();
@@ -38,17 +38,18 @@ impl SteamFolioApp {
                 .child(
                     uniform_list("diff-vlist", count, move |range, _, cx| {
                         let app = e.read(cx);
+                        let row_lang = app.ui_lang();
                         let mut out = Vec::with_capacity(range.len());
                         for idx in range {
                             let Some(item) = app.diff.items.get(idx) else {
                                 continue;
                             };
                             let (badge_txt, tone) = match item.action.as_str() {
-                                "create" => ("新增", PillTone::Ok),
-                                "update" => ("更新", PillTone::Accent),
-                                "delete" => ("移除", PillTone::Danger),
-                                "preserve_manual" => ("保留手动", PillTone::Warn),
-                                _ => ("无变化", PillTone::Muted),
+                                "create" => (row_lang.t("新增", "新增", "Create"), PillTone::Ok),
+                                "update" => (row_lang.t("更新", "更新", "Update"), PillTone::Accent),
+                                "delete" => (row_lang.t("移除", "移除", "Remove"), PillTone::Danger),
+                                "preserve_manual" => (row_lang.t("保留手动", "保留手動", "Manual"), PillTone::Warn),
+                                _ => (row_lang.t("无变化", "無變化", "Same"), PillTone::Muted),
                             };
                             out.push(
                                 h_flex()
@@ -60,7 +61,7 @@ impl SteamFolioApp {
                                     .border_b_1()
                                     .border_color(hairline())
                                     .hover(|s| s.bg(rgba(0xffffff05)))
-                                    .child(div().w(px(76.0)).child(pill(badge_txt, tone)))
+                                    .child(div().w(px(82.0)).flex_shrink_0().child(pill(badge_txt, tone)))
                                     .child(
                                         div()
                                             .flex_1()
@@ -72,7 +73,9 @@ impl SteamFolioApp {
                                     )
                                     .child(
                                         div()
-                                            .w(px(160.0))
+                                            .w(px(150.0))
+                                            .flex_shrink_0()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(muted_color())
                                             .child(item.detail.clone()),
@@ -105,30 +108,44 @@ impl SteamFolioApp {
                         lang.t(
                             "核对即将写入 Steam 的全部收藏夹变更，原有手动分类默认 100% 保护",
                             "核對即將寫入 Steam 的全部收藏夾變更，原有手動分類預設 100% 保護",
-                            "Review all Steam collection changes before writing; manual collections are preserved by default",
+                            "Review Steam collection changes before writing; manual collections stay intact",
                         ),
                     ))
                     .child(
-                        Button::new("btn-refresh-diff")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label(lang.t("重新计算", "重新計算", "Recalculate"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_env();
-                                this.refresh_diff();
-                                cx.notify();
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-refresh-diff")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label(lang.t("重新计算", "重新計算", "Recalculate"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_env();
+                                    this.refresh_diff();
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(pill(format!("新增 {}", self.diff.create), PillTone::Ok))
-                    .child(pill(format!("更新 {}", self.diff.update), PillTone::Accent))
-                    .child(pill(format!("清理旧自动 {}", self.diff.delete), PillTone::Danger))
-                    .child(pill(format!("保留手动 {}", self.diff.preserve_manual), PillTone::Warn)),
+                    .child(pill(
+                        format!("{} {}", lang.t("新增", "新增", "Create"), self.diff.create),
+                        PillTone::Ok,
+                    ))
+                    .child(pill(
+                        format!("{} {}", lang.t("更新", "更新", "Update"), self.diff.update),
+                        PillTone::Accent,
+                    ))
+                    .child(pill(
+                        format!("{} {}", lang.t("清理旧自动", "清理舊自動", "Remove Auto"), self.diff.delete),
+                        PillTone::Danger,
+                    ))
+                    .child(pill(
+                        format!("{} {}", lang.t("保留手动", "保留手動", "Preserve Manual"), self.diff.preserve_manual),
+                        PillTone::Warn,
+                    )),
             )
             .child(
                 v_flex()
@@ -151,9 +168,9 @@ impl SteamFolioApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(muted_color())
-                            .child(div().w(px(76.0)).child("动作"))
-                            .child(div().flex_1().child("收藏夹名称"))
-                            .child(div().w(px(160.0)).child("变更详情")),
+                            .child(div().w(px(82.0)).flex_shrink_0().child(lang.t("动作", "動作", "Action")))
+                            .child(div().flex_1().min_w_0().child(lang.t("收藏夹名称", "收藏夾名稱", "Collection Name")))
+                            .child(div().w(px(150.0)).flex_shrink_0().child(lang.t("变更详情", "變更詳情", "Details"))),
                     )
                     .child(diff_list),
             )
@@ -168,9 +185,14 @@ impl SteamFolioApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(text_color())
-                                    .child("强制写入（忽略 Steam 正在运行的检查，不推荐）"),
+                                    .child(lang.t(
+                                        "强制写入（忽略 Steam 正在运行的检查，不推荐）",
+                                        "強制寫入（忽略 Steam 正在執行的檢查，不建議）",
+                                        "Force write (bypass running Steam check — not recommended)",
+                                    )),
                             )
                             .child(
                                 Switch::new("sw-force-write")
@@ -190,9 +212,14 @@ impl SteamFolioApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(text_color())
-                                    .child("同时清空原有的非本工具手动分类（默认关闭，保护手动分类）"),
+                                    .child(lang.t(
+                                        "同时清空原有的非本工具手动分类（默认关闭，保护手动分类）",
+                                        "同時清空原有的非本工具手動分類（預設關閉，保護手動分類）",
+                                        "Also clear existing manual collections (off by default to protect manual folders)",
+                                    )),
                             )
                             .child(
                                 Switch::new("sw-replace-manual")
@@ -339,10 +366,11 @@ impl SteamFolioApp {
                                                     .and_then(|v| v.as_str())
                                                     .unwrap_or("");
                                                 window.push_notification(
-                                                    Notification::success(format!(
-                                                        "写入成功！已备份 {}，重新打开 Steam 即可生效。",
-                                                        bid
-                                                    )),
+                                                    Notification::success(match app.ui_lang() {
+                                                        crate::i18n::UiLang::ZhCn => format!("写入成功！已备份 {}，重新打开 Steam 即可生效。", bid),
+                                                        crate::i18n::UiLang::ZhTw => format!("寫入成功！已備份 {}，重新開啟 Steam 即可生效。", bid),
+                                                        crate::i18n::UiLang::En => format!("Applied! Backed up as {} — relaunch Steam to see changes.", bid),
+                                                    }),
                                                     cx,
                                                 );
                                                 app.refresh_diff();
@@ -436,7 +464,11 @@ impl SteamFolioApp {
                                                     Ok(_) => {
                                                         window.push_notification(
                                                             Notification::success(
-                                                                "已清理全部自动分类（已自动备份）",
+                                                                app.ui_lang().t(
+                                                                    "已清理全部自动分类（已自动备份）",
+                                                                    "已清理全部自動分類（已自動備份）",
+                                                                    "Cleared all auto collections (backup created)",
+                                                                ),
                                                             ),
                                                             cx,
                                                         );
@@ -487,7 +519,7 @@ impl SteamFolioApp {
                                     .ghost()
                                     .small()
                                     .icon(IconName::FolderOpen)
-                                    .label(lang.t("备份目录", "備份目錄", "Backup Folder"))
+                                    .label(lang.t("备份目录", "備份目錄", "Folder"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let dir = this.service.current_user_backup_dir();
                                         let _ = open::that(&dir);
@@ -506,7 +538,7 @@ impl SteamFolioApp {
                                     .ghost()
                                     .small()
                                     .icon(IconName::RefreshCw)
-                                    .label("刷新")
+                                    .label(lang.t("刷新", "重新整理", "Refresh"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_backups();
                                         cx.notify();
@@ -515,7 +547,12 @@ impl SteamFolioApp {
                     ),
             )
             .child(if self.backups.is_empty() {
-                empty_box("暂无历史备份（首次写入 Steam 时会自动创建）").into_any_element()
+                empty_box(lang.t(
+                    "暂无历史备份（首次写入 Steam 时会自动创建）",
+                    "暫無歷史備份（首次寫入 Steam 時會自動建立）",
+                    "No backups yet (created automatically before first write)",
+                ))
+                .into_any_element()
             } else {
                 v_flex()
                     .flex_1()
@@ -614,10 +651,11 @@ impl SteamFolioApp {
                                                         {
                                                             Ok(_) => {
                                                                 window.push_notification(
-                                                                    Notification::success(format!(
-                                                                        "已成功回滚至 {}！重启 Steam 生效。",
-                                                                        id_c
-                                                                    )),
+                                                                    Notification::success(match app.ui_lang() {
+                                                                        crate::i18n::UiLang::ZhCn => format!("已成功回滚至 {}！重启 Steam 生效。", id_c),
+                                                                        crate::i18n::UiLang::ZhTw => format!("已成功還原至 {}！重啟 Steam 生效。", id_c),
+                                                                        crate::i18n::UiLang::En => format!("Rolled back to {}! Relaunch Steam to apply.", id_c),
+                                                                    }),
                                                                     cx,
                                                                 );
                                                                 app.refresh_diff();
@@ -713,16 +751,25 @@ impl SteamFolioApp {
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .child("当前尚未扫描游戏库，请先前往「扫描库」读取游戏后再写入 Steam。")
+                        .gap(px(8.0))
                         .child(
-                            Button::new("apply-goto-scan")
-                                .primary()
-                                .xsmall()
-                                .icon(IconName::ArrowLeft)
-                                .label("前往扫描库")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.switch_tab(ActiveTab::Scan, cx);
-                                })),
+                            div().flex_1().min_w_0().child(lang.t(
+                                "当前尚未扫描游戏库，请先前往「扫描库」读取游戏后再写入 Steam。",
+                                "目前尚未掃描遊戲庫，請先前往「掃描庫」讀取遊戲後再寫入 Steam。",
+                                "No library scanned yet — scan your Steam library before writing.",
+                            )),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new("apply-goto-scan")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::ArrowLeft)
+                                    .label(lang.t("前往扫描库", "前往掃描庫", "Go to Scan"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.switch_tab(ActiveTab::Scan, cx);
+                                    })),
+                            ),
                         ),
                 ))
             })

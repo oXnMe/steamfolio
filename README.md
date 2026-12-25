@@ -20,12 +20,12 @@
 
 ## 功能概览
 
-- **多来源读取完整游戏库**：融合本地 Steam 文件（`appinfo.vdf` 与 v42 分片缓存、`packageinfo.vdf`、`localconfig.vdf`、`libraryfolders.vdf`、`appmanifest_*.acf`、`cloud-storage-namespace-1.json`、`shortcuts.vdf`）以及 Steam Web API 与公开社区列表，完整识别已安装、已隐藏、已下架、家庭共享与非 Steam 项目；支持自动检测与手动浏览选择 Steam 目录。
-- **多维度自动分类与归类可解释**：按游玩状态、题材、联机模式、特性、好评率、系列 IP 与年份等维度自动整理游戏库；点击任意游戏可在右侧抽屉查看每条分类的判定依据，并支持单条排除、自定义置顶、分类合并与规则微调。
-- **外部元数据补全与多语言素材**：默认集成免密钥的 Wikidata 与 PCGamingWiki 补充系列与题材信息，亦可选配置 IGDB；界面支持简体中文、繁體中文与 English，游戏封面（`small_capsule`）与详情横幅（`header_image`）跟随所选语言优先加载并自动回退，并支持按需清理缓存重新拉取。
-- **与 Steam 客户端一致的侧边栏排序**：内置 5 套命名排序风格（`智能分层`、`纯净 Emoji`、`序号严格分组`、`自动分类沉底`、`简洁括号`），支持调整维度顺序与组内进度编号，排序规则参考 [Keylol 实测研究](https://keylol.com/t1047959-1-1)，应用内预览顺序与 Steam 侧边栏保持一致。
-- **安全写回与备份管理**：仅托管带有 `scate-` 前缀的自动分类，默认保护用户原有手动收藏夹；实时监测 Steam 客户端运行状态，写入前提供 Dry-Run Diff 预览、自动备份与原子写入，支持查看备份目录、回滚与删除历史备份，并通过单实例锁避免多开并发写入。
-- **内置 MCP Server**：支持 Stdio 与 Streamable HTTP 两种模式，提供 9 个工具供兼容 MCP 的客户端查询游戏库、整理待分类或碎片系列、调整规则、预览变更并写回 Steam。
+- **多来源读取完整游戏库与增量追踪**：融合本地 Steam 文件（`appinfo.vdf` 与 v42 分片缓存、`packageinfo.vdf`、`localconfig.vdf`、`libraryfolders.vdf`、`appmanifest_*.acf`、`cloud-storage-namespace-1.json`、`shortcuts.vdf`）以及 Steam Web API 与公开社区列表，完整识别已安装、已隐藏、已下架、家庭共享与非 Steam 项目；每次重新扫描自动对比上次快照标记「本次新增」游戏，支持自动检测与手动浏览选择 Steam 目录。
+- **多维度自动分类、可解释与分类体检**：按游玩状态、题材、联机模式、特性、好评率、系列 IP 与年份等维度自动整理游戏库；点击任意游戏可在右侧抽屉查看每条分类的判定依据，并支持单条排除、自定义置顶、分类合并与规则微调；内置「分类体检」量化检查同维度 Jaccard 重叠度、碎片分类与臃肿项，支持高重叠分类一键合并与碎片一键定位。
+- **外部元数据补全与多语言素材**：默认集成免密钥的 Wikidata、PCGamingWiki 以及 SteamCMD PICS 归档兜底（补全已下架/缺标签游戏）与动态 `populartags` 标签映射，亦可选配置 IGDB；界面支持简体中文、繁體中文与 English，游戏封面（`small_capsule`）与详情横幅（`header_image`）跟随所选语言优先加载并自动回退，支持按需清理缓存重新拉取。
+- **与 Steam 客户端一致的侧边栏排序**：内置 5 套命名排序风格（`智能分层`、`纯净 Emoji`、`序号严格分组`、`自动分类沉底`、`简洁括号`），支持调整维度顺序、跳过未启用维度连续编号与组内进度编号，排序规则参考 [Keylol 实测研究](https://keylol.com/t1047959-1-1)，应用内预览顺序与 Steam 侧边栏保持一致。
+- **分类方案分享、安全写回与备份管理**：支持自选保存目录导出精简 JSON / Markdown 分类方案并导入他人分享的文件（按自有 AppID 比对归类，未匹配自动归入待分类）；仅托管带有 `scate-` 前缀的自动分类，默认 100% 保护原有手动收藏夹与原生动态收藏夹（`filterSpec`）；零子进程实时监测 Steam 运行状态与活跃会话，写入前提供 Dry-Run Diff 预览、写前结构校验、自动备份与原子写入，支持回滚与删除历史备份，并通过单实例锁避免多开并发写入。
+- **内置 10 工具 MCP Server 与应用内自动更新**：支持 Stdio 与 Streamable HTTP 双模式并在应用打开时自动实时同步界面，提供 10 个工具供兼容 MCP 的 Agent 查询游戏库（含 `newly_added` 筛选）、执行分类质量体检、整理待分类或碎片系列、调整规则并通过 `plan_hash` 防漂移安全写回 Steam；应用启动后台自动检查更新（GitHub 免限流直连 → `gh-proxy.com` → `fastly.jsdelivr.net`），支持一键下载并原地替换重启。
 
 ## 安装与使用
 
@@ -71,7 +71,7 @@
   }
   ```
 
-内置工具：`get_library_summary`、`scan_library`、`query_games`、`list_collections`、`batch_enrich_games`、`manage_collections`、`update_categorization_config`、`preview_steam_diff`、`apply_to_steam`。
+内置工具：`get_library_summary`、`scan_library`、`query_games`、`list_collections`、`batch_enrich_games`、`manage_collections`、`update_categorization_config`、`audit_collection_quality`、`preview_steam_diff`、`apply_to_steam`。
 
 ## 从源码构建
 

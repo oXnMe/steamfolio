@@ -370,6 +370,9 @@ impl SteamFolioApp {
                                 let cname_rename = cname.clone();
                                 let cname_ignore = cname.clone();
 
+                                let col_lang = app.ui_lang();
+                                let ren_tip = col_lang.t("重命名此分类", "重新命名此分類", "Rename collection");
+                                let ign_tip = col_lang.t("屏蔽此分类", "隱藏此分類", "Hide collection");
                                 let row = if merge_mode {
                                     h_flex()
                                         .id(("col-merge-row", idx))
@@ -510,8 +513,8 @@ impl SteamFolioApp {
                                                                 .p(px(3.0))
                                                                 .rounded(RADIUS_SM)
                                                                 .hover(|s| s.bg(accent_hover_tint()))
-                                                                .tooltip(|window, cx| {
-                                                                    Tooltip::new("重命名此分类")
+                                                                .tooltip(move |window, cx| {
+                                                                    Tooltip::new(ren_tip)
                                                                         .build(window, cx)
                                                                 })
                                                                 .child(svg_icon(
@@ -537,8 +540,8 @@ impl SteamFolioApp {
                                                                 .p(px(3.0))
                                                                 .rounded(RADIUS_SM)
                                                                 .hover(|s| s.bg(danger_hover_tint()))
-                                                                .tooltip(|window, cx| {
-                                                                    Tooltip::new("屏蔽此分类")
+                                                                .tooltip(move |window, cx| {
+                                                                    Tooltip::new(ign_tip)
                                                                         .build(window, cx)
                                                                 })
                                                                 .child(svg_icon(
@@ -561,12 +564,14 @@ impl SteamFolioApp {
                                                                         {
                                                                             this.selected_collection = None;
                                                                         }
+                                                                        let ign_msg = match this.ui_lang() {
+                                                                            crate::i18n::UiLang::ZhCn => format!("已屏蔽分类「{}」（可在分类规则中撤销）", cname_ignore),
+                                                                            crate::i18n::UiLang::ZhTw => format!("已隱藏分類「{}」（可在分類規則中復原）", cname_ignore),
+                                                                            crate::i18n::UiLang::En => format!("Hidden collection \"{}\" (undo in Rules)", cname_ignore),
+                                                                        };
                                                                         this.apply_config_patch(
                                                                             json!({"ignored_collections": ignored}),
-                                                                            Some(&format!(
-                                                                                "已屏蔽分类「{}」（可在分类规则中撤销）",
-                                                                                cname_ignore
-                                                                            )),
+                                                                            Some(&ign_msg),
                                                                             window,
                                                                             cx,
                                                                         );
@@ -673,7 +678,11 @@ impl SteamFolioApp {
                             div()
                                 .text_xs()
                                 .text_color(text_bright())
-                                .child(format!("已勾选 {} 个分类（按 Esc 退出）", n)),
+                                .child(match lang {
+                                    crate::i18n::UiLang::ZhCn => format!("已勾选 {} 个分类（按 Esc 退出）", n),
+                                    crate::i18n::UiLang::ZhTw => format!("已勾選 {} 個分類（按 Esc 退出）", n),
+                                    crate::i18n::UiLang::En => format!("{} selected (press Esc to cancel)", n),
+                                }),
                         )
                         .child(
                             h_flex()
@@ -682,14 +691,18 @@ impl SteamFolioApp {
                                     Button::new("btn-merge-go")
                                         .primary()
                                         .xsmall()
-                                        .label("合并为一个")
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .label(lang.t("合并为一个", "合併為一個", "Merge Selected"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             let list: Vec<String> =
                                                 this.merge_selected.iter().cloned().collect();
                                             if list.len() < 2 {
                                                 window.push_notification(
                                                     gpui_kit::component::notification::Notification::warning(
-                                                        "请至少勾选 2 个需要合并的分类",
+                                                        lang.t(
+                                                            "请至少勾选 2 个需要合并的分类",
+                                                            "請至少勾選 2 個需要合併的分類",
+                                                            "Select at least 2 collections to merge",
+                                                        ),
                                                     ),
                                                     cx,
                                                 );
@@ -704,7 +717,7 @@ impl SteamFolioApp {
                                     Button::new("btn-merge-cancel")
                                         .ghost()
                                         .xsmall()
-                                        .label("取消")
+                                        .label(lang.t("取消", "取消", "Cancel"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.merge_mode = false;
                                             this.merge_selected.clear();

@@ -106,6 +106,7 @@ impl SteamFolioApp {
                         h_flex()
                             .items_center()
                             .gap(px(10.0))
+                            .flex_shrink_0()
                             .child(pill(self.rules_status_text.clone(), PillTone::Ok))
                             .child(
                                 Button::new("rules-back-lib")
@@ -157,11 +158,20 @@ impl SteamFolioApp {
                 let (title, desc) = dim_meta_i18n(key, lang);
                 let cnt = counts_by_dim.get(key.as_str()).copied().unwrap_or(0);
                 let enabled = *self.config.dimensions.get(key).unwrap_or(&true);
-                let slot = crate::categorizer::format_dimension_slot_badge(
+                let slot_raw = crate::categorizer::format_dimension_slot_badge(
                     key,
                     active_style,
                     &enabled_order,
                 );
+                let slot = match lang {
+                    crate::i18n::UiLang::ZhCn => slot_raw,
+                    crate::i18n::UiLang::ZhTw => slot_raw
+                        .replace("置顶", "置頂")
+                        .replace("沉底", "沉底"),
+                    crate::i18n::UiLang::En => slot_raw
+                        .replace("#置顶", "#Pin")
+                        .replace("~沉底", "~Sink"),
+                };
                 let key_chk = key.clone();
                 let order_up = order.clone();
                 let order_dn = order.clone();
@@ -228,7 +238,15 @@ impl SteamFolioApp {
                         h_flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(pill(format!("{} 个分类", cnt), PillTone::Muted))
+                            .flex_shrink_0()
+                            .child(pill(
+                                match lang {
+                                    crate::i18n::UiLang::ZhCn => format!("{} 个分类", cnt),
+                                    crate::i18n::UiLang::ZhTw => format!("{} 個分類", cnt),
+                                    crate::i18n::UiLang::En => format!("{} cols", cnt),
+                                },
+                                PillTone::Muted,
+                            ))
                             .child(
                                 Button::new(("dim-up", idx))
                                     .ghost()
@@ -281,23 +299,37 @@ impl SteamFolioApp {
                     .gap(px(8.0))
                     .child(section_header(
                         IconName::SortAscending,
-                        "分类维度开关与 Steam 侧边栏排序",
-                        "切换开关或点击上下箭头决定它们在 Steam 侧边栏的顺序",
+                        lang.t(
+                            "分类维度开关与 Steam 侧边栏排序",
+                            "分類維度開關與 Steam 側邊欄排序",
+                            "Dimensions & Steam Sidebar Order",
+                        ),
+                        lang.t(
+                            "切换开关或点击上下箭头决定它们在 Steam 侧边栏的顺序",
+                            "切換開關或點擊上下箭頭決定它們在 Steam 側邊欄的順序",
+                            "Toggle dimensions or reorder with arrows to control Steam sidebar order",
+                        ),
                     ))
                     .child(
-                        Button::new("btn-reset-dim-order")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RotateCw)
-                            .label("恢复默认")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_config_patch(
-                                    json!({"dimension_order": default_dimension_order()}),
-                                    Some("已恢复默认分类维度排序"),
-                                    window,
-                                    cx,
-                                );
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-reset-dim-order")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RotateCw)
+                                .label(lang.t("恢复默认", "恢復預設", "Reset"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_config_patch(
+                                        json!({"dimension_order": default_dimension_order()}),
+                                        Some(lang.t(
+                                            "已恢复默认分类维度排序",
+                                            "已恢復預設分類維度排序",
+                                            "Restored default dimension order",
+                                        )),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
                     ),
             )
             // Naming styles selector
@@ -308,7 +340,11 @@ impl SteamFolioApp {
                         div()
                             .text_xs()
                             .text_color(muted_color())
-                            .child("Steam 侧边栏命名与排序方案（已按 Steam 客户端真实排序校准）"),
+                            .child(lang.t(
+                                "Steam 侧边栏命名与排序方案（已按 Steam 客户端真实排序校准）",
+                                "Steam 側邊欄命名與排序方案（已依 Steam 用戶端真實排序校準）",
+                                "Steam sidebar naming & sorting style (calibrated to Steam client sort order)",
+                            )),
                     )
                     .child(
                         div()
@@ -367,9 +403,14 @@ impl SteamFolioApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(text_color())
-                                    .child("组内按逻辑进度编号（1.正在游玩 → 2.全成就 → 8.从未游玩，避免汉字码点乱序）"),
+                                    .child(lang.t(
+                                        "组内按逻辑进度编号（1.正在游玩 → 2.全成就 → 8.从未游玩，避免汉字码点乱序）",
+                                        "組內按邏輯進度編號（1.正在遊玩 → 2.全成就 → 8.從未遊玩，避免漢字碼點亂序）",
+                                        "Number sub-items logically (1. Playing → 2. 100% → 8. Unplayed)",
+                                    )),
                             )
                             .child(
                                 Switch::new("sw-rules-sub-order")
@@ -533,8 +574,12 @@ impl SteamFolioApp {
                     .gap(px(10.0))
                     .child(section_header(
                         IconName::Star,
-                        "一键场景预设",
-                        "快速切换整套分类粒度，再按需微调下方防碎片参数",
+                        lang.t("一键场景预设", "一鍵場景預設", "Quick Presets"),
+                        lang.t(
+                            "快速切换整套分类粒度，再按需微调下方防碎片参数",
+                            "快速切換整套分類粒度，再依需求微調下方防碎片參數",
+                            "Switch overall granularity in one click, then fine-tune thresholds below",
+                        ),
                     ))
                     .child(
                         h_flex()
@@ -542,15 +587,23 @@ impl SteamFolioApp {
                             .child(preset_card_fn(
                                 "clean_large",
                                 IconName::Star,
-                                "精简清爽（千款大库推荐）",
-                                "保留状态、题材、联机、特性与隔离；单游戏≤2题材，同系列≥4部独立分组",
+                                lang.t("精简清爽（千款大库推荐）", "精簡清爽（千款大庫推薦）", "Clean Large Library"),
+                                lang.t(
+                                    "保留状态、题材、联机、特性与隔离；单游戏≤2题材，同系列≥4部独立分组",
+                                    "保留狀態、題材、連線、特性與隔離；單遊戲≤2題材，同系列≥4部獨立分組",
+                                    "Status, genres, multiplayer, features & isolation; ≤2 genres/game, ≥4 games/series",
+                                ),
                                 cx,
                             ))
                             .child(preset_card_fn(
                                 "balanced",
                                 IconName::LayoutDashboard,
-                                "均衡全能（默认推荐）",
-                                "主流维度 + 系列/厂商聚合；同系列≥3部、同厂商≥5部独立分组",
+                                lang.t("均衡全能（默认推荐）", "均衡全能（預設推薦）", "Balanced (Default)"),
+                                lang.t(
+                                    "主流维度 + 系列/厂商聚合；同系列≥3部、同厂商≥5部独立分组",
+                                    "主流維度 + 系列/廠商聚合；同系列≥3部、同廠商≥5部獨立分組",
+                                    "Core dimensions + series/studio grouping (≥3 per series, ≥5 per studio)",
+                                ),
                                 cx,
                             )),
                     )
@@ -560,15 +613,23 @@ impl SteamFolioApp {
                             .child(preset_card_fn(
                                 "minimal",
                                 IconName::Frame,
-                                "极简题材与状态",
-                                "只分「游玩状态」「精细题材」与「特殊隔离」，最清爽",
+                                lang.t("极简题材与状态", "極簡題材與狀態", "Minimal"),
+                                lang.t(
+                                    "只分「游玩状态」「精细题材」与「特殊隔离」，最清爽",
+                                    "只分「遊玩狀態」「精細題材」與「特殊隔離」，最清爽",
+                                    "Only Play Status, Fine-Grained Genres, and Special Isolation",
+                                ),
                                 cx,
                             ))
                             .child(preset_card_fn(
                                 "full",
                                 IconName::Map,
-                                "极客全维度",
-                                "开启全部 11 大维度（含口碑、年代、体量、系列、厂商）",
+                                lang.t("极客全维度", "極客全維度", "Full (All 11 Dimensions)"),
+                                lang.t(
+                                    "开启全部 11 大维度（含口碑、年代、体量、系列、厂商）",
+                                    "開啟全部 11 大維度（含口碑、年代、體量、系列、廠商）",
+                                    "Enables all 11 dimensions (including reviews, era, length, series & studios)",
+                                ),
                                 cx,
                             )),
                     ),
@@ -578,13 +639,17 @@ impl SteamFolioApp {
                     .gap(px(10.0))
                     .child(section_header(
                         IconName::Settings2,
-                        "防碎片阈值与边缘隔离",
-                        "调整数值或切换开关后立即自动重新计算分类",
+                        lang.t("防碎片阈值与边缘隔离", "防碎片閾值與邊緣隔離", "Anti-Clutter Thresholds & Isolation"),
+                        lang.t(
+                            "调整数值或切换开关后立即自动重新计算分类",
+                            "調整數值或切換開關後立即自動重新計算分類",
+                            "Adjust thresholds or toggles — collections recalculate automatically",
+                        ),
                     ))
                     .child(stepper(
                         "st-genres",
-                        "单游戏最多归入几个题材",
-                        "推荐 2~3",
+                        lang.t("单游戏最多归入几个题材", "單遊戲最多歸入幾個題材", "Max genres per game"),
+                        lang.t("推荐 2~3", "推薦 2~3", "Recommended: 2–3"),
                         "max_genres_per_game",
                         self.config.max_genres_per_game,
                         1,
@@ -593,8 +658,8 @@ impl SteamFolioApp {
                     ))
                     .child(stepper(
                         "st-series",
-                        "同系列至少几部才独立分组",
-                        "千款大库推荐 3~5",
+                        lang.t("同系列至少几部才独立分组", "同系列至少幾部才獨立分組", "Min games to form a Series"),
+                        lang.t("千款大库推荐 3~5", "千款大庫推薦 3~5", "Recommended: 3–5 for large libraries"),
                         "min_series_size",
                         self.config.min_series_size,
                         2,
@@ -603,8 +668,8 @@ impl SteamFolioApp {
                     ))
                     .child(stepper(
                         "st-dev",
-                        "同厂商至少几部才独立分组",
-                        "千款大库推荐 5~10",
+                        lang.t("同厂商至少几部才独立分组", "同廠商至少幾部才獨立分組", "Min games per Developer"),
+                        lang.t("千款大库推荐 5~10", "千款大庫推薦 5~10", "Recommended: 5–10 for large libraries"),
                         "min_developer_games",
                         self.config.min_developer_games,
                         2,
@@ -613,8 +678,8 @@ impl SteamFolioApp {
                     ))
                     .child(stepper(
                         "st-mincol",
-                        "单个分类最少几款游戏才保留",
-                        "过滤零散小分类",
+                        lang.t("单个分类最少几款游戏才保留", "單個分類最少幾款遊戲才保留", "Min games to keep a collection"),
+                        lang.t("过滤零散小分类", "過濾零散小分類", "Filters tiny fragment collections"),
                         "min_collection_size",
                         self.config.min_collection_size,
                         1,
@@ -627,7 +692,11 @@ impl SteamFolioApp {
                             .gap(px(6.0))
                             .child(iso_row(
                                 "sw-ex-nsfw",
-                                "成人 / R18 游戏独立隔离（不混入常规题材，不误伤主流大作）",
+                                lang.t(
+                                    "成人 / R18 游戏独立隔离（不混入常规题材，不误伤主流大作）",
+                                    "成人 / R18 遊戲獨立隔離（不混入常規題材，不誤傷主流大作）",
+                                    "Isolate adult / R18 games from general genre collections",
+                                ),
                                 self.config.exclude_nsfw_from_general,
                                 Box::new(cx.listener(|this, checked, window, cx| {
                                     this.apply_config_patch(
@@ -640,7 +709,11 @@ impl SteamFolioApp {
                             ))
                             .child(iso_row(
                                 "sw-ex-tools",
-                                "软件、工具、原声带、测试服不参与游戏题材分类",
+                                lang.t(
+                                    "软件、工具、原声带、测试服不参与游戏题材分类",
+                                    "軟體、工具、原聲帶、測試服不參與遊戲題材分類",
+                                    "Exclude software, tools, soundtracks & playtests from game genres",
+                                ),
                                 self.config.exclude_tools_from_genres,
                                 Box::new(cx.listener(|this, checked, window, cx| {
                                     this.apply_config_patch(
@@ -653,7 +726,11 @@ impl SteamFolioApp {
                             ))
                             .child(iso_row(
                                 "sw-ex-hidden",
-                                "忽略 Steam 中已隐藏的游戏（不把隐藏游戏算进分类）",
+                                lang.t(
+                                    "忽略 Steam 中已隐藏的游戏（不把隐藏游戏算进分类）",
+                                    "忽略 Steam 中已隱藏的遊戲（不把隱藏遊戲算進分類）",
+                                    "Exclude games hidden in Steam from regular collections",
+                                ),
                                 self.config.exclude_hidden_games,
                                 Box::new(cx.listener(|this, checked, window, cx| {
                                     this.apply_config_patch(
@@ -676,6 +753,7 @@ impl SteamFolioApp {
     }
 
     fn render_rules_custom(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.ui_lang();
         let alias_card = card()
             .flex_1()
             .min_w_0()
@@ -687,23 +765,33 @@ impl SteamFolioApp {
                     .gap(px(8.0))
                     .child(section_header(
                         IconName::Replace,
-                        "关键词归并系列（零正则）",
-                        "把标题含指定关键词的游戏全部合并到同一个系列分类",
+                        lang.t("关键词归并系列（零正则）", "關鍵字歸併系列（零正則）", "Keyword Series Aliases"),
+                        lang.t(
+                            "把标题含指定关键词的游戏全部合并到同一个系列分类",
+                            "把標題含指定關鍵字的遊戲全部合併到同一個系列分類",
+                            "Group titles matching any keyword into one unified series",
+                        ),
                     ))
                     .child(
-                        Button::new("btn-add-sa")
-                            .primary()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label("添加归并")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_add_series_alias_dialog(window, cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-add-sa")
+                                .primary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(lang.t("添加归并", "新增歸併", "Add Alias"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_series_alias_dialog(window, cx);
+                                })),
+                        ),
                     ),
             )
             .child(if self.config.series_aliases.is_empty() {
-                empty_box("暂无自定义系列归并（内置已自动识别 129 个知名系列及同厂商同前缀系列）")
-                    .into_any_element()
+                empty_box(lang.t(
+                    "暂无自定义系列归并（内置已自动识别 129 个知名系列及同厂商同前缀系列）",
+                    "暫無自訂系列歸併（內建已自動辨識 129 個知名系列及同廠商同前綴系列）",
+                    "No custom series aliases yet (129 franchises & studio prefixes are auto-detected)",
+                ))
+                .into_any_element()
             } else {
                 v_flex()
                     .gap(px(8.0))
@@ -718,6 +806,8 @@ impl SteamFolioApp {
                             .border_color(hairline())
                             .child(
                                 v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_xs()
@@ -730,29 +820,32 @@ impl SteamFolioApp {
                                             .text_xs()
                                             .text_color(muted_color())
                                             .child(format!(
-                                                "标题包含任一关键词：{}",
+                                                "{}{}",
+                                                lang.t("标题包含任一关键词：", "標題包含任一關鍵字：", "Keywords: "),
                                                 item.keywords.join(" / ")
                                             )),
                                     ),
                             )
                             .child(
-                                Button::new(("del-sa", idx))
-                                    .danger()
-                                    .xsmall()
-                                    .icon(IconName::Delete)
-                                    .label("删除")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let mut next = this.config.series_aliases.clone();
-                                        if idx < next.len() {
-                                            next.remove(idx);
-                                        }
-                                        this.apply_config_patch(
-                                            json!({"series_aliases": next}),
-                                            Some("已删除系列归并规则"),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new(("del-sa", idx))
+                                        .danger()
+                                        .xsmall()
+                                        .icon(IconName::Delete)
+                                        .label(lang.t("删除", "刪除", "Delete"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let mut next = this.config.series_aliases.clone();
+                                            if idx < next.len() {
+                                                next.remove(idx);
+                                            }
+                                            this.apply_config_patch(
+                                                json!({"series_aliases": next}),
+                                                Some(lang.t("已删除系列归并规则", "已刪除系列歸併規則", "Deleted series alias")),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                             )
                     }))
                     .into_any_element()
@@ -769,38 +862,49 @@ impl SteamFolioApp {
                     .gap(px(8.0))
                     .child(section_header(
                         IconName::FolderOpen,
-                        "自定义条件规则（专属收藏夹）",
-                        "按标签、开发商、游戏名关键词或 AppID 创建自定义置顶分类",
+                        lang.t("自定义条件规则（专属收藏夹）", "自訂條件規則（專屬收藏夾）", "Custom Collection Rules"),
+                        lang.t(
+                            "按标签、开发商、游戏名关键词或 AppID 创建自定义置顶分类",
+                            "依標籤、開發商、遊戲名關鍵字或 AppID 建立自訂置頂分類",
+                            "Create pinned collections by tags, developers, regex, or AppIDs",
+                        ),
                     ))
                     .child(
-                        Button::new("btn-add-cr")
-                            .primary()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label("添加规则")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_add_custom_rule_dialog(window, cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-add-cr")
+                                .primary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(lang.t("添加规则", "新增規則", "Add Rule"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_custom_rule_dialog(window, cx);
+                                })),
+                        ),
                     ),
             )
             .child(if self.config.custom_rules.is_empty() {
-                empty_box("暂无自定义规则，点击右上角「添加规则」创建。").into_any_element()
+                empty_box(lang.t(
+                    "暂无自定义规则，点击右上角「添加规则」创建。",
+                    "暫無自訂規則，點擊右上角「新增規則」建立。",
+                    "No custom rules yet — click Add Rule above to create one.",
+                ))
+                .into_any_element()
             } else {
                 v_flex()
                     .gap(px(8.0))
                     .children(self.config.custom_rules.iter().enumerate().map(|(idx, r)| {
                         let mut conds = Vec::new();
                         if !r.name_regex.is_empty() {
-                            conds.push(format!("正则:{}", r.name_regex));
+                            conds.push(format!("{}{}", lang.t("正则:", "正則:", "Regex: "), r.name_regex));
                         }
                         if !r.tags_any.is_empty() {
-                            conds.push(format!("任一标签:{}", r.tags_any.join(",")));
+                            conds.push(format!("{}{}", lang.t("任一标签:", "任一標籤:", "Tags: "), r.tags_any.join(",")));
                         }
                         if !r.developers_any.is_empty() {
-                            conds.push(format!("开发商:{}", r.developers_any.join(",")));
+                            conds.push(format!("{}{}", lang.t("开发商:", "開發商:", "Devs: "), r.developers_any.join(",")));
                         }
                         if !r.app_ids.is_empty() {
-                            conds.push(format!("AppID:{}个", r.app_ids.len()));
+                            conds.push(format!("AppID: {}", r.app_ids.len()));
                         }
                         h_flex()
                             .items_center()
@@ -812,6 +916,8 @@ impl SteamFolioApp {
                             .border_color(hairline())
                             .child(
                                 v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_xs()
@@ -824,30 +930,32 @@ impl SteamFolioApp {
                                             .text_xs()
                                             .text_color(muted_color())
                                             .child(if conds.is_empty() {
-                                                "无条件".into()
+                                                lang.t("无条件", "無條件", "No conditions").into()
                                             } else {
                                                 conds.join(" · ")
                                             }),
                                     ),
                             )
                             .child(
-                                Button::new(("del-cr", idx))
-                                    .danger()
-                                    .xsmall()
-                                    .icon(IconName::Delete)
-                                    .label("删除")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let mut next = this.config.custom_rules.clone();
-                                        if idx < next.len() {
-                                            next.remove(idx);
-                                        }
-                                        this.apply_config_patch(
-                                            json!({"custom_rules": next}),
-                                            Some("已删除自定义规则"),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new(("del-cr", idx))
+                                        .danger()
+                                        .xsmall()
+                                        .icon(IconName::Delete)
+                                        .label(lang.t("删除", "刪除", "Delete"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let mut next = this.config.custom_rules.clone();
+                                            if idx < next.len() {
+                                                next.remove(idx);
+                                            }
+                                            this.apply_config_patch(
+                                                json!({"custom_rules": next}),
+                                                Some(lang.t("已删除自定义规则", "已刪除自訂規則", "Deleted custom rule")),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                             )
                     }))
                     .into_any_element()
@@ -862,10 +970,11 @@ impl SteamFolioApp {
     }
 
     fn render_rules_edits(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.ui_lang();
         let mut rows: Vec<(String, PillTone, String, &'static str, String)> = Vec::new();
         for (src, target) in &self.config.category_merges {
             rows.push((
-                "合并".into(),
+                lang.t("合并", "合併", "Merge").into(),
                 PillTone::Accent,
                 format!("{} → {}", src, target),
                 "merge",
@@ -874,7 +983,7 @@ impl SteamFolioApp {
         }
         for (from, to) in &self.config.category_renames {
             rows.push((
-                "改名".into(),
+                lang.t("改名", "改名", "Rename").into(),
                 PillTone::Ok,
                 format!("{} → {}", from, to),
                 "rename",
@@ -883,7 +992,7 @@ impl SteamFolioApp {
         }
         for name in &self.config.ignored_collections {
             rows.push((
-                "已屏蔽".into(),
+                lang.t("已屏蔽", "已隱藏", "Hidden").into(),
                 PillTone::Danger,
                 name.clone(),
                 "ignore",
@@ -901,41 +1010,61 @@ impl SteamFolioApp {
                     .gap(px(8.0))
                     .child(section_header(
                         IconName::Undo2,
-                        "已手动合并 / 重命名 / 屏蔽的分类",
-                        "在「预览与整理」侧边栏执行的改名、屏蔽与批量合并记录均保存在此，可随时撤销",
+                        lang.t(
+                            "已手动合并 / 重命名 / 屏蔽的分类",
+                            "已手動合併 / 重新命名 / 隱藏的分類",
+                            "Merged, Renamed & Hidden Collections",
+                        ),
+                        lang.t(
+                            "在「预览与整理」侧边栏执行的改名、屏蔽与批量合并记录均保存在此，可随时撤销",
+                            "在「預覽與整理」側邊欄執行的改名、隱藏與批次合併紀錄均儲存於此，可隨時復原",
+                            "Edits performed in Preview are saved here and can be undone anytime",
+                        ),
                     ))
                     .child(
-                        Button::new("btn-reset-all-edits")
-                            .danger()
-                            .small()
-                            .icon(IconName::RotateCw)
-                            .label("全部恢复默认")
-                            .disabled(rows.is_empty())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_confirm_dialog(
-                                    "恢复默认分类",
-                                    "确定撤销全部手动合并、改名和屏蔽的分类吗？".into(),
-                                    "确认恢复",
-                                    |app, window, cx| {
-                                        app.apply_config_patch(
-                                            json!({
-                                                "category_merges": {},
-                                                "category_renames": {},
-                                                "ignored_collections": []
-                                            }),
-                                            Some("已恢复所有默认分类"),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-reset-all-edits")
+                                .danger()
+                                .small()
+                                .icon(IconName::RotateCw)
+                                .label(lang.t("全部恢复默认", "全部恢復預設", "Reset All"))
+                                .disabled(rows.is_empty())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_confirm_dialog(
+                                        lang.t("恢复默认分类", "恢復預設分類", "Reset All Edits"),
+                                        lang.t(
+                                            "确定撤销全部手动合并、改名和屏蔽的分类吗？",
+                                            "確定復原全部手動合併、改名與隱藏的分類嗎？",
+                                            "Undo all manual merges, renames, and hidden collections?",
+                                        )
+                                        .into(),
+                                        lang.t("确认恢复", "確認恢復", "Reset All"),
+                                        move |app, window, cx| {
+                                            app.apply_config_patch(
+                                                json!({
+                                                    "category_merges": {},
+                                                    "category_renames": {},
+                                                    "ignored_collections": []
+                                                }),
+                                                Some(lang.t("已恢复所有默认分类", "已恢復所有預設分類", "All manual edits cleared")),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
                     ),
             )
             .child(if rows.is_empty() {
-                empty_box("尚未手动合并、改名或屏蔽任何分类").into_any_element()
+                empty_box(lang.t(
+                    "尚未手动合并、改名或屏蔽任何分类",
+                    "尚未手動合併、改名或隱藏任何分類",
+                    "No manual merges, renames, or hidden collections yet",
+                ))
+                .into_any_element()
             } else {
                 v_flex()
                     .gap(px(7.0))
@@ -950,42 +1079,46 @@ impl SteamFolioApp {
                             .border_color(hairline())
                             .child(
                                 h_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(pill(badge, tone))
-                                    .child(div().text_xs().text_color(text_color()).child(text)),
+                                    .child(div().flex_shrink_0().child(pill(badge, tone)))
+                                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(text_color()).child(text)),
                             )
                             .child(
-                                Button::new(("undo-ed", idx))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Undo2)
-                                    .label("撤销")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let patch = match kind {
-                                            "merge" => {
-                                                let mut m = this.config.category_merges.clone();
-                                                m.remove(&key);
-                                                json!({"category_merges": m})
-                                            }
-                                            "rename" => {
-                                                let mut r = this.config.category_renames.clone();
-                                                r.remove(&key);
-                                                json!({"category_renames": r})
-                                            }
-                                            _ => {
-                                                let mut ig = this.config.ignored_collections.clone();
-                                                ig.retain(|x| x != &key);
-                                                json!({"ignored_collections": ig})
-                                            }
-                                        };
-                                        this.apply_config_patch(
-                                            patch,
-                                            Some("已撤销该分类调整"),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new(("undo-ed", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Undo2)
+                                        .label(lang.t("撤销", "復原", "Undo"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let patch = match kind {
+                                                "merge" => {
+                                                    let mut m = this.config.category_merges.clone();
+                                                    m.remove(&key);
+                                                    json!({"category_merges": m})
+                                                }
+                                                "rename" => {
+                                                    let mut r = this.config.category_renames.clone();
+                                                    r.remove(&key);
+                                                    json!({"category_renames": r})
+                                                }
+                                                _ => {
+                                                    let mut ig = this.config.ignored_collections.clone();
+                                                    ig.retain(|x| x != &key);
+                                                    json!({"ignored_collections": ig})
+                                                }
+                                            };
+                                            this.apply_config_patch(
+                                                patch,
+                                                Some(lang.t("已撤销该分类调整", "已復原該分類調整", "Undid collection edit")),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
                             )
                     }))
                     .into_any_element()

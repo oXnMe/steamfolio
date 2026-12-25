@@ -786,26 +786,47 @@ impl SteamFolioApp {
             APP_ICON_PNG.to_vec(),
         )));
 
+        let init_lang = UiLang::from_code(&cfg.language);
         let col_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("筛选分类（如 100 hidden / 系列）...")
+            InputState::new(window, cx).placeholder(init_lang.t(
+                "筛选分类...",
+                "篩選分類...",
+                "Filter collections...",
+            ))
         });
         let game_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索游戏名 / 中文名 / AppID / 开发商 / 标签...")
+            InputState::new(window, cx).placeholder(init_lang.t(
+                "搜索游戏名 / 中文名 / AppID / 开发商 / 标签...",
+                "搜尋遊戲名 / 中文名 / AppID / 開發商 / 標籤...",
+                "Search title / AppID / developer / tag...",
+            ))
         });
         let steam_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空即自动使用已检测路径，或手动输入 Steam 安装目录覆盖")
+                .placeholder(init_lang.t(
+                    "留空即自动使用已检测路径，或手动输入 Steam 安装目录覆盖",
+                    "留空即自動使用已偵測路徑，或手動輸入 Steam 安裝目錄覆蓋",
+                    "Leave empty to auto-detect, or enter a custom Steam folder",
+                ))
                 .default_value(cfg.steam_path.clone())
         });
         let api_key_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("留空时合并本地 + 公开列表")
+                .placeholder(init_lang.t(
+                    "留空时合并本地 + 公开列表",
+                    "留空時合併本機 + 公開清單",
+                    "Leave empty to merge local + public list",
+                ))
                 .masked(true)
                 .default_value(cfg.steam_api_key.clone())
         });
         let proxy_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("自动系统代理，或 http://127.0.0.1:7890")
+                .placeholder(init_lang.t(
+                    "自动系统代理，或 http://127.0.0.1:7890",
+                    "自動系統代理，或 http://127.0.0.1:7890",
+                    "Auto system proxy, or http://127.0.0.1:7890",
+                ))
                 .default_value(cfg.proxy_url.clone())
         });
         let mcp_port_input = cx.new(|cx| {
@@ -815,17 +836,29 @@ impl SteamFolioApp {
         });
         let igdb_client_id_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入 Twitch Client ID")
+                .placeholder(init_lang.t(
+                    "输入 Twitch Client ID",
+                    "輸入 Twitch Client ID",
+                    "Enter Twitch Client ID",
+                ))
                 .default_value(cfg.igdb.client_id.clone())
         });
         let igdb_client_secret_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入 Client Secret")
+                .placeholder(init_lang.t(
+                    "输入 Client Secret",
+                    "輸入 Client Secret",
+                    "Enter Client Secret",
+                ))
                 .masked(true)
                 .default_value(cfg.igdb.client_secret.clone())
         });
         let inspector_add_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入自定义分类名，如：年度最爱")
+            InputState::new(window, cx).placeholder(init_lang.t(
+                "输入自定义分类名，如：年度最爱",
+                "輸入自訂分類名稱，如：年度最愛",
+                "Enter custom category name, e.g. Favorites",
+            ))
         });
 
         let mut subs = Vec::new();
@@ -868,13 +901,19 @@ impl SteamFolioApp {
             steam_running: false,
             active_steam_path: String::new(),
             exe_path: String::new(),
-            cache_summary: "本地缓存: 空".into(),
+            cache_summary: init_lang.t("本地缓存: 空", "本機快取: 空", "Local cache: empty").into(),
             accounts: Vec::new(),
             avatar_paths: HashMap::new(),
             config: cfg,
             snapshot_loading: true,
             stats: LibraryStats::default(),
-            diagnostics_text: "正在后台加载上次扫描缓存...".into(),
+            diagnostics_text: init_lang
+                .t(
+                    "正在后台加载上次扫描缓存...",
+                    "正在背景載入上次掃描快取...",
+                    "Loading previous scan cache in background...",
+                )
+                .into(),
             all_collections: Vec::new(),
             filtered_collections: Vec::new(),
             all_games: Vec::new(),
@@ -902,7 +941,13 @@ impl SteamFolioApp {
             replace_manual: false,
             diff: DiffSummaryData::default(),
             backups: Vec::new(),
-            rules_status_text: "所有修改自动保存并即时生效".into(),
+            rules_status_text: init_lang
+                .t(
+                    "所有修改自动保存并即时生效",
+                    "所有修改自動儲存並即時生效",
+                    "All changes auto-save immediately",
+                )
+                .into(),
             task_progress: Arc::new(Mutex::new(TaskProgress::default())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             available_update: None,
@@ -1909,7 +1954,88 @@ impl SteamFolioApp {
         UiLang::from_code(&self.config.language)
     }
 
-    /// Switch UI & Steam artwork language live (updates config, OS menus, localized small_capsule/header_image index).
+    /// Update all persistent InputState placeholders to match the active UI language.
+    pub fn update_localized_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.ui_lang();
+        self.col_search_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t("筛选分类...", "篩選分類...", "Filter collections..."),
+                window,
+                cx,
+            );
+        });
+        self.game_search_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "搜索游戏名 / 中文名 / AppID / 开发商 / 标签...",
+                    "搜尋遊戲名 / 中文名 / AppID / 開發商 / 標籤...",
+                    "Search title / AppID / developer / tag...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.steam_path_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "留空即自动使用已检测路径，或手动输入 Steam 安装目录覆盖",
+                    "留空即自動使用已偵測路徑，或手動輸入 Steam 安裝目錄覆蓋",
+                    "Leave empty to auto-detect, or enter a custom Steam folder",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.api_key_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "留空时合并本地 + 公开列表",
+                    "留空時合併本機 + 公開清單",
+                    "Leave empty to merge local + public list",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.proxy_url_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "自动系统代理，或 http://127.0.0.1:7890",
+                    "自動系統代理，或 http://127.0.0.1:7890",
+                    "Auto system proxy, or http://127.0.0.1:7890",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.igdb_client_id_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t("输入 Twitch Client ID", "輸入 Twitch Client ID", "Enter Twitch Client ID"),
+                window,
+                cx,
+            );
+        });
+        self.igdb_client_secret_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t("输入 Client Secret", "輸入 Client Secret", "Enter Client Secret"),
+                window,
+                cx,
+            );
+        });
+        self.inspector_add_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "输入自定义分类名，如：年度最爱",
+                    "輸入自訂分類名稱，如：年度最愛",
+                    "Enter custom category name, e.g. Favorites",
+                ),
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Switch UI & Steam artwork language live (updates config, OS menus, placeholders, diagnostics, diff & artwork index).
     pub fn set_language(&mut self, lang: UiLang, window: &mut Window, cx: &mut Context<Self>) {
         if self.ui_lang() == lang && self.config.language == lang.steam_code() {
             return;
@@ -1925,6 +2051,9 @@ impl SteamFolioApp {
             cx,
         );
         set_localized_menus(lang, cx);
+        self.update_localized_placeholders(window, cx);
+        self.refresh_env();
+        self.refresh_diff();
         self.image_index_loaded = false;
         self.spawn_refresh_image_index(window, cx);
         cx.notify();
@@ -2150,14 +2279,19 @@ impl SteamFolioApp {
         }
 
         if let Some(cs) = env.get("cache_stats").and_then(|v| v.as_object()) {
+            let lang = self.ui_lang();
             let parts: Vec<String> = cs
                 .iter()
                 .map(|(k, v)| format!("{}:{}", k, v.as_u64().unwrap_or(0)))
                 .collect();
             self.cache_summary = if parts.is_empty() {
-                "本地缓存: 空".into()
+                lang.t("本地缓存: 空", "本機快取: 空", "Local cache: empty").into()
             } else {
-                format!("本地缓存: {}", parts.join(" · "))
+                format!(
+                    "{}{}",
+                    lang.t("本地缓存: ", "本機快取: ", "Local cache: "),
+                    parts.join(" · ")
+                )
             };
         }
     }
@@ -2227,7 +2361,7 @@ impl SteamFolioApp {
             delisted: games.iter().filter(|g| g.is_delisted).count(),
         };
 
-        self.diagnostics_text = format_diagnostics(&diag);
+        self.diagnostics_text = format_diagnostics(&diag, self.ui_lang());
         self.all_collections = plans;
 
         // Precompute zero-allocation lowercase search haystacks & O(1) collection-to-game-index map
@@ -2386,16 +2520,24 @@ impl SteamFolioApp {
             Ok(next_cfg) => {
                 self.config = next_cfg;
                 self.refresh_library(cx);
-                self.rules_status_text = format!(
-                    "已自动保存 · 当前共 {} 个分类",
-                    self.all_collections.len()
-                );
+                self.rules_status_text = match self.ui_lang() {
+                    UiLang::ZhCn => format!("已自动保存 · 当前共 {} 个分类", self.all_collections.len()),
+                    UiLang::ZhTw => format!("已自動儲存 · 目前共 {} 個分類", self.all_collections.len()),
+                    UiLang::En => format!("Auto-saved · {} collections", self.all_collections.len()),
+                };
                 if let Some(msg) = toast {
                     window.push_notification(Notification::success(msg.to_string()), cx);
                 }
             }
             Err(e) => {
-                window.push_notification(Notification::error(format!("保存配置失败: {}", e)), cx);
+                window.push_notification(
+                    Notification::error(format!(
+                        "{}: {}",
+                        self.ui_lang().t("保存配置失败", "儲存設定失敗", "Failed to save config"),
+                        e
+                    )),
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -2474,12 +2616,17 @@ impl SteamFolioApp {
         // Persist any typed settings first
         self.save_settings_inputs(false, window, cx);
 
+        let task_lang = self.ui_lang();
         if kind == "igdb"
             && (self.config.igdb.client_id.trim().is_empty()
                 || self.config.igdb.client_secret.trim().is_empty())
         {
             window.push_notification(
-                Notification::warning("请先在「⚙ 设置」中填写 Twitch Client ID 和 Secret"),
+                Notification::warning(task_lang.t(
+                    "请先在「设置」中填写 Twitch Client ID 和 Secret",
+                    "請先在「設定」中填寫 Twitch Client ID 與 Secret",
+                    "Enter your Twitch Client ID & Secret in Settings first",
+                )),
                 cx,
             );
             self.switch_tab(ActiveTab::Settings, cx);
@@ -2489,14 +2636,21 @@ impl SteamFolioApp {
         {
             let mut tp = self.task_progress.lock().unwrap();
             if tp.running {
-                window.push_notification(Notification::warning("已有后台任务正在运行中"), cx);
+                window.push_notification(
+                    Notification::warning(task_lang.t(
+                        "已有后台任务正在运行中",
+                        "已有背景任務正在執行中",
+                        "A background task is already running",
+                    )),
+                    cx,
+                );
                 return;
             }
             tp.running = true;
             tp.stage = kind.into();
             tp.current = 0;
             tp.total = 1;
-            tp.message = "正在启动任务...".into();
+            tp.message = task_lang.t("正在启动任务...", "正在啟動任務...", "Starting task...").into();
             tp.finished_msg = None;
             tp.error = None;
         }
@@ -2560,7 +2714,11 @@ impl SteamFolioApp {
                         }
                         if let Some(err) = snapshot.error.clone() {
                             window.push_notification(
-                                Notification::error(format!("任务失败: {}", err)),
+                                Notification::error(format!(
+                                    "{}: {}",
+                                    app.ui_lang().t("任务失败", "任務失敗", "Task failed"),
+                                    err
+                                )),
                                 cx,
                             );
                         } else if let Some(msg) = snapshot.finished_msg.clone() {
@@ -2583,12 +2741,17 @@ impl SteamFolioApp {
         let res = self.service.reload_from_disk();
         self.config = self.service.get_config();
         self.sync_inputs_from_config(window, cx);
+        self.update_localized_placeholders(window, cx);
         self.refresh_env();
         self.refresh_library(cx);
         let g = res.get("loaded_game_count").and_then(|v| v.as_u64()).unwrap_or(0);
         let c = res.get("planned_collection_count").and_then(|v| v.as_u64()).unwrap_or(0);
         window.push_notification(
-            Notification::success(format!("已同步最新本地数据（{} 项，{} 个分类）", g, c)),
+            Notification::success(match self.ui_lang() {
+                UiLang::ZhCn => format!("已同步最新本地数据（{} 项，{} 个分类）", g, c),
+                UiLang::ZhTw => format!("已同步最新本機資料（{} 項，{} 個分類）", g, c),
+                UiLang::En => format!("Reloaded local data ({} items, {} collections)", g, c),
+            }),
             cx,
         );
         cx.notify();
@@ -2626,10 +2789,19 @@ impl SteamFolioApp {
                                     .and_then(|x| x.as_array())
                                     .map(|a| a.len())
                                     .unwrap_or(0);
+                                let lang = self.ui_lang();
                                 let detail = match action.as_str() {
                                     "update" => format!("{} → {} (+{} / -{})", old_c, new_c, add_n, rem_n),
-                                    "delete" => format!("原 {} 款将软删除", old_c),
-                                    _ => format!("{} 款", new_c),
+                                    "delete" => match lang {
+                                        UiLang::ZhCn => format!("原 {} 款将软删除", old_c),
+                                        UiLang::ZhTw => format!("原 {} 款將軟刪除", old_c),
+                                        UiLang::En => format!("Remove {} games", old_c),
+                                    },
+                                    _ => match lang {
+                                        UiLang::ZhCn => format!("{} 款", new_c),
+                                        UiLang::ZhTw => format!("{} 款", new_c),
+                                        UiLang::En => format!("{} games", new_c),
+                                    },
                                 };
                                 DiffRow {
                                     action,
@@ -2739,30 +2911,79 @@ impl SteamFolioApp {
     }
 
     pub fn naming_preview_text(&self) -> String {
+        let lang = self.ui_lang();
         let logical = self.config.sub_item_logical_order;
         let sub = if logical { "1.正在游玩 (近期)" } else { "正在游玩 (近期)" };
         let sub2 = if logical { "2.全成就毕业" } else { "全成就毕业" };
-        match self.config.naming_style.as_str() {
-            "numbered" => format!(
-                "Steam 侧边栏实排顺序预览：\n00.[自定] 年度最爱\n01.[状态] {}\n02.[题材] 肉鸽 / Roguelike\n10.[特殊] 软件工具 / 原声带",
-                sub
-            ),
-            "emoji_sorted" | "emoji" => format!(
-                "Steam 侧边栏实排顺序预览（Emoji 码点严格递增）：\n⚡ 自定｜年度最爱\n✨ 状态｜{}\n⭐ 题材｜肉鸽 / Roguelike\n🔧 特殊｜软件工具 / 原声带",
-                sub
-            ),
-            "bottom_quiet" => format!(
-                "Steam 侧边栏实排顺序预览（自动分类沉底，不抢手动排位）：\n（你原有的数字 / Emoji / 英文手动分类排在最上方）\n~01.[状态] {}\n~02.[题材] 肉鸽 / Roguelike",
-                sub
-            ),
-            "bracket" => format!(
-                "Steam 侧边栏实排顺序预览（简洁括号，按中文字码点排）：\n[状态] {}\n[题材] 肉鸽 / Roguelike",
-                sub
-            ),
-            _ => format!(
-                "Steam 侧边栏实排顺序预览：\n# [自定] 年度最爱   ← # 号绝对置顶\n01.[状态] {} / {}\n02.[题材] 肉鸽 / Roguelike\n~ [特殊] 软件工具 / 原声带   ← ~ 波浪号沉底",
-                sub, sub2
-            ),
+        match lang {
+            UiLang::En => match self.config.naming_style.as_str() {
+                "numbered" => format!(
+                    "Steam Sidebar Sort Preview:\n00.[Custom] Favorites\n01.[Status] {}\n02.[Genre] Roguelike\n10.[Special] Tools / Soundtracks",
+                    if logical { "1.Playing (Recent)" } else { "Playing (Recent)" }
+                ),
+                "emoji_sorted" | "emoji" => format!(
+                    "Steam Sidebar Sort Preview (strict ascending Emoji order):\n⚡ Custom｜Favorites\n✨ Status｜{}\n⭐ Genre｜Roguelike\n🔧 Special｜Tools / Soundtracks",
+                    if logical { "1.Playing" } else { "Playing" }
+                ),
+                "bottom_quiet" => format!(
+                    "Steam Sidebar Sort Preview (auto collections sink to bottom):\n(Your existing manual collections stay at the top)\n~01.[Status] {}\n~02.[Genre] Roguelike",
+                    if logical { "1.Playing" } else { "Playing" }
+                ),
+                "bracket" => format!(
+                    "Steam Sidebar Sort Preview (clean brackets):\n[Status] {}\n[Genre] Roguelike",
+                    if logical { "1.Playing" } else { "Playing" }
+                ),
+                _ => format!(
+                    "Steam Sidebar Sort Preview:\n# [Custom] Favorites   ← # pins to top\n01.[Status] {} / {}\n02.[Genre] Roguelike\n~ [Special] Tools / Soundtracks   ← ~ sinks to bottom",
+                    if logical { "1.Playing" } else { "Playing" },
+                    if logical { "2.100% Achievements" } else { "100% Achievements" }
+                ),
+            },
+            UiLang::ZhTw => match self.config.naming_style.as_str() {
+                "numbered" => format!(
+                    "Steam 側邊欄實排順序預覽：\n00.[自定] 年度最愛\n01.[狀態] {}\n02.[題材] 肉鴿 / Roguelike\n10.[特殊] 軟體工具 / 原聲帶",
+                    if logical { "1.正在遊玩 (近期)" } else { "正在遊玩 (近期)" }
+                ),
+                "emoji_sorted" | "emoji" => format!(
+                    "Steam 側邊欄實排順序預覽（Emoji 碼點嚴格遞增）：\n⚡ 自定｜年度最愛\n✨ 狀態｜{}\n⭐ 題材｜肉鴿 / Roguelike\n🔧 特殊｜軟體工具 / 原聲帶",
+                    if logical { "1.正在遊玩 (近期)" } else { "正在遊玩 (近期)" }
+                ),
+                "bottom_quiet" => format!(
+                    "Steam 側邊欄實排順序預覽（自動分類沉底，不搶手動排位）：\n（您原有的數字 / Emoji / 英文手動分類排在最上方）\n~01.[狀態] {}\n~02.[題材] 肉鴿 / Roguelike",
+                    if logical { "1.正在遊玩 (近期)" } else { "正在遊玩 (近期)" }
+                ),
+                "bracket" => format!(
+                    "Steam 側邊欄實排順序預覽（簡潔括號）：\n[狀態] {}\n[題材] 肉鴿 / Roguelike",
+                    if logical { "1.正在遊玩 (近期)" } else { "正在遊玩 (近期)" }
+                ),
+                _ => format!(
+                    "Steam 側邊欄實排順序預覽：\n# [自定] 年度最愛   ← # 號絕對置頂\n01.[狀態] {} / {}\n02.[題材] 肉鴿 / Roguelike\n~ [特殊] 軟體工具 / 原聲帶   ← ~ 波浪號沉底",
+                    if logical { "1.正在遊玩 (近期)" } else { "正在遊玩 (近期)" },
+                    if logical { "2.全成就畢業" } else { "全成就畢業" }
+                ),
+            },
+            UiLang::ZhCn => match self.config.naming_style.as_str() {
+                "numbered" => format!(
+                    "Steam 侧边栏实排顺序预览：\n00.[自定] 年度最爱\n01.[状态] {}\n02.[题材] 肉鸽 / Roguelike\n10.[特殊] 软件工具 / 原声带",
+                    sub
+                ),
+                "emoji_sorted" | "emoji" => format!(
+                    "Steam 侧边栏实排顺序预览（Emoji 码点严格递增）：\n⚡ 自定｜年度最爱\n✨ 状态｜{}\n⭐ 题材｜肉鸽 / Roguelike\n🔧 特殊｜软件工具 / 原声带",
+                    sub
+                ),
+                "bottom_quiet" => format!(
+                    "Steam 侧边栏实排顺序预览（自动分类沉底，不抢手动排位）：\n（你原有的数字 / Emoji / 英文手动分类排在最上方）\n~01.[状态] {}\n~02.[题材] 肉鸽 / Roguelike",
+                    sub
+                ),
+                "bracket" => format!(
+                    "Steam 侧边栏实排顺序预览（简洁括号，按中文字码点排）：\n[状态] {}\n[题材] 肉鸽 / Roguelike",
+                    sub
+                ),
+                _ => format!(
+                    "Steam 侧边栏实排顺序预览：\n# [自定] 年度最爱   ← # 号绝对置顶\n01.[状态] {} / {}\n02.[题材] 肉鸽 / Roguelike\n~ [特殊] 软件工具 / 原声带   ← ~ 波浪号沉底",
+                    sub, sub2
+                ),
+            },
         }
     }
 
@@ -4298,11 +4519,21 @@ impl SteamFolioApp {
         let Some(game) = self.all_games.iter().find(|g| g.app_id == app_id).cloned() else {
             return;
         };
+        let lang = self.ui_lang();
         let add_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如：年度最爱 / 周末和朋友玩")
+            InputState::new(window, cx).placeholder(lang.t(
+                "例如：年度最爱 / 周末和朋友玩",
+                "例如：年度最愛 / 週末和朋友玩",
+                "e.g. Favorites / Weekend Co-op",
+            ))
         });
         let entity = cx.entity().clone();
-        let title = format!("微调分类 · {} ({})", game.display_name(), app_id);
+        let title = format!(
+            "{} · {} ({})",
+            lang.t("微调分类", "微調分類", "Override Categories"),
+            game.display_name_for(&self.config.language),
+            app_id
+        );
 
         window.open_dialog(cx, move |dialog, _, cx| {
             let entity = entity.clone();
@@ -4332,7 +4563,11 @@ impl SteamFolioApp {
                                     div()
                                         .text_xs()
                                         .text_color(muted_color())
-                                        .child("手动追加到自定义分类："),
+                                        .child(lang.t(
+                                            "手动追加到自定义分类：",
+                                            "手動追加到自訂分類：",
+                                            "Manually pin to a custom category:",
+                                        )),
                                 )
                                 .child(
                                     h_flex()
@@ -4342,7 +4577,7 @@ impl SteamFolioApp {
                                             Button::new("ov-add-btn")
                                                 .primary()
                                                 .small()
-                                                .label("添加")
+                                                .label(lang.t("添加", "新增", "Add"))
                                                 .on_click(move |_, window, cx| {
                                                     let cat = inp_add.read(cx).value().trim().to_string();
                                                     if cat.is_empty() {
@@ -4362,7 +4597,7 @@ impl SteamFolioApp {
                                                         }
                                                         this.apply_config_patch(
                                                             json!({"manual_add": ma, "manual_exclude": me}),
-                                                            Some(&format!("已追加「{}」", cat)),
+                                                            Some(&format!("{} {}", lang.t("已追加", "已追加", "Added"), cat)),
                                                             window,
                                                             cx,
                                                         );
@@ -4378,7 +4613,11 @@ impl SteamFolioApp {
                                     div()
                                         .text_xs()
                                         .text_color(muted_color())
-                                        .child("点击下方已有分类可将其从该游戏中排除："),
+                                        .child(lang.t(
+                                            "点击下方已有分类可将其从该游戏中排除：",
+                                            "點擊下方已有分類可將其從該遊戲中排除：",
+                                            "Click an assigned category below to exclude it:",
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -4406,7 +4645,7 @@ impl SteamFolioApp {
                                                         }
                                                         this.apply_config_patch(
                                                             json!({"manual_add": ma, "manual_exclude": me}),
-                                                            Some(&format!("已排除「{}」", cat_c)),
+                                                            Some(&format!("{} {}", lang.t("已排除", "已排除", "Excluded"), cat_c)),
                                                             window,
                                                             cx,
                                                         );
@@ -4420,7 +4659,11 @@ impl SteamFolioApp {
                                 Button::new("ov-reset-btn")
                                     .danger()
                                     .small()
-                                    .label("清除该游戏的全部手动微调")
+                                    .label(lang.t(
+                                        "清除该游戏的全部手动微调",
+                                        "清除該遊戲的全部手動微調",
+                                        "Reset All Manual Overrides",
+                                    ))
                                     .on_click(move |_, window, cx| {
                                         e_reset.update(cx, |this, cx| {
                                             let key = app_id.to_string();
@@ -4430,7 +4673,11 @@ impl SteamFolioApp {
                                             me.remove(&key);
                                             this.apply_config_patch(
                                                 json!({"manual_add": ma, "manual_exclude": me}),
-                                                Some("已恢复该游戏的默认自动分类"),
+                                                Some(lang.t(
+                                                    "已恢复该游戏的默认自动分类",
+                                                    "已恢復該遊戲的預設自動分類",
+                                                    "Restored automatic categorization for this game",
+                                                )),
                                                 window,
                                                 cx,
                                             );
@@ -4446,10 +4693,18 @@ impl SteamFolioApp {
     pub fn open_add_series_alias_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.ui_lang();
         let name_inp = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如：100 Hidden 寻物系列 / 英雄传说")
+            InputState::new(window, cx).placeholder(lang.t(
+                "例如：100 Hidden 寻物系列 / 英雄传说",
+                "例如：100 Hidden 尋物系列 / 英雄傳說",
+                "e.g. 100 Hidden Series / Trails",
+            ))
         });
         let kw_inp = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如：100 hidden, hidden cats（英文逗号分隔）")
+            InputState::new(window, cx).placeholder(lang.t(
+                "例如：100 hidden, hidden cats（英文逗号分隔）",
+                "例如：100 hidden, hidden cats（英文逗號分隔）",
+                "e.g. 100 hidden, hidden cats (comma-separated)",
+            ))
         });
         let entity = cx.entity().clone();
 
@@ -4468,7 +4723,11 @@ impl SteamFolioApp {
                     .collect();
                 if sname.is_empty() || kws.is_empty() {
                     window.push_notification(
-                        Notification::warning("请填写系列名称和至少一个关键词"),
+                        Notification::warning(lang.t(
+                            "请填写系列名称和至少一个关键词",
+                            "請填寫系列名稱與至少一個關鍵字",
+                            "Enter a series name and at least one keyword",
+                        )),
                         cx,
                     );
                     return false;
@@ -4505,13 +4764,17 @@ impl SteamFolioApp {
                         .child(
                             v_flex()
                                 .gap(px(4.0))
-                                .child(div().text_xs().text_color(muted_color()).child("归并后的系列名称"))
+                                .child(div().text_xs().text_color(muted_color()).child(lang.t("归并后的系列名称", "歸併後的系列名稱", "Merged Series Name")))
                                 .child(Input::new(&name_inp).small()),
                         )
                         .child(
                             v_flex()
                                 .gap(px(4.0))
-                                .child(div().text_xs().text_color(muted_color()).child("标题包含的关键词（逗号分隔，不区分大小写）"))
+                                .child(div().text_xs().text_color(muted_color()).child(lang.t(
+                                    "标题包含的关键词（逗号分隔，不区分大小写）",
+                                    "標題包含的關鍵字（逗號分隔，不區分大小寫）",
+                                    "Title keywords (comma-separated, case-insensitive)",
+                                )))
                                 .child(Input::new(&kw_inp).small()),
                         ),
                 )
@@ -4547,11 +4810,11 @@ impl SteamFolioApp {
 
     pub fn open_add_custom_rule_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.ui_lang();
-        let name_inp = cx.new(|cx| InputState::new(window, cx).placeholder("例如：魂系精选 / 周末联机"));
-        let tags_inp = cx.new(|cx| InputState::new(window, cx).placeholder("例如：Roguelike, Co-op, Souls-like"));
-        let regex_inp = cx.new(|cx| InputState::new(window, cx).placeholder("例如：Resident Evil|生化危机"));
-        let devs_inp = cx.new(|cx| InputState::new(window, cx).placeholder("例如：Valve, FromSoftware, Capcom"));
-        let aids_inp = cx.new(|cx| InputState::new(window, cx).placeholder("例如：1145360, 646570"));
+        let name_inp = cx.new(|cx| InputState::new(window, cx).placeholder(lang.t("例如：魂系精选 / 周末联机", "例如：魂系精選 / 週末連線", "e.g. Souls Favorites / Co-op Night")));
+        let tags_inp = cx.new(|cx| InputState::new(window, cx).placeholder(lang.t("例如：Roguelike, Co-op, Souls-like", "例如：Roguelike, Co-op, Souls-like", "e.g. Roguelike, Co-op, Souls-like")));
+        let regex_inp = cx.new(|cx| InputState::new(window, cx).placeholder(lang.t("例如：Resident Evil|生化危机", "例如：Resident Evil|惡靈古堡", "e.g. Resident Evil|Biohazard")));
+        let devs_inp = cx.new(|cx| InputState::new(window, cx).placeholder(lang.t("例如：Valve, FromSoftware, Capcom", "例如：Valve, FromSoftware, Capcom", "e.g. Valve, FromSoftware, Capcom")));
+        let aids_inp = cx.new(|cx| InputState::new(window, cx).placeholder(lang.t("例如：1145360, 646570", "例如：1145360, 646570", "e.g. 1145360, 646570")));
         let entity = cx.entity().clone();
 
         let do_submit: Arc<dyn Fn(&mut Window, &mut App) -> bool> = {
@@ -4566,7 +4829,14 @@ impl SteamFolioApp {
             Arc::new(move |window: &mut Window, cx: &mut App| {
                 let name = nr.read(cx).value().trim().to_string();
                 if name.is_empty() {
-                    window.push_notification(Notification::warning("请输入收藏夹名称"), cx);
+                    window.push_notification(
+                        Notification::warning(lang.t(
+                            "请输入收藏夹名称",
+                            "請輸入收藏夾名稱",
+                            "Please enter a collection name",
+                        )),
+                        cx,
+                    );
                     return false;
                 }
                 let split_csv = |s: SharedString| -> Vec<String> {
@@ -4622,11 +4892,11 @@ impl SteamFolioApp {
                 .child(
                     v_flex()
                         .gap(px(9.0))
-                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child("收藏夹名称（必填）")).child(Input::new(&ni).small()))
-                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child("匹配任一标签（逗号分隔，可留空）")).child(Input::new(&ti).small()))
-                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child("匹配游戏名正则（可留空）")).child(Input::new(&ri).small()))
-                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child("匹配开发商关键词（逗号分隔，可留空）")).child(Input::new(&di).small()))
-                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child("指定 AppID 列表（逗号分隔，可留空）")).child(Input::new(&ai).small())),
+                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child(lang.t("收藏夹名称（必填）", "收藏夾名稱（必填）", "Collection Name (Required)"))).child(Input::new(&ni).small()))
+                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child(lang.t("匹配任一标签（逗号分隔，可留空）", "符合任一標籤（逗號分隔，可留空）", "Match Any Tag (comma-separated, optional)"))).child(Input::new(&ti).small()))
+                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child(lang.t("匹配游戏名正则（可留空）", "符合遊戲名正則（可留空）", "Title Regex (optional)"))).child(Input::new(&ri).small()))
+                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child(lang.t("匹配开发商关键词（逗号分隔，可留空）", "符合開發商關鍵字（逗號分隔，可留空）", "Developer Keywords (comma-separated, optional)"))).child(Input::new(&di).small()))
+                        .child(v_flex().gap(px(3.0)).child(div().text_xs().text_color(muted_color()).child(lang.t("指定 AppID 列表（逗号分隔，可留空）", "指定 AppID 清單（逗號分隔，可留空）", "Specific AppIDs (comma-separated, optional)"))).child(Input::new(&ai).small())),
                 )
                 .footer(
                     h_flex()
@@ -5297,9 +5567,15 @@ impl Render for SteamFolioApp {
     }
 }
 
-fn format_diagnostics(diag: &Value) -> String {
+fn format_diagnostics(diag: &Value, lang: UiLang) -> String {
     let Some(acc) = diag.get("account") else {
-        return "尚未执行扫描。在左侧确认账号后，点击「开始完整扫描与元数据补全」即可读取完整游戏库。".into();
+        return lang
+            .t(
+                "尚未执行扫描。在左侧确认账号后，点击「开始完整扫描与元数据补全」即可读取完整游戏库。",
+                "尚未執行掃描。在左側確認帳號後，點擊「開始完整掃描與中繼資料補齊」即可讀取完整遊戲庫。",
+                "No scan yet. Confirm your account on the left and click Start Full Scan to load your library.",
+            )
+            .into();
     };
     let mut lines = Vec::new();
     let persona = acc
@@ -5309,50 +5585,121 @@ fn format_diagnostics(diag: &Value) -> String {
         .or_else(|| acc.get("account_name").and_then(|v| v.as_str()))
         .unwrap_or("-");
     let sid64 = acc.get("steam_id64").and_then(|v| v.as_str()).unwrap_or("-");
-    lines.push(format!("账号: {} ({})", persona, sid64));
+    lines.push(format!(
+        "{}: {} ({})",
+        lang.t("账号", "帳號", "Account"),
+        persona,
+        sid64
+    ));
 
     if let Some(sc) = diag.pointer("/local/source_counts") {
         let g = |k| sc.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
-        lines.push(format!(
-            "本地源: 许可库(packageinfo) {} | 已安装 {} | localconfig {} | 云收藏/隐藏 {} | 非Steam {}",
-            g("packageinfo_licenses"),
-            g("installed_manifests"),
-            g("localconfig"),
-            g("cloud_collections"),
-            g("shortcuts"),
-        ));
+        lines.push(match lang {
+            UiLang::ZhCn => format!(
+                "本地源: 许可库(packageinfo) {} | 已安装 {} | localconfig {} | 云收藏/隐藏 {} | 非Steam {}",
+                g("packageinfo_licenses"),
+                g("installed_manifests"),
+                g("localconfig"),
+                g("cloud_collections"),
+                g("shortcuts"),
+            ),
+            UiLang::ZhTw => format!(
+                "本機來源: 授權庫(packageinfo) {} | 已安裝 {} | localconfig {} | 雲端收藏/隱藏 {} | 非Steam {}",
+                g("packageinfo_licenses"),
+                g("installed_manifests"),
+                g("localconfig"),
+                g("cloud_collections"),
+                g("shortcuts"),
+            ),
+            UiLang::En => format!(
+                "Local: Licenses {} | Installed {} | localconfig {} | Cloud/Hidden {} | Non-Steam {}",
+                g("packageinfo_licenses"),
+                g("installed_manifests"),
+                g("localconfig"),
+                g("cloud_collections"),
+                g("shortcuts"),
+            ),
+        });
     }
     let ghosts = diag.get("ghosts_filtered").and_then(|v| v.as_u64()).unwrap_or(0);
     if ghosts > 0 {
-        lines.push(format!("数据清洗: 已自动过滤 {} 条 localconfig 残留无效条目", ghosts));
+        lines.push(match lang {
+            UiLang::ZhCn => format!("数据清洗: 已自动过滤 {} 条 localconfig 残留无效条目", ghosts),
+            UiLang::ZhTw => format!("資料清洗: 已自動過濾 {} 筆 localconfig 殘留無效項目", ghosts),
+            UiLang::En => format!("Cleanup: Filtered {} stale localconfig ghost entries", ghosts),
+        });
+    }
+    let newly_added = diag.get("newly_added_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    if newly_added > 0 {
+        lines.push(match lang {
+            UiLang::ZhCn => format!("增量追踪: 本次扫描新入库 {} 个项目（可在预览页筛选「本次新增」）", newly_added),
+            UiLang::ZhTw => format!("增量追蹤: 本次掃描新入庫 {} 個項目（可在預覽頁篩選「本次新增」）", newly_added),
+            UiLang::En => format!("Incremental: {} newly added items since last scan (filter by New in Preview)", newly_added),
+        });
     }
     if let Some(rem) = diag.get("remote") {
         if rem.get("web_api_used").and_then(|v| v.as_bool()).unwrap_or(false) {
-            lines.push(format!(
-                "在线源: Steam Web API 成功读取 {} 款拥有游戏",
-                rem.get("web_api_count").and_then(|v| v.as_u64()).unwrap_or(0)
-            ));
+            let cnt = rem.get("web_api_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            lines.push(match lang {
+                UiLang::ZhCn => format!("在线源: Steam Web API 成功读取 {} 款拥有游戏", cnt),
+                UiLang::ZhTw => format!("線上來源: Steam Web API 成功讀取 {} 款擁有遊戲", cnt),
+                UiLang::En => format!("Remote: Steam Web API loaded {} owned games", cnt),
+            });
         } else if rem.get("public_xml_used").and_then(|v| v.as_bool()).unwrap_or(false) {
-            lines.push(format!(
-                "在线源: 公开社区列表读取 {} 款游戏",
-                rem.get("public_xml_count").and_then(|v| v.as_u64()).unwrap_or(0)
-            ));
+            let cnt = rem.get("public_xml_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            lines.push(match lang {
+                UiLang::ZhCn => format!("在线源: 公开社区列表读取 {} 款游戏", cnt),
+                UiLang::ZhTw => format!("線上來源: 公開社群清單讀取 {} 款遊戲", cnt),
+                UiLang::En => format!("Remote: Public community profile loaded {} games", cnt),
+            });
         }
     }
     if let Some(e) = diag.get("enrich") {
         let g = |k| e.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
-        lines.push(format!(
-            "元数据: 商店(缓存{}/新拉{}) | Wiki(缓存{}/新拉{}) | IGDB(缓存{}/新拉{}) | 评测(缓存{}/新拉{}) | Agent(缓存{})",
-            g("store_cached"),
-            g("store_fetched"),
-            g("wiki_cached"),
-            g("wiki_fetched"),
-            g("igdb_cached"),
-            g("igdb_fetched"),
-            g("reviews_cached"),
-            g("reviews_fetched"),
-            g("ai_cached"),
-        ));
+        lines.push(match lang {
+            UiLang::ZhCn => format!(
+                "元数据: 商店(缓存{}/新拉{}) | SteamCMD(缓存{}/新拉{}) | Wiki(缓存{}/新拉{}) | IGDB(缓存{}/新拉{}) | 评测(缓存{}/新拉{}) | Agent(缓存{})",
+                g("store_cached"),
+                g("store_fetched"),
+                g("steamcmd_cached"),
+                g("steamcmd_fetched"),
+                g("wiki_cached"),
+                g("wiki_fetched"),
+                g("igdb_cached"),
+                g("igdb_fetched"),
+                g("reviews_cached"),
+                g("reviews_fetched"),
+                g("ai_cached"),
+            ),
+            UiLang::ZhTw => format!(
+                "中繼資料: 商店(快取{}/新拉{}) | SteamCMD(快取{}/新拉{}) | Wiki(快取{}/新拉{}) | IGDB(快取{}/新拉{}) | 評論(快取{}/新拉{}) | Agent(快取{})",
+                g("store_cached"),
+                g("store_fetched"),
+                g("steamcmd_cached"),
+                g("steamcmd_fetched"),
+                g("wiki_cached"),
+                g("wiki_fetched"),
+                g("igdb_cached"),
+                g("igdb_fetched"),
+                g("reviews_cached"),
+                g("reviews_fetched"),
+                g("ai_cached"),
+            ),
+            UiLang::En => format!(
+                "Metadata: Store ({} cached / {} new) | SteamCMD ({}/{}) | Wiki ({}/{}) | IGDB ({}/{}) | Reviews ({}/{}) | Agent ({})",
+                g("store_cached"),
+                g("store_fetched"),
+                g("steamcmd_cached"),
+                g("steamcmd_fetched"),
+                g("wiki_cached"),
+                g("wiki_fetched"),
+                g("igdb_cached"),
+                g("igdb_fetched"),
+                g("reviews_cached"),
+                g("reviews_fetched"),
+                g("ai_cached"),
+            ),
+        });
     }
     let mut warns: Vec<String> = Vec::new();
     for ptr in ["/local/warnings", "/remote/warnings", "/enrich/warnings"] {
@@ -5365,7 +5712,11 @@ fn format_diagnostics(diag: &Value) -> String {
         }
     }
     if !warns.is_empty() {
-        lines.push(format!("提示/告警:\n- {}", warns.join("\n- ")));
+        lines.push(format!(
+            "{}:\n- {}",
+            lang.t("提示/告警", "提示/警示", "Notes / Warnings"),
+            warns.join("\n- ")
+        ));
     }
     lines.join("\n")
 }

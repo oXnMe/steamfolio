@@ -372,7 +372,11 @@ pub fn kpi_tile(
 }
 
 /// Sleek multi-segment proportional composition bar with color-coded legend.
-pub fn composition_bar(segments: &[(&'static str, usize, Hsla)]) -> Div {
+pub fn composition_bar(
+    title: impl Into<SharedString>,
+    total_label: impl Into<SharedString>,
+    segments: &[(&'static str, usize, Hsla)],
+) -> Div {
     let total: usize = segments.iter().map(|(_, n, _)| *n).sum();
     let mut bar = h_flex()
         .w_full()
@@ -428,13 +432,13 @@ pub fn composition_bar(segments: &[(&'static str, usize, Hsla)]) -> Div {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(text_color())
-                        .child("库结构构成分布"),
+                        .child(title.into()),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted_color())
-                        .child(format!("共 {} 项", total)),
+                        .child(total_label.into()),
                 ),
         )
         .child(bar)
@@ -461,6 +465,8 @@ pub fn deterministic_cover_gradient(app_id: u64) -> Background {
 
 pub fn section_header(icon: impl Into<Icon>, title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
     h_flex()
+        .flex_1()
+        .min_w_0()
         .items_start()
         .gap(px(10.0))
         .child(
@@ -486,6 +492,7 @@ pub fn section_header(icon: impl Into<Icon>, title: impl Into<SharedString>, sub
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_bright())
+                        .truncate()
                         .child(title.into()),
                 )
                 .child(

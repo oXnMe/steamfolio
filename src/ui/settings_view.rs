@@ -215,23 +215,25 @@ impl SteamFolioApp {
                         lang.t("本地路径、Web API、系统代理与商店元数据缓存开关", "本機路徑、Web API、系統代理與商店中繼資料快取開關", "Local path, Web API, proxy & store metadata toggles"),
                     ))
                     .child(
-                        Button::new("set-redetect")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label(lang.t("重新检测", "重新偵測", "Re-detect"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.refresh_env();
-                                window.push_notification(
-                                    Notification::info(lang.t(
-                                        "已重新检测 Steam 环境",
-                                        "已重新偵測 Steam 環境",
-                                        "Re-detected Steam environment",
-                                    )),
-                                    cx,
-                                );
-                                cx.notify();
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("set-redetect")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label(lang.t("重新检测", "重新偵測", "Re-detect"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.refresh_env();
+                                    window.push_notification(
+                                        Notification::info(lang.t(
+                                            "已重新检测 Steam 环境",
+                                            "已重新偵測 Steam 環境",
+                                            "Re-detected Steam environment",
+                                        )),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             )
             .child(
@@ -593,7 +595,10 @@ impl SteamFolioApp {
                     .mt_auto()
                     .text_xs()
                     .text_color(muted_color())
-                    .child("内置 10 工具：get_library_summary · scan_library · query_games · list_collections · batch_enrich_games · manage_collections · update_categorization_config · audit_collection_quality · preview_steam_diff · apply_to_steam"),
+                    .child(format!(
+                        "{}get_library_summary · scan_library · query_games · list_collections · batch_enrich_games · manage_collections · update_categorization_config · audit_collection_quality · preview_steam_diff · apply_to_steam",
+                        lang.t("内置 10 工具：", "內建 10 工具：", "10 built-in tools: ")
+                    )),
             );
 
         // Row 2 Left: Keyless Wikidata + PCGamingWiki
@@ -616,14 +621,16 @@ impl SteamFolioApp {
                         ),
                     ))
                     .child(
-                        Button::new("set-run-wiki")
-                            .primary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label(lang.t("立即拉取", "立即拉取", "Fetch Now"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_bg_task("wiki", window, cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("set-run-wiki")
+                                .primary()
+                                .small()
+                                .icon(IconName::Play)
+                                .label(lang.t("立即拉取", "立即拉取", "Fetch Now"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_bg_task("wiki", window, cx);
+                                })),
+                        ),
                     ),
             )
             .child(
@@ -716,14 +723,16 @@ impl SteamFolioApp {
                         ),
                     ))
                     .child(
-                        Button::new("set-run-igdb")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label(lang.t("立即拉取", "立即拉取", "Fetch Now"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_bg_task("igdb", window, cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("set-run-igdb")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Play)
+                                .label(lang.t("立即拉取", "立即拉取", "Fetch Now"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_bg_task("igdb", window, cx);
+                                })),
+                        ),
                     ),
             )
             .child(
