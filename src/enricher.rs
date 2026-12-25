@@ -2,13 +2,13 @@
 
 use crate::cache::MetadataCache;
 use crate::models::{AIConfig, AppConfig, GameRecord, IgdbConfig, OpenWikiConfig};
-use crate::steam_tags::resolve_tag_id;
+use crate::steam_tags::{resolve_tag_id, resolve_tag_id_with_extra};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Datelike};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -19,6 +19,8 @@ use tokio::time::sleep;
 pub type ProgressCb = Arc<dyn Fn(&str, usize, usize, &str) + Send + Sync>;
 
 const CACHE_TTL_STORE: i64 = 14 * 86400;
+const CACHE_TTL_STEAMCMD: i64 = 30 * 86400;
+const CACHE_TTL_POPULARTAGS: i64 = 30 * 86400;
 const CACHE_TTL_REVIEWS: i64 = 7 * 86400;
 const CACHE_TTL_STEAMSPY: i64 = 14 * 86400;
 const CACHE_TTL_ACHIEVEMENTS: i64 = 3 * 86400;
@@ -369,6 +371,8 @@ impl LibraryEnricher {
         let mut store_cached = 0usize;
         let mut store_fetched = 0usize;
         let mut store_delisted = 0usize;
+        let mut steamcmd_cached = 0usize;
+        let mut steamcmd_fetched = 0usize;
         let mut steamspy_cached = 0usize;
         let mut steamspy_fetched = 0usize;
         let mut reviews_cached = 0usize;
@@ -409,6 +413,9 @@ impl LibraryEnricher {
             }
         }
         let store_cache = self.cache.get_many("store", &all_ids, Some(CACHE_TTL_STORE));
+        let steamcmd_cache = self
+            .cache
+            .get_many("steamcmd", &all_ids, Some(CACHE_TTL_STEAMCMD));
         let spy_cache = self.cache.get_many("steamspy", &all_ids, Some(CACHE_TTL_STEAMSPY));
         let rev_cache = self.cache.get_many("reviews", &all_ids, Some(CACHE_TTL_REVIEWS));
         let ach_cache = self
@@ -418,6 +425,14 @@ impl LibraryEnricher {
         let igdb_cache = self.cache.get_many("igdb", &all_ids, Some(CACHE_TTL_IGDB));
         let ai_cache = self.cache.get_many("ai", &all_ids, Some(CACHE_TTL_AI));
 
+        let mut extra_tag_map = self.load_cached_populartags();
+        if !offline_only && extra_tag_map.is_empty() {
+            if let Ok(fetched_map) = self.fetch_and_cache_populartags().await {
+                extra_tag_map = fetched_map;
+            }
+        }
+        let extra_tags_opt = (!extra_tag_map.is_empty()).then_some(&extra_tag_map);
+
         for rec in games.values_mut() {
             if let Some(p) = browse_cache.get(&rec.app_id) {
                 apply_store_browse_item(rec, p);
@@ -425,6 +440,10 @@ impl LibraryEnricher {
             } else if let Some(p) = store_cache.get(&rec.app_id) {
                 apply_store_payload(rec, p);
                 store_cached += 1;
+            }
+            if let Some(p) = steamcmd_cache.get(&rec.app_id) {
+                apply_steamcmd_payload(rec, p, extra_tags_opt);
+                steamcmd_cached += 1;
             }
             if let Some(p) = spy_cache.get(&rec.app_id) {
                 apply_steamspy_payload(rec, p);
@@ -449,6 +468,9 @@ impl LibraryEnricher {
                 apply_ai_payload(rec, p);
                 ai_cached += 1;
             }
+            if let Some(extra) = extra_tags_opt {
+                backfill_unresolved_tag_ids(rec, extra);
+            }
         }
 
         if offline_only {
@@ -456,6 +478,8 @@ impl LibraryEnricher {
                 "store_cached": store_cached,
                 "store_fetched": 0,
                 "store_delisted": 0,
+                "steamcmd_cached": steamcmd_cached,
+                "steamcmd_fetched": 0,
                 "steamspy_cached": steamspy_cached,
                 "steamspy_fetched": 0,
                 "reviews_cached": reviews_cached,
@@ -606,6 +630,109 @@ impl LibraryEnricher {
                         Ok(Err(e)) => warnings.push(format!("商店批量接口请求失败: {}", e)),
                         Err(e) => warnings.push(format!("商店批量任务异常: {}", e)),
                     }
+                }
+            }
+        }
+
+        // Backfill any newly added store_tag_ids via dynamic populartags map
+        if let Some(extra) = extra_tags_opt {
+            for rec in games.values_mut() {
+                backfill_unresolved_tag_ids(rec, extra);
+            }
+        }
+
+        // 1.5. Free, keyless SteamCMD PICS fallback (https://api.steamcmd.net/v1/info/<appid>)
+        //      Recovers store_tags, developers, publishers, and release year for delisted /
+        //      region-locked / tag-starved games that Steam Store Browse cannot return!
+        if self.config.fetch_store_metadata && !is_cancelled() {
+            let to_fetch: Vec<u64> = steam_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !steamcmd_cache.contains_key(id)
+                        && games
+                            .get(id)
+                            .map(|r| {
+                                matches!(r.app_type.as_str(), "game" | "unknown")
+                                    && (r.is_delisted || r.tags.is_empty())
+                            })
+                            .unwrap_or(false)
+                })
+                .collect();
+            let total = to_fetch.len();
+            if total > 0 {
+                let sem = Arc::new(Semaphore::new(6));
+                let mut join_set: JoinSet<(u64, Option<Value>)> = JoinSet::new();
+                if let Some(cb) = progress_cb {
+                    cb(
+                        "steamcmd",
+                        0,
+                        total,
+                        &format!("正在通过 SteamCMD PICS 补全下架/缺标签游戏 (0/{})...", total),
+                    );
+                }
+                for aid in to_fetch {
+                    if is_cancelled() {
+                        break;
+                    }
+                    let client = self.client.clone();
+                    let sem_clone = Arc::clone(&sem);
+                    let cancel_clone = cancel_flag.cloned();
+                    join_set.spawn(async move {
+                        let Ok(_permit) = sem_clone.acquire_owned().await else {
+                            return (aid, None);
+                        };
+                        if cancel_clone
+                            .as_ref()
+                            .map(|f| f.load(Ordering::Relaxed))
+                            .unwrap_or(false)
+                        {
+                            return (aid, None);
+                        }
+                        let url = format!("https://api.steamcmd.net/v1/info/{}", aid);
+                        let payload = match client.get(&url).send().await {
+                            Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                            _ => None,
+                        };
+                        (aid, payload)
+                    });
+                }
+
+                let mut done = 0usize;
+                let mut batch_cache: Vec<(u64, Value)> = Vec::new();
+                while let Some(res) = join_set.join_next().await {
+                    if is_cancelled() {
+                        join_set.abort_all();
+                        break;
+                    }
+                    done += 1;
+                    if let Ok((aid, Some(payload))) = res {
+                        if let Some(rec) = games.get_mut(&aid) {
+                            apply_steamcmd_payload(rec, &payload, extra_tags_opt);
+                        }
+                        batch_cache.push((aid, payload));
+                        steamcmd_fetched += 1;
+                    }
+                    if batch_cache.len() >= 40 {
+                        let _ = self.cache.set_many("steamcmd", &batch_cache);
+                        batch_cache.clear();
+                    }
+                    if let Some(cb) = progress_cb {
+                        if done % 10 == 0 || done == total {
+                            cb(
+                                "steamcmd",
+                                done,
+                                total,
+                                &format!(
+                                    "正在通过 SteamCMD PICS 补全下架/缺标签游戏 ({}/{})",
+                                    done, total
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !batch_cache.is_empty() {
+                    let _ = self.cache.set_many("steamcmd", &batch_cache);
                 }
             }
         }
@@ -886,6 +1013,8 @@ impl LibraryEnricher {
             "store_cached": store_cached,
             "store_fetched": store_fetched,
             "store_delisted": store_delisted,
+            "steamcmd_cached": steamcmd_cached,
+            "steamcmd_fetched": steamcmd_fetched,
             "steamspy_cached": steamspy_cached,
             "steamspy_fetched": steamspy_fetched,
             "reviews_cached": reviews_cached,
@@ -899,6 +1028,50 @@ impl LibraryEnricher {
             "ai_fetched": ai_fetched,
             "warnings": warnings,
         })
+    }
+
+    fn load_cached_populartags(&self) -> HashMap<u32, String> {
+        let Some(raw) = self.cache.get_kv_raw("steam_populartags_v1") else {
+            return HashMap::new();
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return HashMap::new();
+        };
+        let ts = val.get("fetched_at").and_then(|v| v.as_i64()).unwrap_or(0);
+        if chrono::Utc::now().timestamp() - ts > CACHE_TTL_POPULARTAGS {
+            return HashMap::new();
+        }
+        val.get("tags")
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn fetch_and_cache_populartags(&self) -> Result<HashMap<u32, String>> {
+        let url = "https://store.steampowered.com/tagdata/populartags/english";
+        let (status, body) = self.get_text_with_retry(url, 1).await?;
+        if status != 200 {
+            return Err(anyhow!("populartags HTTP {}", status));
+        }
+        let map = parse_populartags_json(&body);
+        if !map.is_empty() {
+            let as_obj: serde_json::Map<String, Value> = map
+                .iter()
+                .map(|(k, v)| (k.to_string(), Value::String(v.clone())))
+                .collect();
+            let envelope = json!({
+                "fetched_at": chrono::Utc::now().timestamp(),
+                "tags": as_obj,
+            });
+            if let Ok(raw) = serde_json::to_string(&envelope) {
+                let _ = self.cache.set_kv_raw("steam_populartags_v1", &raw);
+            }
+        }
+        Ok(map)
     }
 
     #[allow(dead_code)]
@@ -2284,6 +2457,199 @@ pub fn apply_store_payload(rec: &mut GameRecord, data: &Value) {
         .and_then(|v| v.as_u64())
     {
         rec.achievements_total = rec.achievements_total.max(total as u32);
+    }
+}
+
+/// Parse Steam's official `https://store.steampowered.com/tagdata/populartags/english` array
+/// (`[{"tagid": 19, "name": "Action"}, ...]`) into a fast `HashMap<u32, String>`.
+pub fn parse_populartags_json(raw: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+        return map;
+    };
+    for item in items {
+        let tid = item
+            .get("tagid")
+            .and_then(|v| v.as_u64())
+            .or_else(|| item.get("tagid").and_then(|v| v.as_str()?.parse::<u64>().ok()));
+        let name = item.get("name").and_then(|v| v.as_str()).map(|s| s.trim());
+        if let (Some(tid), Some(name)) = (tid, name) {
+            if !name.is_empty() {
+                map.insert(tid as u32, name.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Resolve any `store_tag_ids` on `rec` that weren't in the static table using a dynamic `populartags` map.
+pub fn backfill_unresolved_tag_ids(rec: &mut GameRecord, extra: &HashMap<u32, String>) {
+    for (idx, &tid) in rec.store_tag_ids.iter().enumerate() {
+        if resolve_tag_id(tid).is_some() {
+            continue;
+        }
+        if let Some(name) = extra.get(&tid) {
+            let weight = (180i64 - (idx as i64) * 8).max(10);
+            let cur = rec.tags.entry(name.clone()).or_insert(0);
+            *cur = (*cur).max(weight);
+        }
+    }
+}
+
+/// Apply metadata returned by `https://api.steamcmd.net/v1/info/<appid>` (Steam PICS archive),
+/// recovering `store_tags`, developers, publishers, release year, languages, and OS support
+/// even for delisted or region-locked Steam apps.
+pub fn apply_steamcmd_payload(
+    rec: &mut GameRecord,
+    data: &Value,
+    extra_tags: Option<&HashMap<u32, String>>,
+) {
+    let aid_str = rec.app_id.to_string();
+    let common = data
+        .get("data")
+        .and_then(|d| d.get(&aid_str))
+        .and_then(|a| a.get("common"))
+        .or_else(|| data.get("common"))
+        .and_then(|v| v.as_object());
+    let Some(common) = common else {
+        return;
+    };
+
+    rec.add_source("steamcmd");
+
+    if rec.name.is_empty() {
+        if let Some(name) = common.get("name").and_then(|v| v.as_str()).map(|s| s.trim()) {
+            if !name.is_empty() {
+                rec.name = name.to_string();
+            }
+        }
+    }
+
+    if rec.app_type == "unknown" || rec.app_type.is_empty() {
+        if let Some(t) = common.get("type").and_then(|v| v.as_str()) {
+            let low = t.trim().to_lowercase();
+            if !low.is_empty() {
+                rec.app_type = low;
+            }
+        }
+    }
+
+    if let Some(dev) = common
+        .get("developer")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+    {
+        if !dev.is_empty() && !rec.developers.iter().any(|x| x == dev) {
+            rec.developers.push(dev.to_string());
+        }
+    }
+    if let Some(pub_name) = common
+        .get("publisher")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+    {
+        if !pub_name.is_empty() && !rec.publishers.iter().any(|x| x == pub_name) {
+            rec.publishers.push(pub_name.to_string());
+        }
+    }
+    if let Some(assocs) = common.get("associations").and_then(|v| v.as_object()) {
+        for assoc in assocs.values() {
+            let atype = assoc
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let aname = assoc
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if aname.is_empty() {
+                continue;
+            }
+            match atype.as_str() {
+                "developer" if !rec.developers.iter().any(|x| x == aname) => {
+                    rec.developers.push(aname.to_string());
+                }
+                "publisher" if !rec.publishers.iter().any(|x| x == aname) => {
+                    rec.publishers.push(aname.to_string());
+                }
+                "franchise" if !rec.steam_franchises.iter().any(|x| x == aname) => {
+                    rec.steam_franchises.push(aname.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if rec.release_year.is_none() {
+        let ts = common
+            .get("steam_release_date")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()));
+        if let Some(ts) = ts {
+            if ts > 0 {
+                if let Some(dt) = DateTime::from_timestamp(ts, 0) {
+                    rec.release_year = Some(dt.year());
+                    if rec.release_date_str.is_empty() {
+                        rec.release_date_str = dt.format("%Y-%m-%d").to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(store_tags) = common.get("store_tags").and_then(|v| v.as_object()) {
+        let mut pairs: Vec<(usize, u32)> = store_tags
+            .iter()
+            .filter_map(|(k, v)| {
+                let ord = k.parse::<usize>().unwrap_or(99);
+                let tid = v
+                    .as_u64()
+                    .or_else(|| v.as_str()?.parse::<u64>().ok())? as u32;
+                Some((ord, tid))
+            })
+            .collect();
+        pairs.sort_by_key(|(ord, _)| *ord);
+        for (idx, (_, tid)) in pairs.into_iter().enumerate() {
+            if !rec.store_tag_ids.contains(&tid) {
+                rec.store_tag_ids.push(tid);
+            }
+            if let Some(tname) = resolve_tag_id_with_extra(tid, extra_tags) {
+                let weight = (200i64 - (idx as i64) * 10).max(10);
+                let cur = rec.tags.entry(tname).or_insert(0);
+                *cur = (*cur).max(weight);
+            }
+        }
+    }
+
+    if let Some(oslist) = common.get("oslist").and_then(|v| v.as_str()) {
+        for os in oslist.split(',') {
+            let trimmed = os.trim().to_lowercase();
+            if matches!(trimmed.as_str(), "windows" | "macos" | "linux")
+                && !rec.os_list.iter().any(|x| x == &trimmed)
+            {
+                rec.os_list.push(trimmed);
+            }
+        }
+    }
+
+    if let Some(langs) = common.get("languages").and_then(|v| v.as_object()) {
+        for (lang_key, val) in langs {
+            let enabled = val.as_i64() == Some(1) || val.as_str() == Some("1");
+            if !enabled {
+                continue;
+            }
+            let mapped = match lang_key.to_lowercase().as_str() {
+                "schinese" => "简体中文",
+                "tchinese" => "繁体中文",
+                "english" => "English",
+                "japanese" => "Japanese",
+                _ => continue,
+            };
+            if !rec.supported_languages.iter().any(|x| x == mapped) {
+                rec.supported_languages.push(mapped.to_string());
+            }
+        }
     }
 }
 

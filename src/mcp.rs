@@ -41,13 +41,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "query_games",
-            "description": "分页查询游戏列表，支持按状态筛选（如待分类 uncategorized、已下架 delisted、非Steam non_steam、隐藏 hidden、已安装 installed、未玩 unplayed）、按分类名筛选或关键词搜索。返回精简字段以节省上下文 Token。",
+            "description": "分页查询游戏列表，支持按状态筛选（如待分类 uncategorized、本次新增 newly_added、已下架 delisted、非Steam non_steam、隐藏 hidden、已安装 installed、未玩 unplayed）、按分类名筛选或关键词搜索。返回精简字段以节省上下文 Token。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filter": {
                         "type": "string",
-                        "enum": ["all", "visible_games", "uncategorized", "delisted", "non_steam", "hidden", "installed", "unplayed"],
+                        "enum": ["all", "visible_games", "newly_added", "uncategorized", "delisted", "non_steam", "hidden", "installed", "unplayed"],
                         "description": "筛选类型，默认 all"
                     },
                     "collection": {
@@ -176,8 +176,32 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "audit_collection_quality",
+            "description": "对当前分类方案进行量化体检：计算平均每游戏题材数、臃肿游戏数（>=4 个题材）、同维度分类两两 Jaccard 重叠度矩阵（找出高度重叠可合并的分类对）、碎片分类列表及超大分类占比。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dimension": {
+                        "type": "string",
+                        "description": "可选：重叠度检测维度，默认 genre；传 all 可检查全部同维度分类对",
+                        "default": "genre"
+                    },
+                    "overlap_threshold": {
+                        "type": "number",
+                        "description": "Jaccard 重叠度阈值（0.0~1.0，默认 0.25，即交集/并集 >= 25%）",
+                        "default": 0.25
+                    },
+                    "fragment_max_count": {
+                        "type": "integer",
+                        "description": "碎片分类最大游戏数阈值（默认 3）",
+                        "default": 3
+                    }
+                }
+            }
+        },
+        {
             "name": "preview_steam_diff",
-            "description": "干跑预览将要写入 Steam 客户端的分类变更（新增/更新/删除/保留手动分类）以及检测 Steam 客户端当前是否在运行。",
+            "description": "干跑预览将要写入 Steam 客户端的分类变更（新增/更新/删除/保留手动分类）、返回确定性 plan_hash，以及检测 Steam 客户端当前是否在运行。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -191,12 +215,16 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "apply_to_steam",
-            "description": "自动备份当前 Steam 云收藏文件并将最新分类安全写入 Steam 客户端。若检测到 Steam 正在运行且 force=false 会拒绝写入以防覆盖。",
+            "description": "自动备份当前 Steam 云收藏文件并将最新分类安全写入 Steam 客户端。若检测到 Steam 正在运行且 force=false 会拒绝写入；传入 preview_steam_diff 返回的 plan_hash 可防止计划过期误写。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "replace_manual": { "type": "boolean", "default": false },
-                    "force": { "type": "boolean", "default": false }
+                    "force": { "type": "boolean", "default": false },
+                    "plan_hash": {
+                        "type": "string",
+                        "description": "可选：来自 preview_steam_diff 的 plan_hash，用于防漂移校验"
+                    }
                 }
             }
         }
@@ -347,6 +375,7 @@ async fn execute_tool(
                     "installed": st.games.values().filter(|g| g.is_installed).count(),
                     "delisted": st.games.values().filter(|g| g.is_delisted).count(),
                     "non_steam": st.games.values().filter(|g| g.is_non_steam).count(),
+                    "newly_added": st.newly_added_app_ids.len(),
                     "uncategorized": uncategorized_count,
                     "collections_count": st.plans.len(),
                 },
@@ -405,6 +434,7 @@ async fn execute_tool(
             for g in sorted_games {
                 let pass_filter = match filter {
                     "visible_games" => g.app_type == "game" && !g.is_hidden && !g.is_non_steam,
+                    "newly_added" => st.newly_added_app_ids.contains(&g.app_id),
                     "uncategorized" => g.assigned_categories.iter().any(|c| c.contains("待分类")),
                     "delisted" => g.is_delisted,
                     "non_steam" => g.is_non_steam,
@@ -743,6 +773,22 @@ async fn execute_tool(
             }))
         }
 
+        "audit_collection_quality" => {
+            let dim = args.get("dimension").and_then(|v| v.as_str());
+            let threshold = args
+                .get("overlap_threshold")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.25)
+                .clamp(0.05, 1.0);
+            let frag_max = args
+                .get("fragment_max_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3)
+                .clamp(1, 20) as usize;
+            let report = service.audit_collection_quality(dim, threshold, frag_max);
+            Ok(serde_json::to_value(report)?)
+        }
+
         "preview_steam_diff" => {
             let replace_manual = args
                 .get("replace_manual")
@@ -757,7 +803,12 @@ async fn execute_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            service.apply_to_steam(replace_manual, force)
+            let plan_hash = args
+                .get("plan_hash")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            service.apply_to_steam_checked(replace_manual, force, plan_hash)
         }
 
         other => anyhow::bail!("未知工具: {}", other),

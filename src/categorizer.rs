@@ -2361,3 +2361,222 @@ impl CategorizationEngine {
         has_any
     }
 }
+
+/// Pair of same-dimension collections with high Jaccard overlap (merge candidate).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OverlapPair {
+    pub col_a: String,
+    pub col_b: String,
+    pub dimension: String,
+    pub count_a: usize,
+    pub count_b: usize,
+    pub intersection: usize,
+    pub union: usize,
+    pub jaccard: f64,
+}
+
+/// Small collection below the healthy size threshold (fragment candidate).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FragmentCollection {
+    pub name: String,
+    pub dimension: String,
+    pub count: usize,
+}
+
+/// Oversized genre collection covering an unusually high fraction of the library.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OversizedCollection {
+    pub name: String,
+    pub dimension: String,
+    pub count: usize,
+    pub share_pct: f64,
+}
+
+/// Quantitative health audit of the current collection taxonomy (Jaccard overlap, bloat, fragments).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QualityAuditReport {
+    pub visible_games: usize,
+    pub total_collections: usize,
+    pub avg_genres_per_game: f64,
+    pub bloated_games_count: usize,
+    pub uncategorized_count: usize,
+    pub overlap_threshold: f64,
+    pub fragment_max_count: usize,
+    pub overlap_pairs: Vec<OverlapPair>,
+    pub fragment_collections: Vec<FragmentCollection>,
+    pub oversized_collections: Vec<OversizedCollection>,
+}
+
+/// Compute a fast quantitative quality audit over the current `games` and `plans`:
+/// - `dimension_filter`: `None` defaults to `"genre"` for Jaccard overlap checks; `Some("all")`
+///   compares every pair sharing the same dimension; `Some(dim)` scopes strictly to `dim`.
+/// - `overlap_threshold`: minimum Jaccard similarity `|A∩B|/|A∪B|` (e.g. `0.25`).
+/// - `fragment_max_count`: collections with `<= fragment_max_count` games (excluding `special`/`custom`).
+pub fn audit_collection_quality(
+    games: &BTreeMap<u64, GameRecord>,
+    plans: &[CollectionPlan],
+    dimension_filter: Option<&str>,
+    overlap_threshold: f64,
+    fragment_max_count: usize,
+) -> QualityAuditReport {
+    let visible_ids: HashSet<u64> = games
+        .values()
+        .filter(|g| g.app_type == "game" && !g.is_hidden && !g.is_non_steam)
+        .map(|g| g.app_id)
+        .collect();
+    let visible_count = if visible_ids.is_empty() {
+        games.len()
+    } else {
+        visible_ids.len()
+    };
+
+    let uncategorized_count = games
+        .values()
+        .filter(|g| g.assigned_categories.iter().any(|c| c.contains("待分类")))
+        .count();
+
+    // Count genre assignments per visible game for bloat metrics
+    let mut genre_counts_per_game: HashMap<u64, usize> = HashMap::new();
+    let mut oversized_collections: Vec<OversizedCollection> = Vec::new();
+    let mut fragment_collections: Vec<FragmentCollection> = Vec::new();
+
+    for plan in plans {
+        if plan.dimension == "genre" {
+            let mut vis_in_plan = 0usize;
+            for &aid in &plan.app_ids {
+                if visible_ids.is_empty() || visible_ids.contains(&aid) {
+                    *genre_counts_per_game.entry(aid).or_insert(0) += 1;
+                    vis_in_plan += 1;
+                }
+            }
+            if visible_count >= 10 && vis_in_plan >= 10 {
+                let share = (vis_in_plan as f64 / visible_count as f64) * 100.0;
+                if share >= 35.0 {
+                    oversized_collections.push(OversizedCollection {
+                        name: plan.name.clone(),
+                        dimension: plan.dimension.clone(),
+                        count: plan.app_ids.len(),
+                        share_pct: (share * 10.0).round() / 10.0,
+                    });
+                }
+            }
+        }
+
+        if plan.app_ids.len() <= fragment_max_count
+            && plan.dimension != "special"
+            && plan.dimension != "custom"
+        {
+            fragment_collections.push(FragmentCollection {
+                name: plan.name.clone(),
+                dimension: plan.dimension.clone(),
+                count: plan.app_ids.len(),
+            });
+        }
+    }
+
+    let total_genre_assignments: usize = genre_counts_per_game.values().sum();
+    let avg_genres_per_game = if visible_count > 0 {
+        ((total_genre_assignments as f64 / visible_count as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let bloated_games_count = genre_counts_per_game
+        .values()
+        .filter(|&&c| c >= 4)
+        .count();
+
+    // Pairwise Jaccard similarity within same dimension using sorted Vec two-pointer intersection (O(|A|+|B|))
+    let target_dim = dimension_filter
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("genre");
+
+    let scoped: Vec<(&CollectionPlan, Vec<u64>)> = plans
+        .iter()
+        .filter(|p| {
+            if p.app_ids.len() < 2 {
+                return false;
+            }
+            if target_dim.eq_ignore_ascii_case("all") {
+                p.dimension != "special"
+            } else {
+                p.dimension == target_dim
+            }
+        })
+        .map(|p| {
+            let mut ids = p.app_ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            (p, ids)
+        })
+        .collect();
+
+    let mut overlap_pairs: Vec<OverlapPair> = Vec::new();
+    for i in 0..scoped.len() {
+        let (pa, a) = &scoped[i];
+        for (pb, b) in &scoped[i + 1..] {
+            if pa.dimension != pb.dimension {
+                continue;
+            }
+            // Fast two-pointer intersection on sorted app_ids
+            let mut ia = 0usize;
+            let mut ib = 0usize;
+            let mut inter = 0usize;
+            while ia < a.len() && ib < b.len() {
+                match a[ia].cmp(&b[ib]) {
+                    std::cmp::Ordering::Less => ia += 1,
+                    std::cmp::Ordering::Greater => ib += 1,
+                    std::cmp::Ordering::Equal => {
+                        inter += 1;
+                        ia += 1;
+                        ib += 1;
+                    }
+                }
+            }
+            if inter < 2 {
+                continue;
+            }
+            let union = a.len() + b.len() - inter;
+            if union == 0 {
+                continue;
+            }
+            let jaccard = inter as f64 / union as f64;
+            if jaccard >= overlap_threshold {
+                overlap_pairs.push(OverlapPair {
+                    col_a: pa.name.clone(),
+                    col_b: pb.name.clone(),
+                    dimension: pa.dimension.clone(),
+                    count_a: a.len(),
+                    count_b: b.len(),
+                    intersection: inter,
+                    union,
+                    jaccard: (jaccard * 1000.0).round() / 1000.0,
+                });
+            }
+        }
+    }
+
+    overlap_pairs.sort_by(|x, y| {
+        y.jaccard
+            .partial_cmp(&x.jaccard)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| y.intersection.cmp(&x.intersection))
+    });
+    overlap_pairs.truncate(25);
+
+    fragment_collections.sort_by(|a, b| a.count.cmp(&b.count).then_with(|| a.name.cmp(&b.name)));
+    oversized_collections.sort_by(|a, b| b.count.cmp(&a.count));
+
+    QualityAuditReport {
+        visible_games: visible_count,
+        total_collections: plans.len(),
+        avg_genres_per_game,
+        bloated_games_count,
+        uncategorized_count,
+        overlap_threshold,
+        fragment_max_count,
+        overlap_pairs,
+        fragment_collections,
+        oversized_collections,
+    }
+}

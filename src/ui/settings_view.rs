@@ -593,7 +593,7 @@ impl SteamFolioApp {
                     .mt_auto()
                     .text_xs()
                     .text_color(muted_color())
-                    .child("内置 9 工具：get_library_summary · scan_library · query_games · list_collections · batch_enrich_games · manage_collections · update_categorization_config · preview_steam_diff · apply_to_steam"),
+                    .child("内置 10 工具：get_library_summary · scan_library · query_games · list_collections · batch_enrich_games · manage_collections · update_categorization_config · audit_collection_quality · preview_steam_diff · apply_to_steam"),
             );
 
         // Row 2 Left: Keyless Wikidata + PCGamingWiki

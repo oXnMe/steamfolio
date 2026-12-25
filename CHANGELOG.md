@@ -2,6 +2,17 @@
 
 本文档仅记录 SteamFolio 桌面应用与内置 MCP Server 的功能变更与问题修复。
 
+## [v1.0.3] - 2026-12-25
+
+### 新增
+- **分类质量体检（GUI + MCP）**：在「预览与整理」顶部新增「分类体检」弹窗，并在内置 MCP Server 中新增第 10 个工具 `audit_collection_quality`，可量化统计平均每游戏题材数、臃肿游戏数、宽泛大类占比、同维度分类 Jaccard 重叠度矩阵及碎片分类，支持对高重叠分类对一键合并、点击碎片分类一键跳转定位。
+- **增量入库追踪与「本次新增」筛选**：重新扫描游戏库时自动对比上次快照记录本次新增的 AppID 并持久化；「预览与整理」新增「本次新增」筛选标签（带数量角标），MCP `query_games` 新增 `filter: "newly_added"`，`get_library_summary` 同步返回新增计数。
+- **下架 / 缺标签游戏兜底与动态标签映射**：联网扫描时自动通过免密钥 `api.steamcmd.net` PICS 归档接口补全已下架或缺失标签游戏的标签、开发商、发行年份与语言/平台信息（本地缓存 30 天），并自动拉取缓存 Steam 官方 `populartags` 动态补充新标签映射。
+
+### 优化与加固
+- **Steam 进程检测与写入防线加固**：Windows 同时校验注册表 `ActiveProcess\ActiveUser` 与 `steam.exe` / `steamwebhelper.exe` / `steamservice.exe`，macOS 同时检测 `steam_osx` 与 `steamwebhelper`；云收藏夹写回新增原生动态收藏夹（`filterSpec`）防覆盖/防误删守卫与写前结构/重复 Key 校验；`preview_steam_diff` 返回确定性 `plan_hash`，MCP `apply_to_steam` 支持传入 `plan_hash` 防止计划漂移误写。
+- **自动更新直连与日志排版优化**：GitHub 直连检查在 REST API 触发匿名限流（HTTP 403）时优先走免限流直连通道（`releases/latest` + `raw.githubusercontent.com`），不再误降级到镜像线路；更新弹窗支持轻量富文本排版渲染分组标题、列表项、加粗与行内代码。
+
 ## [v1.0.2] - 2026-12-25
 
 ### 新增

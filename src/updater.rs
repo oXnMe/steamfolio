@@ -97,6 +97,52 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
+/// Extract the release tag version (e.g. `"1.0.3"`) from a GitHub release redirect URL
+/// such as `"https://github.com/oXnMe/steamfolio/releases/tag/v1.0.3"`.
+pub fn parse_release_tag_from_url(url: &str) -> Option<String> {
+    let (_, tail) = url.split_once("/releases/tag/")?;
+    let raw_tag = tail
+        .split(['/', '?', '#'])
+        .next()?
+        .trim();
+    let (maj, min, pat) = parse_semver(raw_tag)?;
+    Some(format!("{}.{}.{}", maj, min, pat))
+}
+
+/// Extract the markdown notes body for a specific `target_version` (e.g. `"1.0.3"`) from `CHANGELOG.md`.
+pub fn parse_section_from_changelog(md: &str, target_version: &str) -> Option<String> {
+    let want = parse_semver(target_version)?;
+    let mut capturing = false;
+    let mut body_lines: Vec<&str> = Vec::new();
+
+    for line in md.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            if capturing {
+                break;
+            }
+            let token = rest
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| c == '[' || c == ']');
+            if parse_semver(token) == Some(want) {
+                capturing = true;
+            }
+            continue;
+        }
+        if capturing {
+            body_lines.push(line);
+        }
+    }
+
+    if capturing {
+        Some(body_lines.join("\n").trim().to_string())
+    } else {
+        None
+    }
+}
+
 /// Extract the topmost released `(version, notes)` section from `CHANGELOG.md`.
 pub fn parse_latest_from_changelog(md: &str) -> Option<(String, String)> {
     let mut found_ver: Option<String> = None;
@@ -238,6 +284,53 @@ async fn try_check_direct_github(client: &Client) -> Result<(String, String, Opt
     Ok((version, notes, asset_url))
 }
 
+/// Rate-limit-free direct GitHub fallback: resolves `github.com/.../releases/latest` redirect
+/// (never subject to the 60 req/hr unauthenticated `api.github.com` IP quota) and pulls matching
+/// release notes directly from `raw.githubusercontent.com/.../CHANGELOG.md`.
+async fn try_check_direct_github_web(client: &Client) -> Result<(String, String, Option<String>)> {
+    let latest_url = format!(
+        "https://github.com/{}/{}/releases/latest",
+        REPO_OWNER, REPO_NAME
+    );
+
+    let mut version_opt: Option<String> = None;
+    if let Ok(resp) = client.head(&latest_url).send().await {
+        if resp.status().is_success() {
+            version_opt = parse_release_tag_from_url(resp.url().as_str());
+        }
+    }
+    if version_opt.is_none() {
+        let resp = client.get(&latest_url).send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("GitHub Web HTTP {}", resp.status()));
+        }
+        version_opt = parse_release_tag_from_url(resp.url().as_str());
+    }
+
+    let version = version_opt
+        .ok_or_else(|| anyhow!("GitHub /releases/latest did not resolve to a semver tag"))?;
+
+    let raw_cl = format!(
+        "https://raw.githubusercontent.com/{}/{}/main/CHANGELOG.md",
+        REPO_OWNER, REPO_NAME
+    );
+    let notes = match client.get(&raw_cl).send().await {
+        Ok(r) if r.status().is_success() => {
+            let text = r.text().await.unwrap_or_default();
+            parse_section_from_changelog(&text, &version)
+                .or_else(|| {
+                    parse_latest_from_changelog(&text)
+                        .filter(|(v, _)| v == &version)
+                        .map(|(_, n)| n)
+                })
+                .unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+
+    Ok((version, notes, None))
+}
+
 async fn try_check_via_raw_base(
     client: &Client,
     changelog_url: &str,
@@ -272,7 +365,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
     let client = build_http_client(proxy_url, 12)?;
     let mut errors = Vec::new();
 
-    // 1. Direct GitHub API
+    // 1a. Direct GitHub Releases API
     match try_check_direct_github(&client).await {
         Ok((ver, notes, asset_url)) => {
             if is_newer_version(current_version, &ver) {
@@ -285,7 +378,23 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
             }
             return Ok(None);
         }
-        Err(e) => errors.push(format!("GitHub: {}", e)),
+        Err(e) => errors.push(format!("GitHub API: {}", e)),
+    }
+
+    // 1b. Direct GitHub Web (/releases/latest redirect + raw CHANGELOG.md — immune to 60/hr API rate limits!)
+    match try_check_direct_github_web(&client).await {
+        Ok((ver, notes, asset_url)) => {
+            if is_newer_version(current_version, &ver) {
+                return Ok(Some(make_update_info(
+                    ver,
+                    notes,
+                    asset_url,
+                    UpdateSource::Direct,
+                )));
+            }
+            return Ok(None);
+        }
+        Err(e) => errors.push(format!("GitHub Web: {}", e)),
     }
 
     // 2. gh-proxy.com fallback

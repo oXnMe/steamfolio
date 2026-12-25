@@ -437,3 +437,15 @@ pub fn resolve_tag_id(tag_id: u32) -> Option<&'static str> {
     };
     Some(name)
 }
+
+/// Resolve a Steam tag ID using the built-in static table first, falling back to an optional
+/// dynamically fetched `populartags` map (from `store.steampowered.com/tagdata/populartags/english`).
+pub fn resolve_tag_id_with_extra(
+    tag_id: u32,
+    extra: Option<&std::collections::HashMap<u32, String>>,
+) -> Option<String> {
+    if let Some(name) = resolve_tag_id(tag_id) {
+        return Some(name.to_string());
+    }
+    extra.and_then(|m| m.get(&tag_id).cloned())
+}

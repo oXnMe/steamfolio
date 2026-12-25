@@ -2,8 +2,8 @@
 
 use crate::cache::MetadataCache;
 use crate::categorizer::{
-    enabled_dimension_order, format_category_name_ordered, make_collection_id,
-    steam_collection_cmp, CategorizationEngine,
+    audit_collection_quality, enabled_dimension_order, format_category_name_ordered,
+    make_collection_id, steam_collection_cmp, CategorizationEngine, QualityAuditReport,
 };
 use crate::config::{get_data_dir, load_config, save_config};
 use crate::enricher::{apply_ai_payload, LibraryEnricher, ProgressCb};
@@ -18,7 +18,7 @@ use crate::steam_writer::{
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
@@ -31,6 +31,8 @@ struct StoredSnapshot {
     existing_collections: BTreeMap<String, ExistingCollection>,
     #[serde(default)]
     diagnostics: Value,
+    #[serde(default)]
+    newly_added_app_ids: Vec<u64>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +40,7 @@ struct StoredSnapshotRef<'a> {
     games: Vec<&'a GameRecord>,
     existing_collections: &'a BTreeMap<String, ExistingCollection>,
     diagnostics: &'a Value,
+    newly_added_app_ids: Vec<u64>,
 }
 
 pub struct RuntimeState {
@@ -46,6 +49,7 @@ pub struct RuntimeState {
     pub existing_collections: BTreeMap<String, ExistingCollection>,
     pub plans: Vec<CollectionPlan>,
     pub last_diagnostics: Value,
+    pub newly_added_app_ids: HashSet<u64>,
 }
 
 pub struct SteamCateService {
@@ -88,6 +92,7 @@ impl SteamCateService {
                 existing_collections: BTreeMap::new(),
                 plans: Vec::new(),
                 last_diagnostics: json!({}),
+                newly_added_app_ids: HashSet::new(),
             }),
             mcp_change_tx,
         })
@@ -125,6 +130,7 @@ impl SteamCateService {
         st.games = games;
         st.existing_collections = snap.existing_collections;
         st.last_diagnostics = snap.diagnostics;
+        st.newly_added_app_ids = snap.newly_added_app_ids.into_iter().collect();
         st.plans = plans;
         count
     }
@@ -133,10 +139,13 @@ impl SteamCateService {
     /// recomputable `category_reasons` before writing to SQLite).
     fn save_snapshot(&self) {
         let st = self.state.read().unwrap();
+        let mut newly_added: Vec<u64> = st.newly_added_app_ids.iter().copied().collect();
+        newly_added.sort_unstable();
         let snapshot = StoredSnapshotRef {
             games: st.games.values().collect(),
             existing_collections: &st.existing_collections,
             diagnostics: &st.last_diagnostics,
+            newly_added_app_ids: newly_added,
         };
         if let Ok(raw) = serde_json::to_string(&snapshot) {
             let _ = self.cache.set_kv_raw("last_library_snapshot", &raw);
@@ -321,6 +330,10 @@ impl SteamCateService {
     ) -> Result<Value> {
         let (steam_path, account) = self.resolve_account()?;
         let cfg = self.get_config();
+        let prev_app_ids: HashSet<u64> = {
+            let st = self.state.read().unwrap();
+            st.games.keys().copied().collect()
+        };
 
         if let Some(cb) = &progress_cb {
             let label = if !account.persona_name.is_empty() {
@@ -414,12 +427,23 @@ impl SteamCateService {
 
         let total_games = games.len();
         let total_collections = plans.len();
+        let newly_added_app_ids: HashSet<u64> = if prev_app_ids.is_empty() {
+            HashSet::new()
+        } else {
+            games
+                .keys()
+                .copied()
+                .filter(|id| !prev_app_ids.contains(id))
+                .collect()
+        };
+        let newly_added_count = newly_added_app_ids.len();
         let diagnostics = json!({
             "account": account,
             "local": local_diag,
             "remote": remote_diag,
             "enrich": enrich_diag,
             "ghosts_filtered": ghosts_filtered,
+            "newly_added_count": newly_added_count,
             "total_games": total_games,
             "total_collections": total_collections,
         });
@@ -430,6 +454,7 @@ impl SteamCateService {
             st.existing_collections = existing_cols;
             st.plans = plans;
             st.last_diagnostics = diagnostics.clone();
+            st.newly_added_app_ids = newly_added_app_ids;
         }
         self.save_snapshot();
 
@@ -616,6 +641,7 @@ impl SteamCateService {
             "hidden": st.games.values().filter(|g| g.is_hidden).count(),
             "chinese": st.games.values().filter(|g| g.has_chinese()).count(),
             "perfect_achievements": st.games.values().filter(|g| g.is_perfect_achievements()).count(),
+            "newly_added": st.newly_added_app_ids.len(),
             "collections_count": st.plans.len(),
         });
 
@@ -648,9 +674,36 @@ impl SteamCateService {
     }
 
     pub fn apply_to_steam(&self, replace_manual: bool, force: bool) -> Result<Value> {
+        self.apply_to_steam_checked(replace_manual, force, None)
+    }
+
+    pub fn apply_to_steam_checked(
+        &self,
+        replace_manual: bool,
+        force: bool,
+        expected_plan_hash: Option<&str>,
+    ) -> Result<Value> {
         let writer = self.get_writer()?;
         let plans = self.state.read().unwrap().plans.clone();
-        writer.apply(&plans, replace_manual, force, "apply")
+        writer.apply_with_hash(&plans, replace_manual, force, expected_plan_hash, "apply")
+    }
+
+    /// Run quantitative quality audit (Jaccard overlap, bloat, fragments, oversized genres)
+    /// over the currently loaded library and planned collections.
+    pub fn audit_collection_quality(
+        &self,
+        dimension_filter: Option<&str>,
+        overlap_threshold: f64,
+        fragment_max_count: usize,
+    ) -> QualityAuditReport {
+        let st = self.state.read().unwrap();
+        audit_collection_quality(
+            &st.games,
+            &st.plans,
+            dimension_filter,
+            overlap_threshold,
+            fragment_max_count,
+        )
     }
 
     pub fn clear_managed_in_steam(&self, force: bool) -> Result<Value> {

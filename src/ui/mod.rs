@@ -27,6 +27,7 @@ use crate::updater::{
     apply_downloaded_update_and_relaunch, check_for_update, download_update_asset, UpdateInfo,
     UpdateInstallProgress, CURRENT_VERSION,
 };
+use gpui::{HighlightStyle, StyledText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
@@ -210,6 +211,168 @@ use theme::{
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon-64.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineSpanKind {
+    Bold,
+    Code,
+}
+
+/// Zero-dependency inline markdown parser for release notes (`**bold**` and `` `code` ``).
+/// Returns stripped plain text plus UTF-8 byte ranges for `gpui::StyledText::with_highlights`.
+pub fn parse_inline_markdown(input: &str) -> (String, Vec<(std::ops::Range<usize>, InlineSpanKind)>) {
+    let mut plain = String::with_capacity(input.len());
+    let mut spans = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = input[i + 1..].find('`') {
+                let inner = &input[i + 1..i + 1 + rel_end];
+                if !inner.is_empty() {
+                    let start = plain.len();
+                    plain.push_str(inner);
+                    let end = plain.len();
+                    spans.push((start..end, InlineSpanKind::Code));
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if let Some(rel_end) = input[i + 2..].find("**") {
+                let inner = &input[i + 2..i + 2 + rel_end];
+                if !inner.is_empty() {
+                    let start = plain.len();
+                    plain.push_str(inner);
+                    let end = plain.len();
+                    spans.push((start..end, InlineSpanKind::Bold));
+                    i += rel_end + 4;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (plain, spans)
+}
+
+fn render_inline_md(text: &str) -> StyledText {
+    let (plain, spans) = parse_inline_markdown(text);
+    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = spans
+        .into_iter()
+        .map(|(range, kind)| {
+            let style = match kind {
+                InlineSpanKind::Bold => HighlightStyle {
+                    color: Some(text_bright()),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+                InlineSpanKind::Code => HighlightStyle {
+                    color: Some(accent_color()),
+                    background_color: Some(rgba(0x38bdf81c).into()),
+                    ..Default::default()
+                },
+            };
+            (range, style)
+        })
+        .collect();
+    if highlights.is_empty() {
+        StyledText::new(plain)
+    } else {
+        StyledText::new(plain).with_highlights(highlights)
+    }
+}
+
+/// Lightweight zero-dependency Markdown renderer for structured CHANGELOG release notes
+/// (handles `###` headings, `- ` / `* ` bullet lists, `**bold**`, and `` `inline code` ``).
+fn render_release_notes(notes: &str) -> gpui_kit::Div {
+    let mut container = v_flex().w_full().gap(px(6.0));
+    let mut first_section = true;
+
+    for raw_line in notes.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(heading) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("# "))
+        {
+            let h = heading.trim();
+            let dot_color = if h.contains("新增") || h.contains("功能") || h.to_lowercase().contains("add") {
+                ok_color()
+            } else if h.contains("修复") || h.contains("修復") || h.to_lowercase().contains("fix") {
+                accent_color()
+            } else {
+                warn_color()
+            };
+            let mut row = h_flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(div().size(px(6.0)).rounded_full().bg(dot_color).flex_shrink_0())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_bright())
+                        .child(h.to_string()),
+                );
+            if !first_section {
+                row = row.mt(px(6.0));
+            }
+            first_section = false;
+            container = container.child(row);
+            continue;
+        }
+
+        if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            first_section = false;
+            container = container.child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(8.0))
+                    .pl(px(4.0))
+                    .child(
+                        div()
+                            .mt(px(7.0))
+                            .size(px(4.0))
+                            .rounded_full()
+                            .bg(subtle_color())
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .line_height(px(19.0))
+                            .text_color(text_color())
+                            .child(render_inline_md(item.trim())),
+                    ),
+            );
+            continue;
+        }
+
+        first_section = false;
+        container = container.child(
+            div()
+                .w_full()
+                .text_xs()
+                .line_height(px(19.0))
+                .text_color(text_color())
+                .child(render_inline_md(line)),
+        );
+    }
+
+    container
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Scan,
     Library,
@@ -235,6 +398,7 @@ pub enum McpMode {
 pub enum GameFilter {
     All,
     VisibleGames,
+    NewlyAdded,
     Hidden,
     Installed,
     Unplayed,
@@ -248,6 +412,7 @@ impl GameFilter {
     pub const ALL: &'static [GameFilter] = &[
         GameFilter::All,
         GameFilter::VisibleGames,
+        GameFilter::NewlyAdded,
         GameFilter::Hidden,
         GameFilter::Installed,
         GameFilter::Unplayed,
@@ -261,6 +426,7 @@ impl GameFilter {
         match self {
             GameFilter::All => lang.t("全部", "全部", "All"),
             GameFilter::VisibleGames => lang.t("可见游戏", "可見遊戲", "Visible"),
+            GameFilter::NewlyAdded => lang.t("本次新增", "本次新增", "New"),
             GameFilter::Hidden => lang.t("已隐藏", "已隱藏", "Hidden"),
             GameFilter::Installed => lang.t("已安装", "已安裝", "Installed"),
             GameFilter::Unplayed => lang.t("未玩积灰", "未玩積灰", "Unplayed"),
@@ -275,6 +441,7 @@ impl GameFilter {
         match self {
             GameFilter::All => "all",
             GameFilter::VisibleGames => "visible",
+            GameFilter::NewlyAdded => "newly-added",
             GameFilter::Hidden => "hidden",
             GameFilter::Installed => "installed",
             GameFilter::Unplayed => "unplayed",
@@ -548,6 +715,7 @@ pub struct SteamFolioApp {
     pub all_collections: Vec<CollectionPlan>,
     pub filtered_collections: Vec<CollectionPlan>,
     pub all_games: Vec<GameRecord>,
+    pub newly_added_ids: HashSet<u64>,
     pub search_haystacks: Vec<Box<str>>,
     pub collection_game_indices: HashMap<String, Vec<usize>>,
     pub filtered_game_indices: Vec<usize>,
@@ -710,6 +878,7 @@ impl SteamFolioApp {
             all_collections: Vec::new(),
             filtered_collections: Vec::new(),
             all_games: Vec::new(),
+            newly_added_ids: HashSet::new(),
             search_haystacks: Vec::new(),
             collection_game_indices: HashMap::new(),
             filtered_game_indices: Vec::new(),
@@ -861,7 +1030,7 @@ impl SteamFolioApp {
             let rel_url = release_url.clone();
             dialog
                 .title(lang.t("发现新版本", "發現新版本", "Update Available"))
-                .w(px(500.0))
+                .w(px(560.0))
                 .child(
                     v_flex()
                         .gap(px(12.0))
@@ -890,11 +1059,9 @@ impl SteamFolioApp {
                         .child(
                             recessed_well()
                                 .p(px(12.0))
-                                .max_h(px(220.0))
+                                .max_h(px(280.0))
                                 .overflow_y_scrollbar()
-                                .text_xs()
-                                .text_color(text_color())
-                                .child(notes.clone()),
+                                .child(render_release_notes(&notes)),
                         )
                         .child(div().text_xs().text_color(muted_color()).child(lang.t(
                             "点击下方按钮将自动下载新版本并原地替换当前应用，完成后自动重启。",
@@ -1319,6 +1486,333 @@ impl SteamFolioApp {
         }
     }
 
+    /// Quantitative Collection Quality Audit dialog ("分类体检"):
+    /// Shows KPI health metrics, high-Jaccard overlap pairs (with 1-click Merge), oversized genres,
+    /// and small fragment collections (with 1-click jump).
+    pub fn open_quality_audit_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.ui_lang();
+        let report = self.service.audit_collection_quality(Some("genre"), 0.25, 3);
+        let entity = cx.entity().clone();
+
+        let kpi_box = |label: &'static str, value: String, tone: PillTone| {
+            let val_color = match tone {
+                PillTone::Ok => ok_color(),
+                PillTone::Warn => warn_color(),
+                PillTone::Accent => accent_color(),
+                _ => text_bright(),
+            };
+            recessed_well()
+                .flex_1()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(div().text_xs().text_color(muted_color()).child(label))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(val_color)
+                        .child(value),
+                )
+        };
+
+        let avg_tone = if report.avg_genres_per_game <= 2.2 {
+            PillTone::Ok
+        } else {
+            PillTone::Warn
+        };
+        let ov_tone = if report.overlap_pairs.is_empty() {
+            PillTone::Ok
+        } else {
+            PillTone::Warn
+        };
+        let frag_tone = if report.fragment_collections.len() <= 5 {
+            PillTone::Ok
+        } else {
+            PillTone::Warn
+        };
+        let uncat_tone = if report.uncategorized_count == 0 {
+            PillTone::Ok
+        } else {
+            PillTone::Warn
+        };
+
+        let avg_str = format!("{:.2}", report.avg_genres_per_game);
+        let ov_cnt = report.overlap_pairs.len().to_string();
+        let frag_cnt = report.fragment_collections.len().to_string();
+        let uncat_cnt = report.uncategorized_count.to_string();
+        let overlaps = report.overlap_pairs.clone();
+        let oversized = report.oversized_collections.clone();
+        let fragments = report.fragment_collections.clone();
+        let bloated = report.bloated_games_count;
+        let is_healthy = overlaps.is_empty() && fragments.is_empty() && oversized.is_empty();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let kpi_row = h_flex()
+                .w_full()
+                .gap(px(8.0))
+                .child(kpi_box(
+                    lang.t("平均题材数", "平均題材數", "Avg Genres/Game"),
+                    avg_str.clone(),
+                    avg_tone,
+                ))
+                .child(kpi_box(
+                    lang.t("高重叠分类对", "高重疊分類對", "Overlap Pairs"),
+                    ov_cnt.clone(),
+                    ov_tone,
+                ))
+                .child(kpi_box(
+                    lang.t("碎片分类 (≤3)", "碎片分類 (≤3)", "Fragments (≤3)"),
+                    frag_cnt.clone(),
+                    frag_tone,
+                ))
+                .child(kpi_box(
+                    lang.t("待分类游戏", "待分類遊戲", "Uncategorized"),
+                    uncat_cnt.clone(),
+                    uncat_tone,
+                ));
+
+            let mut body = v_flex()
+                .gap(px(12.0))
+                .max_h(px(460.0))
+                .overflow_y_scrollbar()
+                .child(kpi_row);
+
+            if bloated > 0 {
+                body = body.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(RADIUS_SM)
+                        .bg(rgba(0xf59e0b16))
+                        .border_1()
+                        .border_color(rgba(0xf59e0b44))
+                        .child(svg_icon(IconName::TriangleAlert, 13.0, warn_color()))
+                        .child(div().text_xs().text_color(text_color()).child(format!(
+                            "{} {} {}",
+                            lang.t("发现", "發現", "Found"),
+                            bloated,
+                            lang.t(
+                                "款游戏被同时分入 ≥4 个题材分类，建议在「分类规则」中调低单游戏最大题材数。",
+                                "款遊戲被同時分入 ≥4 個題材分類，建議在「分類規則」中調低單遊戲最大題材數。",
+                                "games assigned to ≥4 genre collections. Consider lowering max genres per game in Rules.",
+                            )
+                        ))),
+                );
+            }
+
+            if is_healthy {
+                body = body.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .p(px(14.0))
+                        .rounded(RADIUS_MD)
+                        .bg(ok_tint())
+                        .border_1()
+                        .border_color(ok_border())
+                        .child(svg_icon(IconName::CircleCheck, 16.0, ok_color()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(text_bright())
+                                .child(lang.t(
+                                    "分类结构非常健康！未发现高重叠题材或碎片分类。",
+                                    "分類結構非常健康！未發現高重疊題材或碎片分類。",
+                                    "Your collection taxonomy looks healthy! No high-overlap pairs or fragments detected.",
+                                )),
+                        ),
+                );
+            }
+
+            if !overlaps.is_empty() {
+                let mut ov_list = v_flex().gap(px(6.0));
+                for (idx, pair) in overlaps.iter().take(12).enumerate() {
+                    let e_merge = entity.clone();
+                    let col_a = pair.col_a.clone();
+                    let col_b = pair.col_b.clone();
+                    let pct = (pair.jaccard * 100.0).round() as u32;
+                    ov_list = ov_list.child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(RADIUS_SM)
+                            .bg(rgba(0x060a11cc))
+                            .border_1()
+                            .border_color(hairline())
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(text_bright())
+                                            .truncate()
+                                            .child(format!("{}  ↔  {}", pair.col_a, pair.col_b)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_color())
+                                            .child(format!(
+                                                "Jaccard {}% · {} {} ({} / {})",
+                                                pct,
+                                                lang.t("共同游戏", "共同遊戲", "shared"),
+                                                pair.intersection,
+                                                pair.count_a,
+                                                pair.count_b
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("audit-merge-{}", idx)))
+                                    .secondary()
+                                    .xsmall()
+                                    .icon(gpui_kit::assets::IconName::Merge)
+                                    .label(lang.t("合并", "合併", "Merge"))
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        e_merge.update(cx, |app, cx| {
+                                            let mut merges = app.config.category_merges.clone();
+                                            merges.insert(col_b.clone(), col_a.clone());
+                                            app.apply_config_patch(
+                                                json!({ "category_merges": merges }),
+                                                Some(&format!("已将「{}」合并到「{}」", col_b, col_a)),
+                                                window,
+                                                cx,
+                                            );
+                                            app.open_quality_audit_dialog(window, cx);
+                                        });
+                                    }),
+                            ),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_bright())
+                                .child(format!(
+                                    "{} (Jaccard ≥ 25%)",
+                                    lang.t("高重叠题材对（建议合并）", "高重疊題材對（建議合併）", "High-Overlap Genre Pairs")
+                                )),
+                        )
+                        .child(ov_list),
+                );
+            }
+
+            if !oversized.is_empty() {
+                let mut os_list = h_flex().flex_wrap().gap(px(6.0));
+                for item in oversized.iter().take(8) {
+                    os_list = os_list.child(pill(
+                        format!("{} ({} · {:.0}%)", item.name, item.count, item.share_pct),
+                        PillTone::Warn,
+                    ));
+                }
+                body = body.child(
+                    v_flex()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_bright())
+                                .child(lang.t(
+                                    "宽泛大类提醒（占比 ≥ 35%）",
+                                    "寬泛大類提醒（佔比 ≥ 35%）",
+                                    "Broad Genre Alert (≥ 35% of library)",
+                                )),
+                        )
+                        .child(os_list),
+                );
+            }
+
+            if !fragments.is_empty() {
+                let mut frag_wrap = h_flex().flex_wrap().gap(px(6.0));
+                for (idx, frag) in fragments.iter().take(20).enumerate() {
+                    let e_jump = entity.clone();
+                    let fname = frag.name.clone();
+                    frag_wrap = frag_wrap.child(
+                        div()
+                            .id(SharedString::from(format!("audit-frag-{}", idx)))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(RADIUS_SM)
+                            .cursor_pointer()
+                            .bg(rgba(0x060a11cc))
+                            .border_1()
+                            .border_color(hairline())
+                            .hover(|s| s.border_color(accent_border()).bg(accent_tint()))
+                            .text_xs()
+                            .text_color(text_color())
+                            .child(format!("{} ({})", frag.name, frag.count))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                e_jump.update(cx, |app, cx| {
+                                    app.selected_collection = Some(fname.clone());
+                                    app.game_filter = GameFilter::All;
+                                    app.rebuild_filtered_games(cx);
+                                    app.reset_game_scroll();
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_bright())
+                                .child(format!(
+                                    "{} ({})",
+                                    lang.t(
+                                        "碎片分类（≤3 款 · 点击跳转定位）",
+                                        "碎片分類（≤3 款 · 點擊跳轉定位）",
+                                        "Fragment Collections (≤3 games · Click to inspect)"
+                                    ),
+                                    fragments.len()
+                                )),
+                        )
+                        .child(frag_wrap),
+                );
+            }
+
+            dialog
+                .title(lang.t("分类质量体检", "分類品質體檢", "Collection Quality Audit"))
+                .w(px(620.0))
+                .child(body)
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            Button::new("audit-close")
+                                .primary()
+                                .small()
+                                .label(lang.t("完成", "完成", "Done"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
     pub fn open_clear_cache_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.ui_lang();
         let entity = cx.entity().clone();
@@ -1698,7 +2192,7 @@ impl SteamFolioApp {
 
     pub fn refresh_library(&mut self, cx: &App) {
         self.config = self.service.get_config();
-        let (games, plans, diag) = {
+        let (games, plans, diag, newly_added) = {
             let st = self.service.state.read().unwrap();
             let mut gvec: Vec<GameRecord> = st.games.values().cloned().collect();
             gvec.sort_by_cached_key(|g| {
@@ -1707,8 +2201,14 @@ impl SteamFolioApp {
                     g.display_name().to_lowercase(),
                 )
             });
-            (gvec, st.plans.clone(), st.last_diagnostics.clone())
+            (
+                gvec,
+                st.plans.clone(),
+                st.last_diagnostics.clone(),
+                st.newly_added_app_ids.clone(),
+            )
         };
+        self.newly_added_ids = newly_added;
 
         self.stats = LibraryStats {
             total: games.len(),
@@ -1818,6 +2318,7 @@ impl SteamFolioApp {
                 GameFilter::VisibleGames => {
                     g.app_type == "game" && !g.is_hidden && !g.is_non_steam
                 }
+                GameFilter::NewlyAdded => self.newly_added_ids.contains(&g.app_id),
                 GameFilter::Hidden => g.is_hidden,
                 GameFilter::Installed => g.is_installed,
                 GameFilter::Unplayed => g.playtime_minutes == 0,

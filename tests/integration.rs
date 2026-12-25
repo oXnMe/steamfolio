@@ -7,12 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use steamfolio::categorizer::{
-    detect_non_game_kind, detect_nsfw, steam_collection_cmp, CategorizationEngine, SORTED_EMOJIS,
+    audit_collection_quality, detect_non_game_kind, detect_nsfw, steam_collection_cmp,
+    CategorizationEngine, SORTED_EMOJIS,
 };
 use steamfolio::enricher::{
     apply_achievements_payload, apply_ai_payload, apply_igdb_payload, apply_reviews_payload,
-    apply_steamspy_payload, apply_store_browse_item, apply_store_payload, apply_wiki_payload,
-    clean_wiki_series_label, parse_pcgw_cargo_items, parse_release_year, parse_wikidata_bindings,
+    apply_steamcmd_payload, apply_steamspy_payload, apply_store_browse_item, apply_store_payload,
+    apply_wiki_payload, backfill_unresolved_tag_ids, clean_wiki_series_label,
+    parse_pcgw_cargo_items, parse_populartags_json, parse_release_year, parse_wikidata_bindings,
 };
 use steamfolio::local_reader::{
     compute_shortcut_appid, discover_accounts, parse_cloud_collections, steam_id64_to_account_id,
@@ -1152,7 +1154,7 @@ async fn test_mcp_jsonrpc_and_http_endpoint_workflow() {
     )
     .await
     .unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 10);
 
     // Notification returns None
     assert!(steamfolio::mcp::handle_mcp_jsonrpc(
@@ -1873,8 +1875,10 @@ fn test_shareable_json_and_markdown_export_sanitize_and_import_roundtrip() {
 
 #[test]
 fn test_updater_semver_changelog_and_bundle_detection() {
+    use steamfolio::ui::{parse_inline_markdown, InlineSpanKind};
     use steamfolio::updater::{
-        find_macos_app_bundle, is_newer_version, parse_latest_from_changelog, parse_semver,
+        find_macos_app_bundle, is_newer_version, parse_latest_from_changelog,
+        parse_release_tag_from_url, parse_section_from_changelog, parse_semver,
         parse_version_from_cargo_toml,
     };
 
@@ -1885,11 +1889,36 @@ fn test_updater_semver_changelog_and_bundle_detection() {
     assert!(!is_newer_version("1.0.10", "v1.0.2"));
     assert!(!is_newer_version("1.0.1", "v1.0.1"));
 
+    assert_eq!(
+        parse_release_tag_from_url("https://github.com/oXnMe/steamfolio/releases/tag/v1.0.3"),
+        Some("1.0.3".to_string())
+    );
+    assert_eq!(
+        parse_release_tag_from_url("https://github.com/oXnMe/steamfolio/releases/tag/v1.2.4?foo=bar"),
+        Some("1.2.4".to_string())
+    );
+    assert_eq!(
+        parse_release_tag_from_url("https://github.com/oXnMe/steamfolio/releases"),
+        None
+    );
+
     let sample_cl = "# Changelog\n\n## [v1.2.0] - 2026-12-26\n\n### 新增\n- 自动更新功能\n\n## [v1.0.1] - 2026-12-25\n- 旧修复\n";
     let (ver, notes) = parse_latest_from_changelog(sample_cl).unwrap();
     assert_eq!(ver, "1.2.0");
     assert!(notes.contains("自动更新功能"));
     assert!(!notes.contains("旧修复"));
+
+    let sec_101 = parse_section_from_changelog(sample_cl, "1.0.1").unwrap();
+    assert!(sec_101.contains("旧修复"));
+    assert!(!sec_101.contains("自动更新功能"));
+
+    let (plain, spans) = parse_inline_markdown("**分类体检**：新增 `audit_collection_quality` 工具");
+    assert_eq!(plain, "分类体检：新增 audit_collection_quality 工具");
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].1, InlineSpanKind::Bold);
+    assert_eq!(&plain[spans[0].0.clone()], "分类体检");
+    assert_eq!(spans[1].1, InlineSpanKind::Code);
+    assert_eq!(&plain[spans[1].0.clone()], "audit_collection_quality");
 
     let sample_toml = "[package]\nname = \"steamfolio\"\nversion = \"1.2.0\"\n";
     assert_eq!(parse_version_from_cargo_toml(sample_toml).as_deref(), Some("1.2.0"));
@@ -1902,4 +1931,276 @@ fn test_updater_semver_changelog_and_bundle_detection() {
         find_macos_app_bundle(Path::new("/Users/dev/project/target/release/steamfolio")),
         None
     );
+}
+
+#[test]
+fn test_cloud_writer_dynamic_collection_guard_and_plan_hash() {
+    use steamfolio::models::CollectionPlan;
+    use steamfolio::steam_writer::SteamCollectionWriter;
+
+    let tmp = TempDir::new().unwrap();
+    let userdata = tmp.path().join("userdata/12345");
+    let backup_root = tmp.path().join("backups");
+    let cloud_dir = userdata.join("config/cloudstorage");
+    fs::create_dir_all(&cloud_dir).unwrap();
+
+    // Seed an existing Steam dynamic collection (with `filterSpec`) using a managed-looking ID
+    let dyn_val = json!({
+        "id": "scate-dyn-clash",
+        "name": "My Dynamic Deck Games",
+        "added": [],
+        "removed": [],
+        "filterSpec": { "nFormatVersion": 2, "rgFilterGroups": [] }
+    });
+    let cloud_entries = json!([
+        [
+            "user-collections.scate-dyn-clash",
+            {
+                "key": "user-collections.scate-dyn-clash",
+                "timestamp": 1700000000,
+                "value": dyn_val.to_string(),
+                "version": "1",
+                "conflictResolutionMethod": "custom",
+                "strMethodId": "union-collections"
+            }
+        ]
+    ]);
+    fs::write(
+        cloud_dir.join("cloud-storage-namespace-1.json"),
+        serde_json::to_string(&cloud_entries).unwrap(),
+    )
+    .unwrap();
+
+    let writer = SteamCollectionWriter::new(&userdata, &backup_root, 12345);
+    let colliding_plans = vec![CollectionPlan {
+        collection_id: "scate-dyn-clash".into(),
+        name: "Colliding Static Plan".into(),
+        dimension: "custom".into(),
+        app_ids: vec![100, 200],
+        description: "test".into(),
+    }];
+
+    // 1. Writer MUST refuse to overwrite an existing dynamic collection (`filterSpec`)!
+    let err = writer
+        .apply_with_hash(&colliding_plans, false, true, None, "test")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("动态收藏夹") || err.to_string().contains("filterSpec"),
+        "Expected dynamic collection protection error, got: {}",
+        err
+    );
+
+    // 2. Non-colliding plan produces a deterministic `plan_hash` in preview_diff()
+    let safe_plans = vec![CollectionPlan {
+        collection_id: "scate-genre-safe".into(),
+        name: "02.[题材] 肉鸽".into(),
+        dimension: "genre".into(),
+        app_ids: vec![1145360, 646570],
+        description: "test".into(),
+    }];
+    let diff1 = writer.preview_diff(&safe_plans, false).unwrap();
+    let diff2 = writer.preview_diff(&safe_plans, false).unwrap();
+    let hash1 = diff1["plan_hash"].as_str().unwrap();
+    assert_eq!(hash1.len(), 40);
+    assert_eq!(hash1, diff2["plan_hash"].as_str().unwrap());
+
+    // 3. Passing a mismatched `plan_hash` MUST be rejected
+    let mismatch_err = writer
+        .apply_with_hash(&safe_plans, false, true, Some("0000deadbeef"), "test")
+        .unwrap_err();
+    assert!(mismatch_err.to_string().contains("plan_hash"));
+
+    // 4. Passing the exact `plan_hash` succeeds and preserves the dynamic collection untouched!
+    let res = writer
+        .apply_with_hash(&safe_plans, false, true, Some(hash1), "test")
+        .unwrap();
+    assert_eq!(res["plan_hash"].as_str(), Some(hash1));
+    let written = fs::read_to_string(cloud_dir.join("cloud-storage-namespace-1.json")).unwrap();
+    assert!(written.contains("filterSpec"));
+    assert!(written.contains("user-collections.scate-genre-safe"));
+}
+
+#[test]
+fn test_steamcmd_pics_fallback_and_dynamic_populartags() {
+    let pop_raw = r#"[
+        {"tagid": 19, "name": "Action"},
+        {"tagid": 999888, "name": "Mythic Sandbox"}
+    ]"#;
+    let extra = parse_populartags_json(pop_raw);
+    assert_eq!(extra.get(&999888).map(String::as_str), Some("Mythic Sandbox"));
+
+    let mut rec = GameRecord::new(17585);
+    rec.is_delisted = true;
+    rec.store_tag_ids.push(999888);
+
+    // Backfill unresolved tag IDs from dynamic populartags
+    backfill_unresolved_tag_ids(&mut rec, &extra);
+    assert!(rec.tags.contains_key("Mythic Sandbox"));
+
+    // Apply SteamCMD PICS payload for a delisted game
+    let pics = json!({
+        "status": "success",
+        "data": {
+            "17585": {
+                "common": {
+                    "name": "Archived Classic",
+                    "type": "Game",
+                    "developer": "Old Studio",
+                    "publisher": "Classic Pub",
+                    "steam_release_date": "1325376000",
+                    "oslist": "windows,macos",
+                    "store_tags": {
+                        "0": "19",
+                        "1": "29482",
+                        "2": "999888"
+                    },
+                    "languages": {
+                        "schinese": "1",
+                        "english": "1"
+                    }
+                }
+            }
+        }
+    });
+    apply_steamcmd_payload(&mut rec, &pics, Some(&extra));
+    assert_eq!(rec.name, "Archived Classic");
+    assert_eq!(rec.app_type, "game");
+    assert_eq!(rec.developers, vec!["Old Studio"]);
+    assert_eq!(rec.publishers, vec!["Classic Pub"]);
+    assert_eq!(rec.release_year, Some(2012));
+    assert!(rec.tags.contains_key("Action"));
+    assert!(rec.tags.contains_key("Souls-like"));
+    assert!(rec.tags.contains_key("Mythic Sandbox"));
+    assert!(rec.has_chinese());
+    assert!(rec.os_list.contains(&"macos".to_string()));
+}
+
+#[test]
+fn test_audit_collection_quality_jaccard_bloat_and_fragments() {
+    use steamfolio::models::CollectionPlan;
+
+    let mut games = BTreeMap::new();
+    for id in 1u64..=12 {
+        let mut g = GameRecord::new(id);
+        g.name = format!("Game {}", id);
+        g.app_type = "game".into();
+        if id == 12 {
+            g.assigned_categories.push("~ [特殊] 待分类 / 信息不足".into());
+        }
+        games.insert(id, g);
+    }
+
+    let plans = vec![
+        CollectionPlan {
+            collection_id: "g1".into(),
+            name: "02.[题材] 动作肉鸽".into(),
+            dimension: "genre".into(),
+            app_ids: vec![1, 2, 3, 4, 5],
+            description: "".into(),
+        },
+        CollectionPlan {
+            collection_id: "g2".into(),
+            name: "02.[题材] 动作冒险".into(),
+            dimension: "genre".into(),
+            app_ids: vec![1, 2, 3, 4, 6], // Jaccard = 4 / 6 = 0.667
+            description: "".into(),
+        },
+        CollectionPlan {
+            collection_id: "g3".into(),
+            name: "02.[题材] 类魂".into(),
+            dimension: "genre".into(),
+            app_ids: vec![1, 7], // fragment (<=3)
+            description: "".into(),
+        },
+        CollectionPlan {
+            collection_id: "g4".into(),
+            name: "02.[题材] 平台跳跃".into(),
+            dimension: "genre".into(),
+            app_ids: vec![1, 8, 9], // game #1 now has 4 genres -> bloated!
+            description: "".into(),
+        },
+    ];
+
+    let report = audit_collection_quality(&games, &plans, Some("genre"), 0.25, 3);
+    assert_eq!(report.visible_games, 12);
+    assert_eq!(report.bloated_games_count, 1);
+    assert_eq!(report.uncategorized_count, 1);
+    assert_eq!(report.fragment_collections.len(), 2);
+    assert!(!report.overlap_pairs.is_empty());
+    let top = &report.overlap_pairs[0];
+    assert_eq!(top.intersection, 4);
+    assert_eq!(top.union, 6);
+    assert!((top.jaccard - 0.667).abs() < 0.01);
+}
+
+#[tokio::test]
+async fn test_incremental_newly_added_and_mcp_audit_tool() {
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir = tmp.path().join("data");
+    let (sid64, _acc_id) = create_mock_steam_dir(&steam_root);
+
+    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    service
+        .update_config_patch(&json!({
+            "steam_path": steam_root.to_string_lossy(),
+            "steam_id64": sid64,
+        }))
+        .unwrap();
+
+    // First scan has no prior snapshot -> newly_added_count is 0
+    let d1 = service.scan_and_enrich(true, None, None).await.unwrap();
+    assert_eq!(d1["newly_added_count"], 0);
+
+    // Add a brand-new installed app manifest on disk before second scan
+    let steamapps = steam_root.join("steamapps");
+    fs::write(
+        steamapps.join("appmanifest_987654.acf"),
+        r#""AppState" { "appid" "987654" "name" "Brand New Indie Gem" "StateFlags" "4" }"#,
+    )
+    .unwrap();
+
+    let d2 = service.scan_and_enrich(true, None, None).await.unwrap();
+    assert_eq!(d2["newly_added_count"], 1);
+
+    // MCP `query_games(filter = "newly_added")` MUST return app 987654
+    let q_resp = steamfolio::mcp::handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "query_games",
+                "arguments": { "filter": "newly_added" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let q_text = q_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let q_json: Value = serde_json::from_str(q_text).unwrap();
+    assert_eq!(q_json["total_matched"], 1);
+    assert_eq!(q_json["games"][0]["app_id"], 987654);
+
+    // MCP `audit_collection_quality` tool MUST succeed and return structured JSON
+    let a_resp = steamfolio::mcp::handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "audit_collection_quality",
+                "arguments": { "dimension": "genre", "overlap_threshold": 0.25 }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(a_resp["result"]["isError"], json!(false));
+    let a_text = a_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let a_json: Value = serde_json::from_str(a_text).unwrap();
+    assert!(a_json.get("avg_genres_per_game").is_some());
+    assert!(a_json.get("overlap_pairs").is_some());
 }

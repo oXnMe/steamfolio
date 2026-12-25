@@ -185,7 +185,7 @@ pub fn is_steam_running() -> bool {
                 if len > 0 {
                     name_buf[63] = 0;
                     if let Ok(name) = CStr::from_ptr(name_buf.as_ptr() as *const c_char).to_str() {
-                        if name == "steam_osx" {
+                        if name == "steam_osx" || name == "steamwebhelper" {
                             return true;
                         }
                     }
@@ -222,7 +222,55 @@ pub fn is_steam_running() -> bool {
             fn CloseHandle(h_object: isize) -> i32;
         }
 
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut isize,
+            ) -> i32;
+            fn RegQueryValueExW(
+                hkey: isize,
+                lp_value_name: *const u16,
+                lp_reserved: *const u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(hkey: isize) -> i32;
+        }
+
         unsafe {
+            // 1. Check active Steam session via HKCU\Software\Valve\Steam\ActiveProcess\ActiveUser
+            // Win64 HKEY_CURRENT_USER = ((HKEY)(ULONG_PTR)((LONG)0x80000001)) = sign-extended -2147483647
+            const HKEY_CURRENT_USER: isize = (-2147483647_i32) as isize;
+            const KEY_READ: u32 = 0x20019;
+            let subkey: Vec<u16> = "Software\\Valve\\Steam\\ActiveProcess\0"
+                .encode_utf16()
+                .collect();
+            let valname: Vec<u16> = "ActiveUser\0".encode_utf16().collect();
+            let mut hkey: isize = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) == 0 {
+                let mut reg_type: u32 = 0;
+                let mut active_user: u32 = 0;
+                let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+                let q = RegQueryValueExW(
+                    hkey,
+                    valname.as_ptr(),
+                    std::ptr::null(),
+                    &mut reg_type,
+                    (&mut active_user as *mut u32) as *mut u8,
+                    &mut data_len,
+                );
+                RegCloseKey(hkey);
+                if q == 0 && active_user != 0 {
+                    return true;
+                }
+            }
+
+            // 2. Check running Steam processes (steam.exe + tray helper steamwebhelper.exe + steamservice.exe)
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE || snap == 0 {
                 return false;
@@ -238,7 +286,10 @@ pub fn is_steam_running() -> bool {
                         .position(|&c| c == 0)
                         .unwrap_or(entry.sz_exe_file.len());
                     let exe = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
-                    if exe.eq_ignore_ascii_case("steam.exe") {
+                    if exe.eq_ignore_ascii_case("steam.exe")
+                        || exe.eq_ignore_ascii_case("steamwebhelper.exe")
+                        || exe.eq_ignore_ascii_case("steamservice.exe")
+                    {
                         found = true;
                         break;
                     }

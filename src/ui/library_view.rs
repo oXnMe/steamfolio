@@ -225,6 +225,21 @@ impl SteamFolioApp {
                                     })),
                             )
                             .child(
+                                Button::new("lib-quality-audit")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ChartPie)
+                                    .label(lang.t("分类体检", "分類體檢", "Audit"))
+                                    .tooltip(lang.t(
+                                        "检查题材重叠度、碎片分类与臃肿项",
+                                        "檢查題材重疊度、碎片分類與臃腫項",
+                                        "Audit genre overlap, fragments, and bloat",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_quality_audit_dialog(window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("lib-goto-rules")
                                     .ghost()
                                     .small()
@@ -1034,7 +1049,12 @@ impl SteamFolioApp {
                             .flex_wrap()
                             .gap(px(5.0))
                             .children(GameFilter::ALL.iter().map(|&flt| {
-                                let label = flt.label(lang);
+                                let newly_cnt = self.newly_added_ids.len();
+                                let label: SharedString = if flt == GameFilter::NewlyAdded && newly_cnt > 0 {
+                                    format!("{} ({})", flt.label(lang), newly_cnt).into()
+                                } else {
+                                    flt.label(lang).into()
+                                };
                                 let is_on = self.game_filter == flt;
                                 div()
                                     .id(SharedString::from(format!("gf-{}", flt.id_slug())))

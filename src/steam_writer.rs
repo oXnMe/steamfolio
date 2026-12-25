@@ -6,6 +6,7 @@ use crate::models::{CollectionDiffItem, CollectionPlan, GameRecord};
 use anyhow::{anyhow, Result};
 use chrono::Local;
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -120,10 +121,13 @@ impl SteamCollectionWriter {
             "preserve_manual": count_action("preserve_manual"),
         });
 
+        let plan_hash = compute_plan_hash(&self.cloud_path, replace_manual, &items);
+
         Ok(json!({
             "cloud_path": self.cloud_path.to_string_lossy(),
             "cloud_exists": self.cloud_path.exists(),
             "steam_running": is_steam_running(),
+            "plan_hash": plan_hash,
             "summary": summary,
             "items": items,
         }))
@@ -136,6 +140,17 @@ impl SteamCollectionWriter {
         force: bool,
         action_label: &str,
     ) -> Result<Value> {
+        self.apply_with_hash(plans, replace_manual, force, None, action_label)
+    }
+
+    pub fn apply_with_hash(
+        &self,
+        plans: &[CollectionPlan],
+        replace_manual: bool,
+        force: bool,
+        expected_plan_hash: Option<&str>,
+        action_label: &str,
+    ) -> Result<Value> {
         if is_steam_running() && !force {
             return Err(anyhow!(
                 "检测到 Steam 客户端正在运行！为防止 Steam 退出时覆盖刚写入的分类，请先完全退出 Steam（或勾选强制写入 / --force）。"
@@ -143,6 +158,19 @@ impl SteamCollectionWriter {
         }
 
         let diff = self.preview_diff(plans, replace_manual)?;
+        if let Some(expected) = expected_plan_hash {
+            let trimmed = expected.trim();
+            if !trimmed.is_empty() {
+                let actual = diff.get("plan_hash").and_then(|v| v.as_str()).unwrap_or("");
+                if actual != trimmed {
+                    return Err(anyhow!(
+                        "计划摘要 (plan_hash) 不匹配（期望 {}，当前 {}），分类或 Steam 本地文件已发生变化，请重新调用 preview_steam_diff 确认后再写入。",
+                        trimmed,
+                        actual
+                    ));
+                }
+            }
+        }
         let backup_info = self.create_backup(action_label, &diff["summary"])?;
 
         let mut raw_entries: Vec<Value> = if self.cloud_path.exists() {
@@ -189,6 +217,10 @@ impl SteamCollectionWriter {
             let cid = key.trim_start_matches("user-collections.");
             let is_managed = cid.starts_with(MANAGED_ID_PREFIX);
             if !plan_by_key.contains_key(&key) && (is_managed || replace_manual) {
+                // Never soft-delete an existing Steam dynamic collection (`filterSpec`)
+                if entry_is_dynamic_collection(&arr[1]) {
+                    continue;
+                }
                 let already_deleted = arr[1]
                     .get("is_deleted")
                     .and_then(|v| v.as_bool())
@@ -233,6 +265,13 @@ impl SteamCollectionWriter {
 
             if let Some(&idx) = index_by_key.get(&key) {
                 let old_entry = &raw_entries[idx][1];
+                // Safety guard: never overwrite an existing Steam dynamic collection (`filterSpec`)
+                if entry_is_dynamic_collection(old_entry) {
+                    return Err(anyhow!(
+                        "托管 ID {} 与 Steam 动态收藏夹 (filterSpec) 冲突，已中止写入以保护原收藏夹。",
+                        key
+                    ));
+                }
                 let old_ver = parse_version_num(old_entry);
                 let old_ts = old_entry
                     .get("timestamp")
@@ -264,11 +303,14 @@ impl SteamCollectionWriter {
             }
         }
 
+        // Pre-write structural integrity & duplicate-key assertion so Steam never drops the namespace
+        validate_cloud_entries(&raw_entries)?;
         atomic_write_json(&self.cloud_path, &Value::Array(raw_entries))?;
 
         Ok(json!({
             "success": true,
             "cloud_path": self.cloud_path.to_string_lossy(),
+            "plan_hash": diff["plan_hash"],
             "backup": backup_info,
             "summary": diff["summary"],
         }))
@@ -426,6 +468,55 @@ fn parse_version_num(entry: &Value) -> i64 {
                 .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
         })
         .unwrap_or(1)
+}
+
+fn compute_plan_hash(cloud_path: &Path, replace_manual: bool, items: &[CollectionDiffItem]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(cloud_path.to_string_lossy().as_bytes());
+    hasher.update(if replace_manual { b":1:" } else { b":0:" });
+    if let Ok(serialized) = serde_json::to_vec(items) {
+        hasher.update(&serialized);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+fn entry_is_dynamic_collection(entry: &Value) -> bool {
+    if entry.get("is_deleted").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    let Some(val_str) = entry.get("value").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(val_str)
+        .ok()
+        .and_then(|v| v.get("filterSpec").cloned())
+        .is_some()
+}
+
+fn validate_cloud_entries(entries: &[Value]) -> Result<()> {
+    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(entries.len());
+    for (idx, item) in entries.iter().enumerate() {
+        let arr = item
+            .as_array()
+            .ok_or_else(|| anyhow!("云存储条目 #{} 不是合法数组结构", idx))?;
+        if arr.len() < 2 {
+            return Err(anyhow!("云存储条目 #{} 缺少 key/value", idx));
+        }
+        let key = arr[0]
+            .as_str()
+            .ok_or_else(|| anyhow!("云存储条目 #{} 的 key 非字符串", idx))?;
+        if !seen_keys.insert(key) {
+            return Err(anyhow!(
+                "检测到重复的云存储 key「{}」，已中止写入以防止 Steam 丢弃命名空间",
+                key
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn atomic_write_json(path: &Path, val: &Value) -> Result<()> {
