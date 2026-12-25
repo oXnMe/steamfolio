@@ -1,0 +1,94 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="SteamFolio — Steam 游戏库多维自动分类与 MCP Server" width="100%" />
+</p>
+
+<h1 align="center">SteamFolio</h1>
+
+<p align="center">
+  面向大库的 Steam 游戏库多维自动分类桌面应用与 MCP Server<br/>
+  使用 Rust 与 <a href="https://github.com/zed-industries/gpui">GPUI</a> 构建，支持 macOS (Apple Silicon) 与 Windows (x64)
+</p>
+
+<p align="center">
+  <a href="https://github.com/oXnMe/steamfolio/releases/latest"><img src="https://img.shields.io/github/v/release/oXnMe/steamfolio?label=Release&style=flat-square" alt="Latest Release"/></a>
+  <a href="https://github.com/oXnMe/steamfolio/actions"><img src="https://img.shields.io/github/actions/workflow/status/oXnMe/steamfolio/build.yml?label=CI%20Build&style=flat-square" alt="CI Build"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-38bdf8?style=flat-square" alt="License: MITNC-1.0"/></a>
+  <img src="https://img.shields.io/badge/Platform-macOS%20arm64%20%7C%20Windows%20x64-0ea5e9?style=flat-square" alt="Platforms"/>
+</p>
+
+---
+
+## 功能概览
+
+- **多来源读取完整游戏库**：融合本地 Steam 文件（`appinfo.vdf` 与 v42 分片缓存、`packageinfo.vdf`、`localconfig.vdf`、`libraryfolders.vdf`、`appmanifest_*.acf`、`cloud-storage-namespace-1.json`、`shortcuts.vdf`）以及 Steam Web API 与公开社区列表，完整识别已安装、已隐藏、已下架、家庭共享与非 Steam 项目；支持自动检测与手动浏览选择 Steam 目录。
+- **多维度自动分类与归类可解释**：按游玩状态、题材、联机模式、特性、好评率、系列 IP 与年份等维度自动整理游戏库；点击任意游戏可在右侧抽屉查看每条分类的判定依据，并支持单条排除、自定义置顶、分类合并与规则微调。
+- **外部元数据补全与多语言素材**：默认集成免密钥的 Wikidata 与 PCGamingWiki 补充系列与题材信息，亦可选配置 IGDB；界面支持简体中文、繁體中文与 English，游戏封面（`small_capsule`）与详情横幅（`header_image`）跟随所选语言优先加载并自动回退，并支持按需清理缓存重新拉取。
+- **与 Steam 客户端一致的侧边栏排序**：内置 5 套命名排序风格（`智能分层`、`纯净 Emoji`、`序号严格分组`、`自动分类沉底`、`简洁括号`），支持调整维度顺序与组内进度编号，排序规则参考 [Keylol 实测研究](https://keylol.com/t1047959-1-1)，应用内预览顺序与 Steam 侧边栏保持一致。
+- **安全写回与备份管理**：仅托管带有 `scate-` 前缀的自动分类，默认保护用户原有手动收藏夹；实时监测 Steam 客户端运行状态，写入前提供 Dry-Run Diff 预览、自动备份与原子写入，支持查看备份目录、回滚与删除历史备份，并通过单实例锁避免多开并发写入。
+- **内置 MCP Server**：支持 Stdio 与 Streamable HTTP 两种模式，提供 9 个工具供兼容 MCP 的客户端查询游戏库、整理待分类或碎片系列、调整规则、预览变更并写回 Steam。
+
+## 安装与使用
+
+### 下载桌面端
+
+前往最新的 [GitHub Release](https://github.com/oXnMe/steamfolio/releases/latest)（或查看全部 [Releases](https://github.com/oXnMe/steamfolio/releases)）下载对应平台的安装包：
+
+- **macOS (Apple Silicon)**：`SteamFolio-macOS-arm64.dmg`（打开镜像后将 `SteamFolio.app` 拖入「应用程序」）
+- **Windows (x64)**：`SteamFolio-x64.exe`（下载后直接运行）
+
+> **macOS 首次打开提示（Gatekeeper）**  
+> 本应用未进行 Apple Developer 付费公证签名，首次打开可能提示「无法验证开发者」或「已损坏，无法打开」，可任选以下方式放行：
+> 1. **手动放行**：先尝试双击打开一次，随后进入 **「系统设置 → 隐私与安全性」**，在底部「安全性」区域点击 **「仍要打开」**（部分版本也可右键 `SteamFolio.app` 选择「打开」）。
+> 2. **终端命令**：将应用拖入「应用程序」后，在终端移除下载隔离属性：
+>    ```bash
+>    xattr -r -d com.apple.quarantine /Applications/SteamFolio.app
+>    ```
+
+### 接入 MCP 客户端（可选）
+
+在应用内打开 **「设置 → MCP 服务」** 可直接复制当前环境对应的配置 JSON（两种模式在应用打开时均会自动实时同步界面）：
+
+- **Stdio 模式（推荐，应用关闭时同样可用）**
+  ```json
+  {
+    "mcpServers": {
+      "steamfolio": {
+        "command": "/path/to/steamfolio",
+        "args": ["--mcp"]
+      }
+    }
+  }
+  ```
+
+- **Streamable HTTP 模式（与应用窗口实时同步状态）**
+  ```json
+  {
+    "mcpServers": {
+      "steamfolio": {
+        "url": "http://127.0.0.1:27918/mcp"
+      }
+    }
+  }
+  ```
+
+内置工具：`get_library_summary`、`scan_library`、`query_games`、`list_collections`、`batch_enrich_games`、`manage_collections`、`update_categorization_config`、`preview_steam_diff`、`apply_to_steam`。
+
+## 从源码构建
+
+```bash
+# 运行测试与大库性能压测
+cargo test --release
+
+# 启动桌面应用
+cargo run --release
+
+# 以无头 MCP Stdio 模式运行
+cargo run --release -- --mcp
+
+# 打包 macOS 应用与 DMG 镜像
+bash scripts/bundle_macos.sh --online && bash scripts/package_dmg.sh
+```
+
+## 许可协议
+
+本项目采用 [MITNC-1.0](LICENSE) 协议发布，详情见 [LICENSE](LICENSE)。

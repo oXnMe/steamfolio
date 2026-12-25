@@ -1,0 +1,810 @@
+//! Built-in Model Context Protocol (MCP) server for SteamFolio.
+//! Supports both:
+//! - Standard `stdio` JSON-RPC 2.0 transport (`steamfolio --mcp`) for Cursor,
+//!   Antigravity, Windsurf, Cline, etc.
+//! - Streamable HTTP transport (`POST /mcp`) when the GUI app is running for live in-memory sync.
+
+use crate::models::{CustomRule, SeriesAliasRule};
+use crate::service::SteamCateService;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const SERVER_NAME: &str = "steamfolio";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "get_library_summary",
+            "description": "获取当前 Steam 账号的库概况、统计数据（可见游戏、隐藏、已下架、待分类等）、当前分类配置与全部已生成分类目录。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "scan_library",
+            "description": "扫描本地（及可选在线）Steam 游戏库并重新分类。默认 offline_only=true（毫秒级使用本地 VDF 与已缓存元数据）；传入 false 可联网补全商店与 Wikidata/PCGamingWiki 元数据。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "offline_only": {
+                        "type": "boolean",
+                        "description": "是否仅本地离线扫描（默认 true）",
+                        "default": true
+                    }
+                }
+            }
+        },
+        {
+            "name": "query_games",
+            "description": "分页查询游戏列表，支持按状态筛选（如待分类 uncategorized、已下架 delisted、非Steam non_steam、隐藏 hidden、已安装 installed、未玩 unplayed）、按分类名筛选或关键词搜索。返回精简字段以节省上下文 Token。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "string",
+                        "enum": ["all", "visible_games", "uncategorized", "delisted", "non_steam", "hidden", "installed", "unplayed"],
+                        "description": "筛选类型，默认 all"
+                    },
+                    "collection": {
+                        "type": "string",
+                        "description": "可选：只返回属于某分类（支持精确或子串匹配）的游戏"
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "可选：按游戏名、中文名、AppID、开发商或标签关键词搜索"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "每页返回数量（默认 50，最大 200）",
+                        "default": 50
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "分页偏移量（默认 0）",
+                        "default": 0
+                    }
+                }
+            }
+        },
+        {
+            "name": "list_collections",
+            "description": "列出已生成的 Steam 分类，可按维度（如 series / genre / developer / special）或最大游戏数（如 max_count=3 找出碎片分类）筛选，方便 Agent 发现并合并碎片分类。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dimension": {
+                        "type": "string",
+                        "description": "可选维度过滤：custom / play_status / genre / multiplayer / features / reception / length / era / series / developer / special"
+                    },
+                    "max_count": {
+                        "type": "integer",
+                        "description": "可选：仅返回游戏数 <= max_count 的分类（适合排查碎片分类）"
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "可选：按分类名关键词过滤"
+                    }
+                }
+            }
+        },
+        {
+            "name": "batch_enrich_games",
+            "description": "将 Agent 对游戏（尤其是已下架、非 Steam、缺少标签的待分类游戏）的分类标注批量写入 SteamFolio 本地缓存并立即重新分类。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "批量游戏标注列表",
+                        "items": {
+                            "type": "object",
+                            "required": ["app_id"],
+                            "properties": {
+                                "app_id": { "type": "integer", "description": "Steam AppID" },
+                                "tags": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "英文标准 Steam 玩法标签，如 Roguelike, Souls-like, Metroidvania, JRPG, Visual Novel, FPS, Survival Horror, City Builder, Deckbuilding, Puzzle, Platformer, Co-op"
+                                },
+                                "series": { "type": "string", "description": "所属系列名称（若无则留空）" },
+                                "is_nsfw": { "type": "boolean", "description": "是否为明确成人/R18内容" },
+                                "is_utility": { "type": "boolean", "description": "是否为工具/软件/原声带等非游戏" },
+                                "notes": { "type": "string", "description": "简短归类理由" }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "name": "manage_collections",
+            "description": "对分类执行合并、重命名、屏蔽/取消屏蔽、添加关键词系列归并、添加自定义规则或针对单游戏手动追加/排除分类，修改后立即持久保存并重算。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["merge", "rename", "ignore", "unignore", "add_series_alias", "add_custom_rule", "override_game"],
+                        "description": "操作类型"
+                    },
+                    "sources": { "type": "array", "items": { "type": "string" }, "description": "merge 时要合并的源分类名列表" },
+                    "target": { "type": "string", "description": "merge 后的目标分类名" },
+                    "from": { "type": "string", "description": "rename 原分类名" },
+                    "to": { "type": "string", "description": "rename 新分类名" },
+                    "name": { "type": "string", "description": "ignore/unignore 分类名，或 add_custom_rule 规则名称" },
+                    "series_name": { "type": "string", "description": "add_series_alias 的目标系列名" },
+                    "keywords": { "type": "array", "items": { "type": "string" }, "description": "add_series_alias 匹配的标题关键词列表" },
+                    "tags_any": { "type": "array", "items": { "type": "string" }, "description": "add_custom_rule 匹配的标签列表" },
+                    "developers_any": { "type": "array", "items": { "type": "string" }, "description": "add_custom_rule 匹配的开发商列表" },
+                    "name_regex": { "type": "string", "description": "add_custom_rule 匹配的游戏名正则" },
+                    "app_ids": { "type": "array", "items": { "type": "integer" }, "description": "add_custom_rule 指定的 AppID 列表" },
+                    "app_id": { "type": "integer", "description": "override_game 目标游戏 AppID" },
+                    "override_action": { "type": "string", "enum": ["add", "exclude", "reset"], "description": "override_game 子操作" },
+                    "category": { "type": "string", "description": "override_game 要追加或排除的分类名" }
+                }
+            }
+        },
+        {
+            "name": "update_categorization_config",
+            "description": "调整 SteamFolio 的命名风格、维度开关/排序、防碎片阈值与隔离设置，修改后立即重算分类。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "naming_style": {
+                        "type": "string",
+                        "enum": ["pinned_hybrid", "numbered", "emoji_sorted", "bottom_quiet", "bracket"],
+                        "description": "Steam 侧边栏命名排序风格"
+                    },
+                    "sub_item_logical_order": { "type": "boolean", "description": "组内是否按逻辑进度编号" },
+                    "dimension_order": { "type": "array", "items": { "type": "string" }, "description": "维度排序数组" },
+                    "dimensions": { "type": "object", "description": "维度开关映射，如 {\"developer\": false, \"era\": false}" },
+                    "max_genres_per_game": { "type": "integer" },
+                    "min_series_size": { "type": "integer" },
+                    "min_developer_games": { "type": "integer" },
+                    "min_collection_size": { "type": "integer" },
+                    "exclude_nsfw_from_general": { "type": "boolean" },
+                    "exclude_tools_from_genres": { "type": "boolean" },
+                    "exclude_hidden_games": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "preview_steam_diff",
+            "description": "干跑预览将要写入 Steam 客户端的分类变更（新增/更新/删除/保留手动分类）以及检测 Steam 客户端当前是否在运行。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "replace_manual": {
+                        "type": "boolean",
+                        "description": "是否清空用户原有手动分类（默认 false，强烈建议保持 false）",
+                        "default": false
+                    }
+                }
+            }
+        },
+        {
+            "name": "apply_to_steam",
+            "description": "自动备份当前 Steam 云收藏文件并将最新分类安全写入 Steam 客户端。若检测到 Steam 正在运行且 force=false 会拒绝写入以防覆盖。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "replace_manual": { "type": "boolean", "default": false },
+                    "force": { "type": "boolean", "default": false }
+                }
+            }
+        }
+    ])
+}
+
+/// Handle a single MCP JSON-RPC 2.0 request or notification.
+/// Returns `None` for notifications (no response required).
+pub async fn handle_mcp_jsonrpc(service: &Arc<SteamCateService>, req: Value) -> Option<Value> {
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications have no `id`
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap();
+
+    match method {
+        "initialize" => {
+            let client_ver = req
+                .pointer("/params/protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-03-26");
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": client_ver,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
+                    },
+                    "instructions": "SteamFolio MCP 服务：可查询用户完整 Steam 游戏库（含待分类、已下架、非 Steam 与碎片系列），通过 batch_enrich_games 为游戏补充标签/系列，通过 manage_collections 合并/重命名/屏蔽分类或添加规则，并通过 preview_steam_diff 与 apply_to_steam 安全写入 Steam。"
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": mcp_tool_definitions()
+            }
+        })),
+        "tools/call" => {
+            let tool_name = req
+                .pointer("/params/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = req
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match execute_tool(service, tool_name, &args).await {
+                Ok(data) => {
+                    if is_mutating_tool(tool_name) {
+                        service.notify_mcp_change(tool_name);
+                    }
+                    let pretty = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": pretty }],
+                            "isError": false
+                        }
+                    }))
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("工具执行失败: {}", err) }],
+                        "isError": true
+                    }
+                })),
+            }
+        }
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {}", method)
+            }
+        })),
+    }
+}
+
+fn is_mutating_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "scan_library"
+            | "batch_enrich_games"
+            | "manage_collections"
+            | "update_categorization_config"
+            | "apply_to_steam"
+    )
+}
+
+async fn execute_tool(
+    service: &Arc<SteamCateService>,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Value> {
+    match tool_name {
+        "get_library_summary" => {
+            let env = service.get_environment();
+            let cfg = service.get_config();
+            let st = service.state.read().unwrap();
+            let uncategorized_count = st
+                .games
+                .values()
+                .filter(|g| g.assigned_categories.iter().any(|c| c.contains("待分类")))
+                .count();
+            let visible_games = st
+                .games
+                .values()
+                .filter(|g| g.app_type == "game" && !g.is_hidden && !g.is_non_steam)
+                .count();
+            let cols: Vec<Value> = st
+                .plans
+                .iter()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "dimension": p.dimension,
+                        "count": p.app_ids.len(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "steam_running": env["steam_running"],
+                "active_steam_path": env["active_steam_path"],
+                "stats": {
+                    "total_items": st.games.len(),
+                    "visible_games": visible_games,
+                    "hidden": st.games.values().filter(|g| g.is_hidden).count(),
+                    "installed": st.games.values().filter(|g| g.is_installed).count(),
+                    "delisted": st.games.values().filter(|g| g.is_delisted).count(),
+                    "non_steam": st.games.values().filter(|g| g.is_non_steam).count(),
+                    "uncategorized": uncategorized_count,
+                    "collections_count": st.plans.len(),
+                },
+                "config_summary": {
+                    "naming_style": cfg.naming_style,
+                    "sub_item_logical_order": cfg.sub_item_logical_order,
+                    "max_genres_per_game": cfg.max_genres_per_game,
+                    "min_series_size": cfg.min_series_size,
+                    "min_developer_games": cfg.min_developer_games,
+                    "min_collection_size": cfg.min_collection_size,
+                    "dimensions": cfg.dimensions,
+                },
+                "collections": cols,
+            }))
+        }
+
+        "scan_library" => {
+            let offline_only = args
+                .get("offline_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            service.scan_and_enrich(offline_only, None, None).await
+        }
+
+        "query_games" => {
+            let filter = args.get("filter").and_then(|v| v.as_str()).unwrap_or("all");
+            let col_filter = args
+                .get("collection")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let search = args
+                .get("search")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+
+            let st = service.state.read().unwrap();
+            let mut matched: Vec<Value> = Vec::new();
+            let mut sorted_games: Vec<_> = st.games.values().collect();
+            sorted_games.sort_by(|a, b| {
+                b.playtime_minutes
+                    .cmp(&a.playtime_minutes)
+                    .then_with(|| a.app_id.cmp(&b.app_id))
+            });
+
+            let mut total_matched = 0usize;
+            for g in sorted_games {
+                let pass_filter = match filter {
+                    "visible_games" => g.app_type == "game" && !g.is_hidden && !g.is_non_steam,
+                    "uncategorized" => g.assigned_categories.iter().any(|c| c.contains("待分类")),
+                    "delisted" => g.is_delisted,
+                    "non_steam" => g.is_non_steam,
+                    "hidden" => g.is_hidden,
+                    "installed" => g.is_installed,
+                    "unplayed" => g.playtime_minutes == 0 && g.app_type == "game",
+                    _ => true,
+                };
+                if !pass_filter {
+                    continue;
+                }
+                if !col_filter.is_empty()
+                    && !g
+                        .assigned_categories
+                        .iter()
+                        .any(|c| c.to_lowercase().contains(&col_filter))
+                {
+                    continue;
+                }
+                if !search.is_empty() {
+                    let hit = g.display_name().to_lowercase().contains(&search)
+                        || g.name.to_lowercase().contains(&search)
+                        || g.app_id.to_string().contains(&search)
+                        || g.developers.iter().any(|d| d.to_lowercase().contains(&search))
+                        || g.tags.keys().any(|t| t.to_lowercase().contains(&search));
+                    if !hit {
+                        continue;
+                    }
+                }
+                if total_matched >= offset && matched.len() < limit {
+                    let mut top_tags: Vec<(&String, &i64)> = g.tags.iter().collect();
+                    top_tags.sort_by(|a, b| b.1.cmp(a.1));
+                    let tags_short: Vec<&str> =
+                        top_tags.into_iter().take(8).map(|(k, _)| k.as_str()).collect();
+                    matched.push(json!({
+                        "app_id": g.app_id,
+                        "name": g.name,
+                        "localized_name": g.localized_name,
+                        "app_type": g.app_type,
+                        "playtime_hours": (g.playtime_minutes as f64 / 60.0 * 10.0).round() / 10.0,
+                        "release_year": g.release_year,
+                        "developers": g.developers,
+                        "top_tags": tags_short,
+                        "wiki_series": g.wiki_series,
+                        "assigned_categories": g.assigned_categories,
+                        "is_delisted": g.is_delisted,
+                        "is_hidden": g.is_hidden,
+                    }));
+                }
+                total_matched += 1;
+            }
+
+            Ok(json!({
+                "total_matched": total_matched,
+                "offset": offset,
+                "limit": limit,
+                "returned": matched.len(),
+                "games": matched,
+            }))
+        }
+
+        "list_collections" => {
+            let dim = args
+                .get("dimension")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let max_count = args.get("max_count").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let search = args
+                .get("search")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+
+            let st = service.state.read().unwrap();
+            let list: Vec<Value> = st
+                .plans
+                .iter()
+                .filter(|p| dim.is_empty() || p.dimension == dim)
+                .filter(|p| max_count.map(|m| p.app_ids.len() <= m).unwrap_or(true))
+                .filter(|p| search.is_empty() || p.name.to_lowercase().contains(&search))
+                .map(|p| {
+                    let sample_names: Vec<String> = p
+                        .app_ids
+                        .iter()
+                        .take(5)
+                        .filter_map(|aid| st.games.get(aid).map(|g| g.display_name()))
+                        .collect();
+                    json!({
+                        "name": p.name,
+                        "dimension": p.dimension,
+                        "count": p.app_ids.len(),
+                        "sample_games": sample_names,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "total": list.len(),
+                "collections": list,
+            }))
+        }
+
+        "batch_enrich_games" => {
+            let items = args
+                .get("items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                anyhow::bail!("items 不能为空");
+            }
+            service.batch_apply_agent_enrichment(&items)
+        }
+
+        "manage_collections" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let cfg = service.get_config();
+            match action {
+                "merge" => {
+                    let sources: Vec<String> = args
+                        .get("sources")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let target = args
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if sources.len() < 2 || target.is_empty() {
+                        anyhow::bail!("merge 需要至少 2 个 sources 和非空 target");
+                    }
+                    let mut merges = cfg.category_merges;
+                    for s in &sources {
+                        if s != target {
+                            merges.insert(s.clone(), target.to_string());
+                        }
+                    }
+                    service.update_config_patch(&json!({ "category_merges": merges }))?;
+                    Ok(json!({ "ok": true, "merged": sources, "target": target }))
+                }
+                "rename" => {
+                    let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if from.is_empty() || to.is_empty() {
+                        anyhow::bail!("rename 需要非空 from 和 to");
+                    }
+                    let mut renames = cfg.category_renames;
+                    renames.insert(from.to_string(), to.to_string());
+                    service.update_config_patch(&json!({ "category_renames": renames }))?;
+                    Ok(json!({ "ok": true, "from": from, "to": to }))
+                }
+                "ignore" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        anyhow::bail!("ignore 需要非空 name");
+                    }
+                    let mut ignored = cfg.ignored_collections;
+                    if !ignored.iter().any(|x| x == name) {
+                        ignored.push(name.to_string());
+                    }
+                    service.update_config_patch(&json!({ "ignored_collections": ignored }))?;
+                    Ok(json!({ "ok": true, "ignored": name }))
+                }
+                "unignore" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let mut ignored = cfg.ignored_collections;
+                    ignored.retain(|x| x != name);
+                    service.update_config_patch(&json!({ "ignored_collections": ignored }))?;
+                    Ok(json!({ "ok": true, "unignored": name }))
+                }
+                "add_series_alias" => {
+                    let series_name = args
+                        .get("series_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let keywords: Vec<String> = args
+                        .get("keywords")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if series_name.is_empty() || keywords.is_empty() {
+                        anyhow::bail!("add_series_alias 需要非空 series_name 和 keywords");
+                    }
+                    let mut aliases = cfg.series_aliases;
+                    aliases.push(SeriesAliasRule {
+                        id: format!("mcp_sa_{}", chrono::Utc::now().timestamp_millis()),
+                        series_name: series_name.to_string(),
+                        keywords: keywords.clone(),
+                    });
+                    service.update_config_patch(&json!({ "series_aliases": aliases }))?;
+                    Ok(json!({ "ok": true, "series_name": series_name, "keywords": keywords }))
+                }
+                "add_custom_rule" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        anyhow::bail!("add_custom_rule 需要非空 name");
+                    }
+                    let str_vec = |k: &str| -> Vec<String> {
+                        args.get(k)
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let app_ids: Vec<u64> = args
+                        .get("app_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                        .unwrap_or_default();
+                    let mut rules = cfg.custom_rules;
+                    rules.push(CustomRule {
+                        id: format!("mcp_r_{}", chrono::Utc::now().timestamp_millis()),
+                        name: name.to_string(),
+                        enabled: true,
+                        dimension: "custom".to_string(),
+                        app_ids,
+                        name_regex: args
+                            .get("name_regex")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        tags_any: str_vec("tags_any"),
+                        developers_any: str_vec("developers_any"),
+                        ..Default::default()
+                    });
+                    service.update_config_patch(&json!({ "custom_rules": rules }))?;
+                    Ok(json!({ "ok": true, "rule_name": name }))
+                }
+                "override_game" => {
+                    let Some(aid) = args.get("app_id").and_then(|v| v.as_u64()) else {
+                        anyhow::bail!("override_game 需要 app_id");
+                    };
+                    let sub = args
+                        .get("override_action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("add");
+                    let cat = args
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let key = aid.to_string();
+                    let mut manual_add = cfg.manual_add;
+                    let mut manual_exclude = cfg.manual_exclude;
+                    match sub {
+                        "add" => {
+                            if cat.is_empty() {
+                                anyhow::bail!("override_game add 需要 category");
+                            }
+                            let list = manual_add.entry(key.clone()).or_default();
+                            if !list.iter().any(|x| x == cat) {
+                                list.push(cat.to_string());
+                            }
+                            if let Some(ex) = manual_exclude.get_mut(&key) {
+                                ex.retain(|x| x != cat);
+                            }
+                        }
+                        "exclude" => {
+                            if cat.is_empty() {
+                                anyhow::bail!("override_game exclude 需要 category");
+                            }
+                            let list = manual_exclude.entry(key.clone()).or_default();
+                            if !list.iter().any(|x| x == cat) {
+                                list.push(cat.to_string());
+                            }
+                            if let Some(ad) = manual_add.get_mut(&key) {
+                                ad.retain(|x| x != cat);
+                            }
+                        }
+                        "reset" => {
+                            manual_add.remove(&key);
+                            manual_exclude.remove(&key);
+                        }
+                        other => anyhow::bail!("未知 override_action: {}", other),
+                    }
+                    service.update_config_patch(&json!({
+                        "manual_add": manual_add,
+                        "manual_exclude": manual_exclude,
+                    }))?;
+                    Ok(json!({ "ok": true, "app_id": aid, "override_action": sub, "category": cat }))
+                }
+                other => anyhow::bail!("未知 action: {}", other),
+            }
+        }
+
+        "update_categorization_config" => {
+            let allowed: HashSet<&str> = [
+                "naming_style",
+                "sub_item_logical_order",
+                "dimension_order",
+                "dimensions",
+                "max_genres_per_game",
+                "min_series_size",
+                "min_developer_games",
+                "min_collection_size",
+                "exclude_nsfw_from_general",
+                "exclude_tools_from_genres",
+                "exclude_hidden_games",
+            ]
+            .into_iter()
+            .collect();
+            let mut filtered = serde_json::Map::new();
+            if let Some(obj) = args.as_object() {
+                for (k, v) in obj {
+                    if allowed.contains(k.as_str()) {
+                        filtered.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let updated = service.update_config_patch(&Value::Object(filtered))?;
+            let total_collections = service.state.read().unwrap().plans.len();
+            Ok(json!({
+                "ok": true,
+                "naming_style": updated.naming_style,
+                "sub_item_logical_order": updated.sub_item_logical_order,
+                "total_collections": total_collections,
+            }))
+        }
+
+        "preview_steam_diff" => {
+            let replace_manual = args
+                .get("replace_manual")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            service.preview_diff(replace_manual)
+        }
+
+        "apply_to_steam" => {
+            let replace_manual = args
+                .get("replace_manual")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            service.apply_to_steam(replace_manual, force)
+        }
+
+        other => anyhow::bail!("未知工具: {}", other),
+    }
+}
+
+/// Run MCP server over standard input / standard output (newline-delimited JSON-RPC 2.0).
+pub async fn run_stdio_server(service: Arc<SteamCateService>) -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut reader = BufReader::new(stdin);
+    let mut line = String::new();
+    let mut mcp_rx = service.subscribe_mcp_changes();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break; // EOF
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(req) => handle_mcp_jsonrpc(&service, req).await,
+            Err(e) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": format!("Parse error: {}", e) }
+            })),
+        };
+        if let Some(resp) = response {
+            let serialized = serde_json::to_string(&resp)?;
+            stdout.write_all(serialized.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+        // Push cross-process sync notification to a running GUI window (if any) without
+        // blocking the JSON-RPC response and before EOF can terminate the process.
+        while let Ok(tool_name) = mcp_rx.try_recv() {
+            let data_dir = service.data_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::single_instance::notify_running_gui_mcp_sync(&data_dir, &tool_name);
+            })
+            .await;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,197 @@
+name: Build SteamFolio
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "选择构建平台"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - macos
+          - windows
+      macos_runner:
+        description: "macOS Runner 选择（auto = 优先在线 self-hosted，离线自动回退 macos-latest）"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - self-hosted
+          - macos-latest
+          - macos-15
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Fast (~2s) pre-flight check: prefer an online local self-hosted macOS ARM64 runner
+  # on trusted events (push / tags / manual), and instantly fall back to macos-latest
+  # when offline, unconfigured, or on untrusted pull_request events.
+  resolve-macos-runner:
+    name: Resolve macOS Runner
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      mode: ${{ steps.pick.outputs.mode }}
+    steps:
+      - name: Select self-hosted or hosted macOS runner
+        id: pick
+        env:
+          RUNNER_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_CHOICE: ${{ inputs.macos_runner || 'auto' }}
+        run: |
+          # Security guard for public repo: pull_request MUST NEVER run on self-hosted runners
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo 'runner="macos-latest"' >> "$GITHUB_OUTPUT"
+            echo 'mode=hosted' >> "$GITHUB_OUTPUT"
+            echo "PR event -> using hosted macos-latest"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$MANUAL_CHOICE" != "auto" ]; then
+            if [ "$MANUAL_CHOICE" = "self-hosted" ]; then
+              echo 'runner=["self-hosted", "macOS", "ARM64"]' >> "$GITHUB_OUTPUT"
+              echo 'mode=self-hosted' >> "$GITHUB_OUTPUT"
+            else
+              echo "runner=\"$MANUAL_CHOICE\"" >> "$GITHUB_OUTPUT"
+              echo 'mode=hosted' >> "$GITHUB_OUTPUT"
+            fi
+            echo "Manual override -> $MANUAL_CHOICE"
+            exit 0
+          fi
+
+          if [ -z "$RUNNER_TOKEN" ]; then
+            echo "RUNNERS_READ_TOKEN secret not configured -> falling back to macos-latest"
+            echo 'runner="macos-latest"' >> "$GITHUB_OUTPUT"
+            echo 'mode=hosted' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          resp=$(curl -fsSL \
+            -H "Authorization: Bearer $RUNNER_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/actions/runners?per_page=100" || echo "{}")
+
+          online_mac=$(echo "$resp" | jq '
+            [(.runners // [])[]
+              | select(.status == "online")
+              | select(
+                  ([.labels[].name | ascii_downcase] | index("self-hosted")) != null
+                  and ([.labels[].name | ascii_downcase] | index("macos")) != null
+                  and ([.labels[].name | ascii_downcase] | index("arm64")) != null
+                )
+            ] | length
+          ')
+
+          echo "Online self-hosted macOS ARM64 runners: $online_mac"
+          if [ "${online_mac:-0}" -gt 0 ]; then
+            echo 'runner=["self-hosted", "macOS", "ARM64"]' >> "$GITHUB_OUTPUT"
+            echo 'mode=self-hosted' >> "$GITHUB_OUTPUT"
+            echo "Using online self-hosted macOS ARM64 runner"
+          else
+            echo 'runner="macos-latest"' >> "$GITHUB_OUTPUT"
+            echo 'mode=hosted' >> "$GITHUB_OUTPUT"
+            echo "No online self-hosted macOS runner -> falling back to macos-latest"
+          fi
+
+  build-macos:
+    name: Build (macOS-arm64 · ${{ needs.resolve-macos-runner.outputs.mode }})
+    needs: [resolve-macos-runner]
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: ${{ fromJson(needs.resolve-macos-runner.outputs.runner) }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build (hosted runner only)
+        if: needs.resolve-macos-runner.outputs.mode != 'self-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macOS-arm64
+
+      - name: Run release tests
+        run: cargo test --release
+
+      - name: Build macOS .app bundle & .dmg image
+        run: |
+          bash scripts/bundle_macos.sh --online
+          mkdir -p artifacts
+          bash scripts/package_dmg.sh artifacts/SteamFolio-macOS-arm64.dmg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SteamFolio-macOS-arm64
+          path: artifacts/SteamFolio-macOS-arm64.dmg
+
+  build-windows:
+    name: Build (Windows-x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: Windows-x64
+
+      - name: Run release tests
+        run: cargo test --release
+
+      - name: Build Windows x64 executable
+        shell: pwsh
+        run: |
+          cargo build --release
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Copy-Item "target/release/steamfolio.exe" "artifacts/SteamFolio-x64.exe"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SteamFolio-Windows-x64
+          path: artifacts/SteamFolio-x64.exe
+
+  release:
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true

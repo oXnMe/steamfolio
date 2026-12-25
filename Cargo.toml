@@ -1,0 +1,37 @@
+[package]
+name = "steamfolio"
+version = "1.0.0"
+edition = "2021"
+license-file = "LICENSE"
+repository = "https://github.com/oXnMe/steamfolio"
+description = "Native GPU-accelerated Rust desktop app (GPUI) & MCP Server for organizing Steam game libraries"
+
+[dependencies]
+anyhow = "1"
+axum = "0.7"
+chrono = { version = "0.4", features = ["serde"] }
+crc32fast = "1"
+dirs = "5"
+gpui = "0.3.0"
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui_platform = "0.3.0"
+open = "5"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "socks", "system-proxy"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync"] }
+urlencoding = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.4", features = ["util"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,2363 @@
+//! Comprehensive multi-dimensional Steam library categorization engine.
+
+use crate::models::{default_dimension_order, AppConfig, CollectionPlan, CustomRule, GameRecord};
+use regex::{Regex, RegexSet};
+use sha1::{Digest, Sha1};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MANAGED_ID_PREFIX: &str = "scate-";
+
+/// 11 universally-supported Emojis arranged in STRICT ASCENDING Unicode codepoint order!
+/// Because Steam sorts Emoji-prefixed collections strictly by Unicode codepoint ascending,
+/// assigning these by `dimension_order` guarantees exact visual order without numeric prefixes!
+pub const SORTED_EMOJIS: &[&str] = &[
+    "⚡", // U+26A1
+    "✨", // U+2728
+    "⭐", // U+2B50
+    "🎮", // U+1F3AE
+    "🏆", // U+1F3C6
+    "🏢", // U+1F3E2
+    "👥", // U+1F465
+    "📅", // U+1F4C5
+    "📚", // U+1F4DA
+    "📦", // U+1F4E6
+    "🔧", // U+1F527
+];
+
+fn dimension_bracket(dimension: &str) -> (&'static str, &'static str) {
+    match dimension {
+        "custom" => ("[自定]", "自定｜"),
+        "play_status" => ("[状态]", "状态｜"),
+        "genre" => ("[题材]", "题材｜"),
+        "multiplayer" => ("[联机]", "联机｜"),
+        "features" => ("[特性]", "特性｜"),
+        "reception" => ("[口碑]", "口碑｜"),
+        "length" => ("[体量]", "体量｜"),
+        "era" => ("[年代]", "年代｜"),
+        "series" => ("[系列]", "系列｜"),
+        "developer" => ("[厂商]", "厂商｜"),
+        "special" => ("[特殊]", "特殊｜"),
+        _ => ("[其他]", "其他｜"),
+    }
+}
+
+/// Exact replica of Steam Client's sidebar collection sorting algorithm (Keylol t1047959 verified):
+/// 1st char tier:
+///   0: `#` (0), `*` (1) — Steam's special top-pinned symbols
+///   1: `0`–`9` — ASCII lexicographical
+///   2: Emoji / Pictographs / Dingbats — Unicode codepoint ascending
+///   3: ASCII symbols `< 'A'` or `'['..='`'` — ASCII codepoint ascending
+///   4: ASCII letters `'A'..='Z'` / `'a'..='z'` — case-insensitive
+///   5: ASCII symbols `'{'..='~'` — ASCII codepoint ascending
+///   6: Other non-ASCII (zero-width space, CJK Chinese, etc.) — Unicode codepoint ascending
+/// 2nd char onward:
+///   Pure codepoint comparison (case-insensitive for ASCII letters), no `#`/`*`/Emoji boost.
+pub fn steam_collection_cmp(a: &str, b: &str) -> Ordering {
+    let mut ca = a.chars();
+    let mut cb = b.chars();
+    match (ca.next(), cb.next()) {
+        (None, None) => return Ordering::Equal,
+        (None, Some(_)) => return Ordering::Less,
+        (Some(_), None) => return Ordering::Greater,
+        (Some(fa), Some(fb)) => {
+            let ord = first_char_rank(fa).cmp(&first_char_rank(fb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+    }
+    loop {
+        match (ca.next(), cb.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(xa), Some(xb)) => {
+                let ka = if xa.is_ascii_alphabetic() {
+                    xa.to_ascii_uppercase() as u32
+                } else {
+                    xa as u32
+                };
+                let kb = if xb.is_ascii_alphabetic() {
+                    xb.to_ascii_uppercase() as u32
+                } else {
+                    xb as u32
+                };
+                let ord = ka.cmp(&kb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn is_steam_emoji_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x2190..=0x21FF
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27BF
+            | 0x2B00..=0x2BFF
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+fn first_char_rank(c: char) -> (u8, u32) {
+    match c {
+        '#' => (0, 0),
+        '*' => (0, 1),
+        '0'..='9' => (1, c as u32),
+        _ if is_steam_emoji_char(c) => (2, c as u32),
+        _ if c.is_ascii_alphabetic() => (4, c.to_ascii_uppercase() as u32),
+        '{' | '|' | '}' | '~' => (5, c as u32),
+        _ if c.is_ascii() => (3, c as u32),
+        _ => (6, c as u32),
+    }
+}
+
+/// Optional logical sub-item order inside naturally-ordered dimensions so Chinese Unicode order
+/// never scrambles progress/quality/era progression!
+fn sub_item_order(dimension: &str, slug: &str) -> Option<u8> {
+    match (dimension, slug) {
+        ("play_status", "playing_now") => Some(1),
+        ("play_status", "perfect_100") => Some(2),
+        ("play_status", "hundred_plus") => Some(3),
+        ("play_status", "deep") => Some(4),
+        ("play_status", "moderate") => Some(5),
+        ("play_status", "tried") => Some(6),
+        ("play_status", "dormant") => Some(7),
+        ("play_status", "unplayed") => Some(8),
+
+        ("reception", "masterpiece") => Some(1),
+        ("reception", "overwhelmingly_pos") => Some(2),
+        ("reception", "very_pos") => Some(3),
+        ("reception", "mixed_neg") => Some(4),
+
+        ("length", "short") => Some(1),
+        ("length", "medium") => Some(2),
+        ("length", "long") => Some(3),
+
+        ("era", "latest_2024") => Some(1),
+        ("era", "recent_2020_2023") => Some(2),
+        ("era", "golden_2011_2019") => Some(3),
+        ("era", "classic_2010") => Some(4),
+
+        ("multiplayer", "local_coop") => Some(1),
+        ("multiplayer", "online_coop") => Some(2),
+        ("multiplayer", "pvp") => Some(3),
+        ("multiplayer", "mmo") => Some(4),
+        ("multiplayer", "singleplayer_only") => Some(5),
+        _ => None,
+    }
+}
+
+/// Returns the ordered list of currently-enabled dimensions (deduplicated, preserving user order
+/// and appending any missing defaults). Disabled dimensions are omitted so numeric prefixes
+/// (`01`, `02`, ...) and Emoji slots remain contiguous without gaps.
+pub fn enabled_dimension_order(config: &AppConfig) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for k in config
+        .dimension_order
+        .iter()
+        .cloned()
+        .chain(default_dimension_order())
+    {
+        if seen.insert(k.clone()) && *config.dimensions.get(&k).unwrap_or(&true) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+fn numeric_slot_rank(dimension: &str, naming_style: &str, enabled_order: &[String]) -> usize {
+    match naming_style {
+        "pinned_hybrid" => enabled_order
+            .iter()
+            .filter(|d| d.as_str() != "custom" && d.as_str() != "special")
+            .position(|d| d == dimension)
+            .map(|i| i + 1)
+            .unwrap_or_else(|| {
+                enabled_order
+                    .iter()
+                    .filter(|d| d.as_str() != "custom" && d.as_str() != "special")
+                    .count()
+                    + 1
+            }),
+        "emoji_sorted" | "emoji" => enabled_order
+            .iter()
+            .position(|d| d == dimension)
+            .unwrap_or_else(|| if dimension == "custom" { 0 } else { enabled_order.len() }),
+        _ => {
+            let starts_with_custom =
+                enabled_order.first().map(|s| s.as_str()) == Some("custom");
+            enabled_order
+                .iter()
+                .position(|d| d == dimension)
+                .map(|i| if starts_with_custom { i } else { i + 1 })
+                .unwrap_or_else(|| {
+                    if dimension == "custom" {
+                        0
+                    } else if starts_with_custom {
+                        enabled_order.len()
+                    } else {
+                        enabled_order.len() + 1
+                    }
+                })
+        }
+    }
+}
+
+/// Slot badge displayed next to each dimension row in the Rules view.
+/// Disabled dimensions do not occupy a numeric/emoji slot and render `—`.
+pub fn format_dimension_slot_badge(
+    dimension: &str,
+    naming_style: &str,
+    enabled_order: &[String],
+) -> String {
+    if !enabled_order.iter().any(|d| d == dimension) {
+        return "—".into();
+    }
+    let rank = numeric_slot_rank(dimension, naming_style, enabled_order);
+    match naming_style {
+        "pinned_hybrid" => {
+            if dimension == "custom" {
+                "#置顶".into()
+            } else if dimension == "special" {
+                "~沉底".into()
+            } else {
+                format!("{:02}", rank)
+            }
+        }
+        "emoji_sorted" | "emoji" => SORTED_EMOJIS
+            .get(rank)
+            .copied()
+            .unwrap_or(*SORTED_EMOJIS.last().unwrap())
+            .into(),
+        "bottom_quiet" => format!("~{:02}", rank),
+        "bracket" => dimension_bracket(dimension).0.into(),
+        _ => format!("{:02}", rank),
+    }
+}
+
+pub fn format_category_name_ordered(
+    dimension: &str,
+    slug: &str,
+    label: &str,
+    naming_style: &str,
+    dim_order: &[String],
+    use_sub_order: bool,
+) -> String {
+    let rank = numeric_slot_rank(dimension, naming_style, dim_order);
+    let (bracket, emoji_tag) = dimension_bracket(dimension);
+    let sub_prefix = if use_sub_order {
+        sub_item_order(dimension, slug)
+            .map(|n| format!("{}.", n))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    match naming_style {
+        // Keylol-verified smart 3-tier layout:
+        // `#` pins custom/favorites to the very top, `01..09` orders enabled main dimensions contiguously, `~` sinks special/R18 to bottom!
+        "pinned_hybrid" => {
+            if dimension == "custom" {
+                format!("# {} {}", bracket, label)
+            } else if dimension == "special" {
+                format!("~ {} {}{}", bracket, sub_prefix, label)
+            } else {
+                format!("{:02}.{} {}{}", rank, bracket, sub_prefix, label)
+            }
+        }
+        // Strict monotonic Unicode-codepoint Emojis matching enabled dimension order without numbers!
+        "emoji_sorted" | "emoji" => {
+            let emoji = SORTED_EMOJIS
+                .get(rank)
+                .copied()
+                .unwrap_or(*SORTED_EMOJIS.last().unwrap());
+            format!("{} {}{}{}", emoji, emoji_tag, sub_prefix, label)
+        }
+        // Sinks ALL auto-collections below English/Numeric/Emoji manual collections using `~` (U+007E)!
+        "bottom_quiet" => {
+            format!("~{:02}.{} {}{}", rank, bracket, sub_prefix, label)
+        }
+        "bracket" => {
+            format!("{} {}{}", bracket, sub_prefix, label)
+        }
+        // "numbered"
+        _ => {
+            format!("{:02}.{} {}{}", rank, bracket, sub_prefix, label)
+        }
+    }
+}
+
+pub fn format_category_name(dimension: &str, label: &str, naming_style: &str) -> String {
+    let default_order = default_dimension_order();
+    format_category_name_ordered(dimension, "", label, naming_style, &default_order, false)
+}
+
+pub fn make_collection_id(dimension: &str, slug_key: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(format!("{}:{}", dimension, slug_key).as_bytes());
+    let hash = hasher.finalize();
+    let hex: String = hash.iter().take(5).map(|b| format!("{:02x}", b)).collect();
+    let safe_dim: String = dimension
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    format!("{}{}-{}", MANAGED_ID_PREFIX, safe_dim, hex)
+}
+
+struct GenreRule {
+    key: &'static str,
+    label: &'static str,
+    primary_tags: &'static [&'static str],
+    secondary_tags: &'static [&'static str],
+    store_genres: &'static [&'static str],
+    base_threshold: f64,
+}
+
+const GENRE_RULES: &[GenreRule] = &[
+    GenreRule {
+        key: "souls_like",
+        label: "魂类 / 高难动作",
+        primary_tags: &["Souls-like"],
+        secondary_tags: &["Dark Fantasy", "Difficult", "Boss Rush"],
+        store_genres: &[],
+        base_threshold: 2.8,
+    },
+    GenreRule {
+        key: "metroidvania",
+        label: "银河恶魔城",
+        primary_tags: &["Metroidvania", "Roguevania"],
+        secondary_tags: &["2D Platformer", "Exploration", "Side Scroller"],
+        store_genres: &[],
+        base_threshold: 2.8,
+    },
+    GenreRule {
+        key: "roguelike",
+        label: "肉鸽 / Roguelike",
+        primary_tags: &[
+            "Roguelike",
+            "Roguelite",
+            "Action Roguelike",
+            "Traditional Roguelike",
+            "Roguelike Deckbuilder",
+            "Roguevania",
+        ],
+        secondary_tags: &["Procedural Generation", "Perma Death", "Bullet Heaven"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "jrpg",
+        label: "日式角色扮演 / JRPG",
+        primary_tags: &["JRPG"],
+        secondary_tags: &["Anime", "Turn-Based Combat", "Party-Based RPG", "Story Rich"],
+        store_genres: &[],
+        base_threshold: 2.8,
+    },
+    GenreRule {
+        key: "crpg",
+        label: "欧美硬核 / CRPG",
+        primary_tags: &["CRPG", "Dungeons & Dragons"],
+        secondary_tags: &["Isometric", "Choices Matter", "Party-Based RPG", "Real-Time with Pause"],
+        store_genres: &[],
+        base_threshold: 2.8,
+    },
+    GenreRule {
+        key: "arpg",
+        label: "动作角色扮演 / ARPG",
+        primary_tags: &["Action RPG", "Looter Shooter"],
+        secondary_tags: &["Loot", "Hack and Slash", "Open World", "RPG"],
+        store_genres: &[],
+        base_threshold: 2.6,
+    },
+    GenreRule {
+        key: "rpg_general",
+        label: "角色扮演 / RPG",
+        primary_tags: &["RPG", "Party-Based RPG", "Turn-Based RPG", "RPGMaker"],
+        secondary_tags: &["Character Customization", "Story Rich", "Fantasy"],
+        store_genres: &["RPG", "角色扮演"],
+        base_threshold: 2.0,
+    },
+    GenreRule {
+        key: "fps",
+        label: "第一人称射击 / FPS",
+        primary_tags: &["FPS", "Boomer Shooter", "Arena Shooter", "Hero Shooter", "Looter Shooter"],
+        secondary_tags: &["First-Person", "Shooter", "Gun Customization", "Sniper"],
+        store_genres: &[],
+        base_threshold: 2.6,
+    },
+    GenreRule {
+        key: "tps_shmup",
+        label: "射击 / 弹幕 / 俯视角",
+        primary_tags: &[
+            "Third-Person Shooter",
+            "Shoot 'Em Up",
+            "Twin Stick Shooter",
+            "Top-Down Shooter",
+            "Bullet Hell",
+            "On-Rails Shooter",
+        ],
+        secondary_tags: &["Shooter", "Arcade"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "hack_slash",
+        label: "动作 / 砍杀 / 清版",
+        primary_tags: &[
+            "Hack and Slash",
+            "Character Action Game",
+            "Beat 'em up",
+            "Spectacle fighter",
+            "Swordplay",
+        ],
+        secondary_tags: &["Action", "Fast-Paced", "Martial Arts", "Ninja"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "action_adventure",
+        label: "动作冒险",
+        primary_tags: &["Action-Adventure", "Immersive Sim"],
+        secondary_tags: &["Action", "Adventure", "Third Person", "Open World", "Exploration", "Cinematic"],
+        store_genres: &["Action", "Adventure", "动作", "冒险"],
+        base_threshold: 2.2,
+    },
+    GenreRule {
+        key: "grand_strategy",
+        label: "大战略 / 4X / 回合策略",
+        primary_tags: &["Grand Strategy", "4X", "Turn-Based Strategy", "Wargame", "Political Sim"],
+        secondary_tags: &["Strategy", "Diplomacy", "Historical", "Hex Grid"],
+        store_genres: &[],
+        base_threshold: 2.6,
+    },
+    GenreRule {
+        key: "tactical_srpg",
+        label: "战棋 / 回合战术",
+        primary_tags: &["Turn-Based Tactics", "Tactical RPG", "Strategy RPG", "Auto Battler"],
+        secondary_tags: &["Tactical", "Grid-Based Movement", "Turn-Based"],
+        store_genres: &[],
+        base_threshold: 2.6,
+    },
+    GenreRule {
+        key: "rts_td",
+        label: "即时战略 / 塔防",
+        primary_tags: &["RTS", "Tower Defense", "Real Time Tactics", "MOBA"],
+        secondary_tags: &["Strategy", "Base Building", "Real-Time"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "strategy_general",
+        label: "策略 / SLG",
+        primary_tags: &["Strategy"],
+        secondary_tags: &["Tactical", "Turn-Based", "Resource Management", "War"],
+        store_genres: &["Strategy", "策略"],
+        base_threshold: 2.0,
+    },
+    GenreRule {
+        key: "city_automation",
+        label: "模拟经营 / 建造 / 自动化",
+        primary_tags: &["City Builder", "Colony Sim", "Automation", "Management", "God Game", "Shop Keeper"],
+        secondary_tags: &["Building", "Base Building", "Resource Management", "Economy", "Simulation"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "survival_sandbox",
+        label: "生存建造 / 沙盒",
+        primary_tags: &["Open World Survival Craft", "Survival", "Sandbox"],
+        secondary_tags: &["Crafting", "Base Building", "Open World", "Exploration", "Zombies"],
+        store_genres: &[],
+        base_threshold: 2.6,
+    },
+    GenreRule {
+        key: "card_board",
+        label: "卡牌构筑 / 桌游",
+        primary_tags: &[
+            "Deckbuilding",
+            "Roguelike Deckbuilder",
+            "Card Battler",
+            "Card Game",
+            "Trading Card Game",
+            "Board Game",
+            "Tabletop",
+            "Solitaire",
+            "Mahjong",
+        ],
+        secondary_tags: &["Turn-Based", "Strategy", "Dice"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "puzzle_detective",
+        label: "解谜 / 推理 / 侦探",
+        primary_tags: &[
+            "Puzzle",
+            "Puzzle-Platformer",
+            "Detective",
+            "Mystery",
+            "Investigation",
+            "Escape Room",
+            "Sokoban",
+            "Logic",
+            "Point & Click",
+            "Hidden Object",
+            "Match 3",
+        ],
+        secondary_tags: &["Short", "Time Manipulation", "Minimalist"],
+        store_genres: &[],
+        base_threshold: 2.4,
+    },
+    GenreRule {
+        key: "platformer",
+        label: "平台跳跃",
+        primary_tags: &["Platformer", "2D Platformer", "3D Platformer", "Precision Platformer", "Collectathon"],
+        secondary_tags: &["Side Scroller", "Parkour", "Runner"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "visual_novel",
+        label: "视觉小说 / 影游 / 互动剧情",
+        primary_tags: &[
+            "Visual Novel",
+            "Interactive Fiction",
+            "Choose Your Own Adventure",
+            "FMV",
+            "Dating Sim",
+            "Otome",
+            "Text-Based",
+        ],
+        secondary_tags: &["Story Rich", "Multiple Endings", "Choices Matter", "Anime", "Romance"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "horror",
+        label: "恐怖 / 惊悚",
+        primary_tags: &["Horror", "Psychological Horror", "Survival Horror", "Jump Scare", "Lovecraftian"],
+        secondary_tags: &["Dark", "Thriller", "Atmospheric", "Zombies"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "stealth",
+        label: "潜行 / 刺客",
+        primary_tags: &["Stealth", "Heist"],
+        secondary_tags: &["Tactical", "Assassination", "Immersive Sim"],
+        store_genres: &[],
+        base_threshold: 2.8,
+    },
+    GenreRule {
+        key: "fighting",
+        label: "格斗竞技",
+        primary_tags: &["Fighting", "2D Fighter", "3D Fighter", "Wrestling", "Boxing"],
+        secondary_tags: &["Martial Arts", "Competitive", "Arcade"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "racing_sports",
+        label: "竞速 / 体育",
+        primary_tags: &[
+            "Racing",
+            "Sports",
+            "Driving",
+            "Automobile Sim",
+            "Combat Racing",
+            "Football (Soccer)",
+            "Basketball",
+            "Golf",
+            "Tennis",
+            "Skateboarding",
+            "Flight",
+        ],
+        secondary_tags: &["Offroad", "Bikes", "Time Attack"],
+        store_genres: &["Racing", "Sports", "竞速", "体育"],
+        base_threshold: 2.2,
+    },
+    GenreRule {
+        key: "rhythm_music",
+        label: "音乐 / 节奏",
+        primary_tags: &["Rhythm", "Music", "Music-Based Procedural Generation"],
+        secondary_tags: &["Great Soundtrack", "Arcade", "Fast-Paced"],
+        store_genres: &[],
+        base_threshold: 2.5,
+    },
+    GenreRule {
+        key: "cozy_farming",
+        label: "休闲 / 治愈 / 种田 / 挂机",
+        primary_tags: &["Cozy", "Farming Sim", "Life Sim", "Wholesome", "Idler", "Clicker", "Fishing", "Creature Collector"],
+        secondary_tags: &["Casual", "Relaxing", "Cute", "Agriculture", "Crafting"],
+        store_genres: &["Casual", "休闲"],
+        base_threshold: 2.3,
+    },
+    GenreRule {
+        key: "party_comedy",
+        label: "派对 / 欢乐互坑",
+        primary_tags: &["Party Game", "Social Deduction", "4 Player Local"],
+        secondary_tags: &["Funny", "Comedy", "Local Multiplayer", "Physics"],
+        store_genres: &[],
+        base_threshold: 2.6,
+    },
+    GenreRule {
+        key: "walking_narrative",
+        label: "步行模拟 / 叙事艺术",
+        primary_tags: &["Walking Simulator", "Narrative", "Dynamic Narration"],
+        secondary_tags: &["Atmospheric", "Story Rich", "Emotional", "Short", "Experimental"],
+        store_genres: &[],
+        base_threshold: 2.7,
+    },
+    GenreRule {
+        key: "simulation_general",
+        label: "模拟仿真",
+        primary_tags: &["Simulation", "Space Sim", "Job Simulator", "Medical Sim", "Hobby Sim"],
+        secondary_tags: &["Realistic", "Physics", "Trains", "Flight"],
+        store_genres: &["Simulation", "模拟"],
+        base_threshold: 2.2,
+    },
+];
+
+fn suppressed_parents(key: &str) -> &'static [&'static str] {
+    match key {
+        "jrpg" | "crpg" | "arpg" => &["rpg_general"],
+        "souls_like" | "metroidvania" | "hack_slash" => &["action_adventure"],
+        "grand_strategy" | "tactical_srpg" | "rts_td" => &["strategy_general"],
+        "city_automation" | "cozy_farming" => &["simulation_general"],
+        _ => &[],
+    }
+}
+
+struct CompiledGenreRule {
+    rule: &'static GenreRule,
+    primary_low: Vec<String>,
+    secondary_low: Vec<String>,
+    store_genres_low: Vec<String>,
+}
+
+fn compiled_genre_rules() -> &'static [CompiledGenreRule] {
+    static RULES: OnceLock<Vec<CompiledGenreRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        GENRE_RULES
+            .iter()
+            .map(|rule| CompiledGenreRule {
+                rule,
+                primary_low: rule.primary_tags.iter().map(|s| s.to_lowercase()).collect(),
+                secondary_low: rule.secondary_tags.iter().map(|s| s.to_lowercase()).collect(),
+                store_genres_low: rule.store_genres.iter().map(|s| s.to_lowercase()).collect(),
+            })
+            .collect()
+    })
+}
+
+fn match_known_series(text: &str) -> Option<&'static str> {
+    static SET: OnceLock<(RegexSet, Vec<&'static str>)> = OnceLock::new();
+    let (set, names) = SET.get_or_init(|| {
+        let defs: &[(&str, &str)] = &[
+            (r"(?i)\b(resident\s*evil|biohazard)\b|生化危机", "生化危机 / Resident Evil"),
+            (r"(?i)\bfinal\s*fantasy\b|最终幻想", "最终幻想 / Final Fantasy"),
+            (r"(?i)\bdark\s*souls\b|黑暗之魂", "黑暗之魂 / Dark Souls"),
+            (r"(?i)\belden\s*ring\b|艾尔登法环", "艾尔登法环 / Elden Ring"),
+            (r"(?i)\b(yakuza|like\s*a\s*dragon)\b|人中之龙|如龙", "如龙 / Like a Dragon"),
+            (r"(?i)\bpersona\b|女神异闻录", "女神异闻录 / Persona"),
+            (r"(?i)\bshin\s*megami\s*tensei\b|真[·・\s]?女神转生", "真·女神转生 / SMT"),
+            (r"(?i)\bthe\s*legend\s*of\s*heroes\b|\btrails\s*(in|of|from|to|through)\b|英雄传说|轨迹", "英雄传说 / 轨迹系列"),
+            (r"(?i)\bys\s*(i|ii|iii|iv|v|vi|vii|viii|ix|x|origin|memories|oath|celceta|nordics)\b|伊苏", "伊苏 / Ys"),
+            (r"(?i)\bcivilization\b|席德[·・]梅尔的文明|文明\s*[IVX\d]", "文明 / Civilization"),
+            (r"(?i)\btotal\s*war\b|全面战争", "全面战争 / Total War"),
+            (r"(?i)\bassassin'?s\s*creed\b|刺客信条", "刺客信条 / Assassin's Creed"),
+            (r"(?i)\bgrand\s*theft\s*auto\b|\bgta\b|侠盗猎车手", "侠盗猎车手 / GTA"),
+            (r"(?i)\bthe\s*elder\s*scrolls\b|\bskyrim\b|\boblivion\b|\bmorrowind\b|上古卷轴", "上古卷轴 / Elder Scrolls"),
+            (r"(?i)\bfallout\b|辐射", "辐射 / Fallout"),
+            (r"(?i)\bmonster\s*hunter\b|怪物猎人", "怪物猎人 / Monster Hunter"),
+            (r"(?i)\batelier\s+\w+|炼金工房", "炼金工房 / Atelier"),
+            (r"(?i)\btomb\s*raider\b|古墓丽影", "古墓丽影 / Tomb Raider"),
+            (r"(?i)\bdoom\b|毁灭战士", "毁灭战士 / DOOM"),
+            (r"(?i)\bhalf[\s\-]*life\b|半衰期|半条命", "半衰期 / Half-Life"),
+            (r"(?i)\bportal\b|传送门", "传送门 / Portal"),
+            (r"(?i)\bborderlands\b|\btiny\s*tina'?s\b|无主之地", "无主之地 / Borderlands"),
+            (r"(?i)\bbioshock\b|生化奇兵", "生化奇兵 / BioShock"),
+            (r"(?i)\bmetro\s*(2033|last\s*light|exodus|redux|awakening)\b|地铁[：:]", "地铁 / Metro"),
+            (r"(?i)\bthe\s*witcher\b|巫师", "巫师 / The Witcher"),
+            (r"(?i)\blego\b|乐高", "乐高 / LEGO"),
+            (r"(?i)\bage\s*of\s*empires\b|\bage\s*of\s*mythology\b|帝国时代", "帝国时代 / Age of Empires"),
+            (r"(?i)\bstar\s*wars\b|星球大战", "星球大战 / Star Wars"),
+            (r"(?i)\bbatman\b|蝙蝠侠", "蝙蝠侠 / Batman"),
+            (r"(?i)\bdishonored\b|耻辱", "耻辱 / Dishonored"),
+            (r"(?i)\bhitman\b|杀手\s*\d|杀手：", "杀手 / Hitman"),
+            (r"(?i)\bmetal\s*gear\b|合金装备|潜龙谍影", "合金装备 / Metal Gear"),
+            (r"(?i)\bdevil\s*may\s*cry\b|鬼泣", "鬼泣 / Devil May Cry"),
+            (r"(?i)\bstreet\s*fighter\b|街头霸王", "街头霸王 / Street Fighter"),
+            (r"(?i)\btekken\b|铁拳", "铁拳 / Tekken"),
+            (r"(?i)\bguilty\s*gear\b|罪恶装备", "罪恶装备 / Guilty Gear"),
+            (r"(?i)\bmortal\s*kombat\b|真人快打", "真人快打 / Mortal Kombat"),
+            (r"(?i)\bdivinity\b|神界", "神界 / Divinity"),
+            (r"(?i)\bbaldur'?s\s*gate\b|博德之门", "博德之门 / Baldur's Gate"),
+            (r"(?i)\bhollow\s*knight\b|空洞骑士", "空洞骑士 / Hollow Knight"),
+            (r"(?i)\bhades\b|哈迪斯", "哈迪斯 / Hades"),
+            (r"(?i)\bori\s+and\s+the\b|奥日|精灵与", "奥日 / Ori"),
+            (r"(?i)\bsubnautica\b|深海迷航", "深海迷航 / Subnautica"),
+            (r"(?i)\bdanganronpa\b|弹丸论破", "弹丸论破 / Danganronpa"),
+            (r"(?i)\b(ace\s*attorney|phoenix\s*wright|apollo\s*justice)\b|逆转裁判|大逆转裁判", "逆转裁判 / Ace Attorney"),
+            (r"(?i)\bsteins;?\s*gate\b|命运石之门", "命运石之门 / Steins;Gate"),
+            (r"(?i)\bzero\s*escape\b|极限脱出", "极限脱出 / Zero Escape"),
+            (r"(?i)\bsonic\b|索尼克", "索尼克 / Sonic"),
+            (r"(?i)\bmega\s*man\b|洛克人", "洛克人 / Mega Man"),
+            (r"(?i)\bcastlevania\b|恶魔城", "恶魔城 / Castlevania"),
+            (r"(?i)\bnier\b|尼尔", "尼尔 / NieR"),
+            (r"(?i)\btales\s*of\s+\w+", "传说系列 / Tales of"),
+            (r"(?i)\bkingdom\s*hearts\b|王国之心", "王国之心 / Kingdom Hearts"),
+            (r"(?i)\bdragon\s*quest\b|勇者斗恶龙", "勇者斗恶龙 / Dragon Quest"),
+            (r"(?i)\boctopath\s*traveler\b|歧路旅人|八方旅人", "歧路旅人 / Octopath Traveler"),
+            (r"(?i)\bdisgaea\b|魔界战记", "魔界战记 / Disgaea"),
+            (r"(?i)\bxcom\b|幽浮", "幽浮 / XCOM"),
+            (r"(?i)\bmount\s*&\s*blade\b|骑马与砍杀", "骑马与砍杀 / Mount & Blade"),
+            (r"(?i)\bcrusader\s*kings\b|王国风云|十字军之王", "王国风云 / Crusader Kings"),
+            (r"(?i)\beuropa\s*universalis\b|欧陆风云", "欧陆风云 / Europa Universalis"),
+            (r"(?i)\bhearts\s*of\s*iron\b|钢铁雄心", "钢铁雄心 / Hearts of Iron"),
+            (r"(?i)\bcities:\s*skylines\b|城市[：:]\s*天际线", "城市：天际线 / Cities: Skylines"),
+            (r"(?i)\btwo\s*point\b|双点", "双点 / Two Point"),
+            (r"(?i)\bpayday\b|收获日", "收获日 / PAYDAY"),
+            (r"(?i)\bleft\s*4\s*dead\b|求生之路", "求生之路 / Left 4 Dead"),
+            (r"(?i)\bcounter[\s\-]*strike\b|反恐精英", "反恐精英 / Counter-Strike"),
+            (r"(?i)\bcall\s*of\s*duty\b|使命召唤", "使命召唤 / Call of Duty"),
+            (r"(?i)\bbattlefield\b|战地风云|战地\s*\d", "战地 / Battlefield"),
+            (r"(?i)\bfar\s*cry\b|孤岛惊魂", "孤岛惊魂 / Far Cry"),
+            (r"(?i)\btom\s*clancy'?s\b|汤姆克兰西", "汤姆克兰西 / Tom Clancy's"),
+            (r"(?i)\bneed\s*for\s*speed\b|极品飞车", "极品飞车 / Need for Speed"),
+            (r"(?i)\bforza\b|极限竞速", "极限竞速 / Forza"),
+            (r"(?i)\bwarhammer\b|战锤", "战锤 / Warhammer"),
+            (r"(?i)\btouhou\b|东方", "东方Project / Touhou"),
+            (r"(?i)\bnekopara\b|巧克力和香子兰", "NEKOPARA"),
+            (r"(?i)\bs\.t\.a\.l\.k\.e\.r\b|潜行者", "潜行者 / S.T.A.L.K.E.R."),
+            (r"(?i)\bmafia\b|四海兄弟", "四海兄弟 / Mafia"),
+            (r"(?i)\bsaints\s*row\b|黑道圣徒", "黑道圣徒 / Saints Row"),
+            (r"(?i)\bjust\s*cause\b|正当防卫", "正当防卫 / Just Cause"),
+            (r"(?i)\bwatch\s*dogs\b|看门狗", "看门狗 / Watch Dogs"),
+            (r"(?i)\bdeus\s*ex\b|杀出重围", "杀出重围 / Deus Ex"),
+            (r"(?i)\bdragon\s*age\b|龙腾世纪", "龙腾世纪 / Dragon Age"),
+            (r"(?i)\bmass\s*effect\b|质量效应", "质量效应 / Mass Effect"),
+            (r"(?i)\bdead\s*space\b|死亡空间", "死亡空间 / Dead Space"),
+            (r"(?i)\bsilent\s*hill\b|寂静岭", "寂静岭 / Silent Hill"),
+            (r"(?i)\boutlast\b|逃生", "逃生 / Outlast"),
+            (r"(?i)\bamnesia\b|失忆症", "失忆症 / Amnesia"),
+            (r"(?i)\blittle\s*nightmares\b|小小梦魇", "小小梦魇 / Little Nightmares"),
+            (r"(?i)\brisk\s*of\s*rain\b|雨中冒险", "雨中冒险 / Risk of Rain"),
+            (r"(?i)\bdarkest\s*dungeon\b|暗黑地牢", "暗黑地牢 / Darkest Dungeon"),
+            (r"(?i)\bfrostpunk\b|冰汽时代", "冰汽时代 / Frostpunk"),
+            (r"(?i)\blife\s*is\s*strange\b|奇异人生", "奇异人生 / Life is Strange"),
+            (r"(?i)\btrine\b|三位一体", "三位一体 / Trine"),
+            (r"(?i)\bovercooked\b|胡闹厨房|煮糊了", "胡闹厨房 / Overcooked"),
+            (r"(?i)\ba\s*plague\s*tale\b|瘟疫传说", "瘟疫传说 / A Plague Tale"),
+            (r"(?i)\bnioh\b|仁王", "仁王 / Nioh"),
+            (r"(?i)\bdynasty\s*warriors\b|真[·・\s]?三国无双", "真·三国无双"),
+            (r"(?i)\bdarksiders\b|暗黑血统", "暗黑血统 / Darksiders"),
+            (r"(?i)\bwolfenstein\b|德军总部", "德军总部 / Wolfenstein"),
+            (r"(?i)\bquake\b|雷神之锤", "雷神之锤 / Quake"),
+            (r"(?i)\bserious\s*sam\b|英雄萨姆", "英雄萨姆 / Serious Sam"),
+            (r"(?i)\balan\s*wake\b|心灵杀手", "心灵杀手 / Alan Wake"),
+            (r"(?i)\bdying\s*light\b|消逝的光芒", "消逝的光芒 / Dying Light"),
+            (r"(?i)\bpathfinder\b|开拓者", "开拓者 / Pathfinder"),
+            (r"(?i)\bpillars\s*of\s*eternity\b|永恒之柱", "永恒之柱 / Pillars of Eternity"),
+            (r"(?i)\banno\s*\d{4}\b|纪元\s*\d{4}", "纪元 / Anno"),
+            (r"(?i)\btropico\b|海岛大亨", "海岛大亨 / Tropico"),
+            (r"(?i)\bcommand\s*&\s*conquer\b|命令与征服", "命令与征服 / C&C"),
+            (r"(?i)\bcompany\s*of\s*heroes\b|英雄连", "英雄连 / Company of Heroes"),
+            (r"(?i)\btorchlight\b|火炬之光", "火炬之光 / Torchlight"),
+            (r"(?i)\bwe\s*were\s*here\b", "We Were Here"),
+            (r"(?i)\bmonster\s*train\b|怪物火车", "怪物火车 / Monster Train"),
+            (r"(?i)\bhotline\s*miami\b|迈阿密热线", "迈阿密热线 / Hotline Miami"),
+            (r"(?i)\bblasphemous\b|亵渎|神之亵渎", "神之亵渎 / Blasphemous"),
+            (r"(?i)\bkingdom\s*rush\b|王国保卫战", "王国保卫战 / Kingdom Rush"),
+            (r"(?i)\bthe\s*room\b|未上锁的房间", "未上锁的房间 / The Room"),
+            (r"(?i)\b100\s+hidden\b", "100 Hidden 寻物系列"),
+            (r"(?i)\b(100\s+\w+\s+cats|cats\s+hidden\s+in|a\s+building\s+full\s+of\s+cats|a\s+tower\s+full\s+of\s+cats)\b", "寻找猫咪 / Hidden Cats"),
+            (r"(?i)\bzup!\s*\w*", "Zup! 系列"),
+            (r"(?i)\bqop\b", "qop 系列"),
+            (r"(?i)\bseek\s*girl\b", "Seek Girl"),
+            (r"(?i)\bfive\s+nights\s+at\s+freddy'?s\b", "玩具熊的五夜后宫 / FNAF"),
+            (r"(?i)\bfears\s+to\s+fathom\b", "Fears to Fathom"),
+            (r"(?i)\bsherlock\s+holmes\b|福尔摩斯", "福尔摩斯 / Sherlock Holmes"),
+            (r"(?i)\bdeponia\b|德波尼亚", "德波尼亚 / Deponia"),
+            (r"(?i)\bsyberia\b|塞伯利亚", "塞伯利亚 / Syberia"),
+            (r"(?i)\bsniper\s+elite\b|狙击精英", "狙击精英 / Sniper Elite"),
+            (r"(?i)\bworms\b|百战天虫", "百战天虫 / Worms"),
+            (r"(?i)\bsakura\s+(swim|spirit|angels|beach|fantasy|santa|dungeon|shrine|space|nova|magical|sadist|gamer|cupid|knight|mmo|succubus|forest|alien|gym)\b", "Sakura 视觉小说系列"),
+        ];
+        let pats: Vec<&str> = defs.iter().map(|(p, _)| *p).collect();
+        let names: Vec<&'static str> = defs.iter().map(|(_, n)| *n).collect();
+        (RegexSet::new(pats).unwrap(), names)
+    });
+    set.matches(text).into_iter().next().map(|idx| names[idx])
+}
+
+fn match_studio_alias(text: &str) -> Option<&'static str> {
+    static SET: OnceLock<(RegexSet, Vec<&'static str>)> = OnceLock::new();
+    let (set, names) = SET.get_or_init(|| {
+        let defs: &[(&str, &str)] = &[
+            (r"(?i)^valve\b", "Valve"),
+            (r"(?i)from\s*software", "FromSoftware"),
+            (r"(?i)\bcapcom\b", "Capcom / 卡普空"),
+            (r"(?i)\bparadox\b", "Paradox / P社"),
+            (r"(?i)\bsquare\s*enix\b", "Square Enix"),
+            (r"(?i)\bsega\b", "SEGA / 世嘉"),
+            (r"(?i)\batlus\b", "ATLUS"),
+            (r"(?i)\bubisoft\b", "Ubisoft / 育碧"),
+            (r"(?i)\bbandai\s*namco\b", "Bandai Namco / 万代南梦宫"),
+            (r"(?i)\bkoei\s*tecmo\b", "Koei Tecmo / 光荣特库摩"),
+            (r"(?i)\bdevolver\s*digital\b", "Devolver Digital"),
+            (r"(?i)\bsupergiant\s*games\b", "Supergiant Games"),
+            (r"(?i)\bklei\s*entertainment\b", "Klei Entertainment"),
+            (r"(?i)\blarian\s*studios\b", "Larian Studios"),
+            (r"(?i)\bcd\s*projekt\s*red\b", "CD Projekt Red"),
+            (r"(?i)\bbethesda\b", "Bethesda / B社"),
+            (r"(?i)\brockstar\b", "Rockstar Games"),
+            (r"(?i)\bobsidian\b", "Obsidian / 黑曜石"),
+            (r"(?i)\barkane\b", "Arkane Studios"),
+            (r"(?i)\b(nihon\s*)?falcom\b", "Nihon Falcom"),
+            (r"(?i)\bspike\s*chunsoft\b", "Spike Chunsoft"),
+            (r"(?i)\bannapurna\b", "Annapurna Interactive"),
+            (r"(?i)\bplaystation\b|sony\s*interactive", "PlayStation Studios"),
+            (r"(?i)\bxbox\s*game\s*studios\b", "Xbox Game Studios"),
+            (r"(?i)\belectronic\s*arts\b", "EA"),
+            (r"(?i)\b2k\b|firaxis", "2K / Firaxis"),
+            (r"(?i)\bkonami\b", "Konami / 科乐美"),
+            (r"(?i)\bteam17\b", "Team17"),
+            (r"(?i)\bhooded\s*horse\b", "Hooded Horse"),
+            (r"(?i)\bchucklefish\b", "Chucklefish"),
+            (r"(?i)\braw\s*fury\b", "Raw Fury"),
+            (r"(?i)\bfocus\s*(entertainment|home)\b", "Focus Entertainment"),
+            (r"(?i)\bthq\s*nordic\b", "THQ Nordic"),
+            (r"(?i)\bcreative\s*assembly\b", "Creative Assembly"),
+            (r"(?i)\bid\s*software\b", "id Software"),
+            (r"(?i)\bkojima\s*productions\b", "Kojima Productions"),
+            (r"(?i)\bremedy\s*entertainment\b", "Remedy"),
+            (r"(?i)\bgamera\s*games\b", "Gamera Games"),
+            (r"(?i)\b505\s*games\b", "505 Games"),
+            (r"(?i)\bcoffee\s*stain\b", "Coffee Stain"),
+        ];
+        let pats: Vec<&str> = defs.iter().map(|(p, _)| *p).collect();
+        let names: Vec<&'static str> = defs.iter().map(|(_, n)| *n).collect();
+        (RegexSet::new(pats).unwrap(), names)
+    });
+    set.matches(text).into_iter().next().map(|idx| names[idx])
+}
+
+pub fn detect_nsfw_reason(rec: &GameRecord) -> Option<&'static str> {
+    if rec.ai_is_nsfw {
+        return Some("AI/Agent 显式标注为成人/R18内容");
+    }
+    if rec.content_descriptors.contains(&3) {
+        return Some("Steam 官方成人色情内容标识 (Descriptor 3)");
+    }
+    if rec.igdb_themes.iter().any(|t| t.eq_ignore_ascii_case("Erotic")) {
+        return Some("IGDB 权威主题标注为 Erotic");
+    }
+    if rec.wiki_genres.iter().any(|g| {
+        let low = g.to_lowercase();
+        low.contains("eroge")
+            || low.contains("hentai")
+            || low.contains("pornograph")
+            || low == "adult video game"
+    }) {
+        return Some("Wiki 权威题材标注为成人/R18游戏");
+    }
+
+    let tag_low: HashMap<String, i64> = rec
+        .tags
+        .iter()
+        .map(|(k, &v)| (k.to_lowercase(), v))
+        .collect();
+    if tag_low.is_empty() {
+        return None;
+    }
+
+    // On Steam, Valve strictly enforces `content_descriptors` (1/3/4) for games containing sexual/nudity
+    // content. Mainstream all-ages games (like Cookie Clicker, AppID 1454400) are frequently brigaded
+    // with meme tags like "Hentai" / "NSFW" despite having ZERO sexual content descriptors from Valve.
+    // Never isolate a live Steam game solely from community meme tags when Valve declares no sexual descriptor!
+    let has_sexual_descriptor =
+        rec.content_descriptors.contains(&1) || rec.content_descriptors.contains(&4);
+    let has_steam_meta = !rec.is_non_steam
+        && !rec.is_delisted
+        && rec.sources.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "steam_store_batch" | "steam_store" | "appinfo.vdf"
+            )
+        });
+    if has_steam_meta && !has_sexual_descriptor {
+        return None;
+    }
+
+    let max_weight = tag_low.values().copied().max().unwrap_or(1).max(1);
+    let mut sorted: Vec<(&String, &i64)> = tag_low.iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(a.1));
+    let top4: HashSet<&str> = sorted.iter().take(4).map(|(k, _)| k.as_str()).collect();
+    let mainstream_guards = [
+        "open world",
+        "action rpg",
+        "crpg",
+        "souls-like",
+        "fps",
+        "grand strategy",
+        "cyberpunk",
+        "clicker",
+        "idler",
+    ];
+    let is_mainstream = mainstream_guards.iter().any(|g| top4.contains(g));
+
+    // When a game has official sexual content descriptor (1 or 4) OR is delisted/non-Steam (no descriptors),
+    // require explicit R18 tags to rank in top 4 AND hold >= 25% of top tag weight.
+    let strong_r18_tag = |name: &str| -> bool {
+        let w = tag_low.get(name).copied().unwrap_or(0);
+        w > 0 && top4.contains(name) && (w as f64 / max_weight as f64) >= 0.25
+    };
+
+    if !is_mainstream
+        && (strong_r18_tag("hentai")
+            || strong_r18_tag("nsfw")
+            || strong_r18_tag("adult content"))
+    {
+        return Some(if has_sexual_descriptor {
+            "Steam 色情/裸露分级 + 核心 R18 标签"
+        } else {
+            "核心高权重 R18 标签 (无官方分级数据)"
+        });
+    }
+
+    if tag_low.contains_key("sexual content")
+        && tag_low.contains_key("nudity")
+        && top4.contains("sexual content")
+        && !is_mainstream
+        && rec.content_descriptors.contains(&4)
+        && (tag_low.contains_key("anime")
+            || tag_low.contains_key("visual novel")
+            || tag_low.contains_key("dating sim"))
+    {
+        return Some("Steam 频繁色情/裸露分级 (Descriptor 4) + 成人向核心标签");
+    }
+    None
+}
+
+pub fn detect_nsfw(rec: &GameRecord) -> bool {
+    detect_nsfw_reason(rec).is_some()
+}
+
+pub fn detect_non_game_kind(rec: &GameRecord) -> Option<&'static str> {
+    static RUNTIME_RE: OnceLock<Regex> = OnceLock::new();
+    static DEMO_RE: OnceLock<Regex> = OnceLock::new();
+    static SOUNDTRACK_RE: OnceLock<Regex> = OnceLock::new();
+    static SERVER_RE: OnceLock<Regex> = OnceLock::new();
+
+    let runtime_re = RUNTIME_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(proton\s|steam\s+linux\s+runtime|steamworks\s+common|steamvr|steam\s+controller|source\s+sdk)").unwrap()
+    });
+    let demo_re = DEMO_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(playtest|closed\s*beta|open\s*beta|beta\s*test|test\s*server|public\s*test|pts|demo|prologue|trial\s*version)\b|试玩版|测试服|体验版|序章").unwrap()
+    });
+    let soundtrack_re = SOUNDTRACK_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(soundtrack|original\s*score|ost|artbook|art\s*book|digital\s*art)\b|原声带|原声集|美术集").unwrap()
+    });
+    let server_re = SERVER_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(dedicated\s*server|server\s*tool|modding\s*tool|editor|sdk)\b").unwrap()
+    });
+
+    let name_all = format!("{} {}", rec.name, rec.localized_name);
+
+    if runtime_re.is_match(&name_all) || rec.app_type == "config" {
+        return Some("runtime");
+    }
+    if matches!(rec.app_type.as_str(), "music" | "video") || soundtrack_re.is_match(&name_all) {
+        return Some("media");
+    }
+    if rec.app_type == "dlc" {
+        return Some("dlc");
+    }
+    if matches!(rec.app_type.as_str(), "demo" | "beta") || demo_re.is_match(&name_all) {
+        return Some("demo_beta");
+    }
+    if matches!(rec.app_type.as_str(), "tool" | "application")
+        || rec.ai_is_utility
+        || server_re.is_match(&name_all)
+    {
+        return Some("tool_software");
+    }
+
+    if !rec.tags.is_empty() {
+        let mut sorted: Vec<(&String, &i64)> = rec.tags.iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(a.1));
+        let top3: HashSet<&str> = sorted.iter().take(3).map(|(k, _)| k.as_str()).collect();
+        let utility_tags = [
+            "Utilities",
+            "Software",
+            "Design & Illustration",
+            "Animation & Modeling",
+            "Video Production",
+            "Audio Production",
+            "Photo Editing",
+            "Web Publishing",
+            "Software Training",
+            "Game Development",
+            "Benchmark",
+        ];
+        let game_guards = ["Simulation", "Strategy", "RPG", "Puzzle", "Adventure", "Action"];
+        if utility_tags.iter().any(|u| top3.contains(u))
+            && !game_guards.iter().any(|g| top3.contains(g))
+        {
+            return Some("tool_software");
+        }
+    }
+
+    None
+}
+
+pub fn extract_title_stem(name: &str) -> String {
+    static EDITION_RE: OnceLock<Regex> = OnceLock::new();
+    static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
+    static TAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static NUM_RE: OnceLock<Regex> = OnceLock::new();
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let edition_re = EDITION_RE.get_or_init(|| {
+        Regex::new(r"(?i)(\s*[-:–—]\s*(definitive|complete|ultimate|goty|game of the year|enhanced|remastered|director'?s\s*cut|anniversary|royal|golden|hd|deluxe|special|collector'?s|redux|legacy|standard|classic|expanded|final\s*cut|年度版|终极版|重制版|决定版|完全版|导演剪辑版).*$|\s+(definitive|complete|ultimate|goty|enhanced|remastered|hd|redux|deluxe)\s*(edition)?$|\s*\(\d{4}\)$)").unwrap()
+    });
+    let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"\s*[:：]\s*|\s+[–—-]\s+").unwrap());
+    let tail_re = TAIL_RE.get_or_init(|| {
+        Regex::new(r"(?i)\s+(?:[IVX]{1,4}|\d{1,2}|zero|origins?|returns?|reborn|reloaded)$").unwrap()
+    });
+    let num_re = NUM_RE.get_or_init(|| Regex::new(r"\s+\d+$").unwrap());
+    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
+
+    if name.trim().is_empty() {
+        return String::new();
+    }
+    let mut s = name.replace(['™', '®', '©'], "");
+    s = edition_re.replace_all(&s, "").trim().to_string();
+    let parts: Vec<&str> = split_re.splitn(&s, 2).collect();
+    if parts.len() > 1 && parts[0].trim().chars().count() >= 4 {
+        s = parts[0].trim().to_string();
+    }
+    s = tail_re.replace_all(&s, "").trim().to_string();
+    s = num_re.replace_all(&s, "").trim().to_string();
+    s = ws_re.replace_all(&s, " ").trim_matches(|c| matches!(c, ' ' | '-' | ':' | '_')).to_string();
+    s
+}
+
+pub fn normalize_studio(name: &str) -> String {
+    static SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let suffix_re = SUFFIX_RE.get_or_init(|| {
+        Regex::new(r"(?i),?\s*\b(inc\.?|ltd\.?|llc\.?|corp\.?|co\.?,?\s*ltd\.?|gmbh|s\.a\.|interactive|entertainment|studios?|games?)\b\.?").unwrap()
+    });
+
+    let raw = name.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(canonical) = match_studio_alias(raw) {
+        return canonical.to_string();
+    }
+    let cleaned = suffix_re
+        .replace_all(raw, "")
+        .trim_matches(|c| matches!(c, ' ' | ',' | '.' | '-'))
+        .to_string();
+    if cleaned.chars().count() >= 2 {
+        cleaned
+    } else {
+        raw.to_string()
+    }
+}
+
+pub struct CategorizationEngine {
+    config: AppConfig,
+}
+
+struct CompiledCustomRule<'a> {
+    rule: &'a CustomRule,
+    regex: Option<Regex>,
+    tags_any_low: Vec<String>,
+    tags_all_low: Vec<String>,
+    devs_any_low: Vec<String>,
+    pubs_any_low: Vec<String>,
+}
+
+impl CategorizationEngine {
+    pub fn new(config: AppConfig) -> Self {
+        Self { config }
+    }
+
+    fn dim_enabled(&self, dim: &str) -> bool {
+        *self.config.dimensions.get(dim).unwrap_or(&true)
+    }
+
+    /// Explain classification reasons for a single game on-demand (used by the Inspector Drawer,
+    /// ~0.03 ms per game without storing 50,000 reason strings across all snapshots).
+    pub fn explain_single_game(&self, rec: &GameRecord) -> BTreeMap<String, String> {
+        let mut single = BTreeMap::new();
+        single.insert(rec.app_id, rec.clone());
+        let mut cfg = self.config.clone();
+        cfg.min_collection_size = 1;
+        let engine = CategorizationEngine::new(cfg);
+        let _ = engine.categorize_inner(&mut single, true);
+        single
+            .remove(&rec.app_id)
+            .map(|r| r.category_reasons)
+            .unwrap_or_default()
+    }
+
+    pub fn categorize(&self, games: &mut BTreeMap<u64, GameRecord>) -> Vec<CollectionPlan> {
+        self.categorize_inner(games, true)
+    }
+
+    pub fn categorize_fast(
+        &self,
+        games: &mut BTreeMap<u64, GameRecord>,
+        collect_reasons: bool,
+    ) -> Vec<CollectionPlan> {
+        self.categorize_inner(games, collect_reasons)
+    }
+
+    fn categorize_inner(
+        &self,
+        games: &mut BTreeMap<u64, GameRecord>,
+        collect_reasons: bool,
+    ) -> Vec<CollectionPlan> {
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let style = self.config.naming_style.as_str();
+        let dim_order = enabled_dimension_order(&self.config);
+        let use_sub_order = self.config.sub_item_logical_order;
+
+        // Pre-parse manual_exclude / manual_add by u64 AppID (eliminates 50,000+ to_string() calls)
+        let manual_exclude_u64: HashMap<u64, &Vec<String>> = self
+            .config
+            .manual_exclude
+            .iter()
+            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
+            .collect();
+        let manual_add_u64: HashMap<u64, &Vec<String>> = self
+            .config
+            .manual_add
+            .iter()
+            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
+            .collect();
+
+        // Pre-compile custom rules ONCE per categorize() pass instead of per game!
+        let compiled_custom: Vec<CompiledCustomRule<'_>> = if self.dim_enabled("custom") {
+            self.config
+                .custom_rules
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|rule| {
+                    let regex = if rule.name_regex.is_empty() {
+                        None
+                    } else {
+                        Regex::new(&format!("(?i){}", rule.name_regex)).ok()
+                    };
+                    CompiledCustomRule {
+                        rule,
+                        regex,
+                        tags_any_low: rule.tags_any.iter().map(|s| s.to_lowercase()).collect(),
+                        tags_all_low: rule.tags_all.iter().map(|s| s.to_lowercase()).collect(),
+                        devs_any_low: rule.developers_any.iter().map(|s| s.to_lowercase()).collect(),
+                        pubs_any_low: rule.publishers_any.iter().map(|s| s.to_lowercase()).collect(),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Precompute (is_nsfw, non_game_kind) ONCE per game instead of 3x (main + series + developer)
+        let mut game_flags: HashMap<u64, (bool, Option<&'static str>)> =
+            HashMap::with_capacity(games.len());
+        for rec in games.values_mut() {
+            rec.assigned_categories.clear();
+            rec.category_reasons.clear();
+            game_flags.insert(rec.app_id, (detect_nsfw(rec), detect_non_game_kind(rec)));
+        }
+
+        let series_map = if self.dim_enabled("series") {
+            self.compute_series_clusters(games, &game_flags)
+        } else {
+            HashMap::new()
+        };
+        let dev_map = if self.dim_enabled("developer") {
+            self.compute_developer_clusters(games, &game_flags)
+        } else {
+            HashMap::new()
+        };
+
+        let mut plans: BTreeMap<String, CollectionPlan> = BTreeMap::new();
+        // Cache formatted (cname, cid) per (dimension, slug, label) — eliminates ~49,800 Sha1 + format! calls
+        let label_cache: RefCell<HashMap<(String, String, String), (String, String)>> =
+            RefCell::new(HashMap::with_capacity(256));
+
+        let assign = |rec: &mut GameRecord,
+                      plans: &mut BTreeMap<String, CollectionPlan>,
+                      dimension: &str,
+                      slug: &str,
+                      label: &str,
+                      reason: String| {
+            let (cname, cid) = {
+                let mut cache = label_cache.borrow_mut();
+                let key = (dimension.to_string(), slug.to_string(), label.to_string());
+                if let Some(pair) = cache.get(&key) {
+                    pair.clone()
+                } else {
+                    let pair = (
+                        format_category_name_ordered(
+                            dimension,
+                            slug,
+                            label,
+                            style,
+                            &dim_order,
+                            use_sub_order,
+                        ),
+                        make_collection_id(dimension, slug),
+                    );
+                    cache.insert(key, pair.clone());
+                    pair
+                }
+            };
+            if let Some(excluded) = manual_exclude_u64.get(&rec.app_id) {
+                if excluded.iter().any(|e| e == &cname || e == label || e == &cid) {
+                    return;
+                }
+            }
+            if !rec.assigned_categories.contains(&cname) {
+                rec.assigned_categories.push(cname.clone());
+                if collect_reasons {
+                    rec.category_reasons.insert(cname.clone(), reason.clone());
+                }
+            }
+            let plan = plans.entry(cid.clone()).or_insert_with(|| CollectionPlan {
+                collection_id: cid,
+                name: cname,
+                dimension: dimension.to_string(),
+                app_ids: Vec::new(),
+                description: reason,
+            });
+            // `games` is a sorted BTreeMap<u64, GameRecord>, so app_id is monotonically non-decreasing: O(1) dedup!
+            if plan.app_ids.last() != Some(&rec.app_id) {
+                plan.app_ids.push(rec.app_id);
+            }
+        };
+
+        for rec in games.values_mut() {
+            if self.config.exclude_hidden_games && rec.is_hidden {
+                continue;
+            }
+
+            let (is_nsfw, non_game_kind) = game_flags
+                .get(&rec.app_id)
+                .copied()
+                .unwrap_or((false, None));
+            let is_non_game = non_game_kind.is_some();
+
+            // 1. Special & edge cases
+            if self.dim_enabled("special") {
+                if is_nsfw {
+                    let reason = detect_nsfw_reason(rec)
+                        .unwrap_or("检测到成人内容标识或 R18 标签");
+                    assign(rec, &mut plans, "special", "nsfw_r18", "成人 / R18 隔离", reason.into());
+                }
+                if rec.is_non_steam {
+                    assign(rec, &mut plans, "special", "non_steam", "非 Steam 游戏", "来自本地 shortcuts.vdf".into());
+                }
+                if rec.is_delisted {
+                    assign(rec, &mut plans, "special", "delisted", "已下架 / 绝版游戏", "Steam 商店已下架或无页面".into());
+                }
+                if rec.is_family_shared {
+                    assign(rec, &mut plans, "special", "family_shared", "家庭共享 / 借玩", "非当前账号直接拥有或由家庭共享安装".into());
+                }
+                if rec.is_hidden {
+                    assign(rec, &mut plans, "special", "hidden", "已隐藏项目", "在 Steam 中标记为隐藏".into());
+                }
+                if rec.is_installed && !is_non_game {
+                    assign(rec, &mut plans, "special", "installed", "已安装 / 本地可玩", "检测到本地安装清单".into());
+                }
+                if rec.is_free && !is_non_game {
+                    assign(rec, &mut plans, "special", "free", "免费 / 喜加一", "Steam 商店免费或免费许可".into());
+                }
+                match non_game_kind {
+                    Some("runtime") => assign(rec, &mut plans, "special", "runtime", "运行库与兼容层 (Proton/SDK)", "系统工具/兼容层".into()),
+                    Some("tool_software") => assign(rec, &mut plans, "special", "software", "软件与实用工具", "应用/软件类型或实用工具标签".into()),
+                    Some("demo_beta") => assign(rec, &mut plans, "special", "demo_beta", "试玩版 / 测试服 / Beta", "Demo/Playtest/测试服".into()),
+                    Some("media") => assign(rec, &mut plans, "special", "media_ost", "原声带 / 视频 / 艺术集", "原声音乐或视频内容".into()),
+                    Some("dlc") => assign(rec, &mut plans, "special", "dlc", "DLC / 扩展包", "扩展内容".into()),
+                    _ => {}
+                }
+            }
+
+            if (is_nsfw && self.config.exclude_nsfw_from_general)
+                || (is_non_game && self.config.exclude_tools_from_genres)
+            {
+                self.apply_custom_and_manual(
+                    rec,
+                    &mut plans,
+                    is_non_game,
+                    &compiled_custom,
+                    &manual_add_u64,
+                    &assign,
+                );
+                continue;
+            }
+
+            // 2. Play status & progress
+            if self.dim_enabled("play_status") {
+                let pt = rec.playtime_minutes;
+                if rec.is_perfect_achievements() {
+                    let msg = format!("已解锁全部 {} 项成就", rec.achievements_total);
+                    assign(rec, &mut plans, "play_status", "perfect_100", "全成就 / 白金达成", msg);
+                }
+                if rec.playtime_2weeks_minutes > 0
+                    || (rec.last_played > 0 && (now_ts - rec.last_played) <= 30 * 86400)
+                {
+                    assign(rec, &mut plans, "play_status", "playing_now", "正在游玩 / 近期活跃", "近 30 天内游玩过".into());
+                }
+                if pt == 0 {
+                    assign(rec, &mut plans, "play_status", "unplayed", "从未游玩 / 喜加一积灰", "游玩时长为 0 分钟".into());
+                } else if pt < 120 {
+                    assign(rec, &mut plans, "play_status", "tried", "浅尝辄止 (<2小时)", format!("游玩 {} 分钟", pt));
+                } else if pt < 1200 {
+                    assign(rec, &mut plans, "play_status", "moderate", "中度游玩 (2~20小时)", format!("游玩 {:.1} 小时", pt as f64 / 60.0));
+                } else if pt < 6000 {
+                    assign(rec, &mut plans, "play_status", "deep", "深度沉迷 (20~100小时)", format!("游玩 {:.1} 小时", pt as f64 / 60.0));
+                } else {
+                    assign(rec, &mut plans, "play_status", "hundred_plus", "精神时光屋 (100小时+)", format!("游玩 {:.1} 小时", pt as f64 / 60.0));
+                }
+                if pt > 0 && rec.last_played > 0 && (now_ts - rec.last_played) > 365 * 86400 {
+                    assign(rec, &mut plans, "play_status", "dormant", "长期吃灰 (>1年未玩)", "超过一年未启动".into());
+                }
+            }
+
+            // 3. Refined genres
+            if self.dim_enabled("genre") {
+                let matched = self.score_genres(rec);
+                if !matched.is_empty() {
+                    let limit = self.config.max_genres_per_game.max(1);
+                    for (rule, score, why) in matched.into_iter().take(limit) {
+                        assign(
+                            rec,
+                            &mut plans,
+                            "genre",
+                            rule.key,
+                            rule.label,
+                            format!("标签匹配 ({}, 分值 {:.1})", why, score),
+                        );
+                    }
+                } else if self.config.include_uncategorized_bucket {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "genre",
+                        "uncategorized",
+                        "待分类 / 信息不足",
+                        "缺少足够题材标签，可开启 AI 兜底或手动归类".into(),
+                    );
+                }
+            }
+
+            // 4. Multiplayer & Co-op (Steam + IGDB + Wikidata/PCGW game modes)
+            if self.dim_enabled("multiplayer") {
+                let cats_low: HashSet<String> = rec.categories.iter().map(|c| c.to_lowercase()).collect();
+                let tags_low: HashSet<String> = rec.tags.keys().map(|t| t.to_lowercase()).collect();
+                let igdb_modes_low: HashSet<String> =
+                    rec.igdb_game_modes.iter().map(|m| m.to_lowercase()).collect();
+                let wiki_modes_low: Vec<String> =
+                    rec.wiki_game_modes.iter().map(|m| m.to_lowercase()).collect();
+
+                let has_local = [
+                    "shared/split screen",
+                    "shared/split screen co-op",
+                    "shared/split screen pvp",
+                    "remote play together",
+                    "同屏/分屏合作",
+                    "同屏/分屏玩家对战",
+                    "同屏/分屏",
+                    "远程同乐",
+                ]
+                .iter()
+                .any(|k| cats_low.contains(*k))
+                    || ["local co-op", "local multiplayer", "split screen", "4 player local"]
+                        .iter()
+                        .any(|k| tags_low.contains(*k))
+                    || igdb_modes_low.contains("split screen")
+                    || wiki_modes_low.iter().any(|m| m.contains("split") || m.contains("local"));
+
+                let has_online_coop = ["online co-op", "co-op", "在线合作", "合作"]
+                    .iter()
+                    .any(|k| cats_low.contains(*k))
+                    || ["online co-op", "co-op", "co-op campaign"]
+                        .iter()
+                        .any(|k| tags_low.contains(*k))
+                    || igdb_modes_low.contains("co-operative")
+                    || wiki_modes_low.iter().any(|m| m.contains("co-op") || m.contains("cooperative"));
+
+                let has_pvp = ["online pvp", "pvp", "线上玩家对战", "玩家对战"]
+                    .iter()
+                    .any(|k| cats_low.contains(*k))
+                    || ["pvp", "competitive", "battle royale", "moba", "esports"]
+                        .iter()
+                        .any(|k| tags_low.contains(*k))
+                    || igdb_modes_low.contains("battle royale")
+                    || wiki_modes_low.iter().any(|m| m.contains("battle royale") || m.contains("pvp"));
+
+                let has_mmo = ["mmo", "大型多人在线"].iter().any(|k| cats_low.contains(*k))
+                    || ["mmorpg", "massively multiplayer"].iter().any(|k| tags_low.contains(*k))
+                    || igdb_modes_low.iter().any(|m| m.contains("massively multiplayer"))
+                    || wiki_modes_low.iter().any(|m| m.contains("massively multiplayer") || m == "mmo")
+                    || rec.genres.iter().any(|g| {
+                        let gl = g.to_lowercase();
+                        gl == "massively multiplayer" || gl == "大型多人在线"
+                    });
+
+                let has_single = cats_low.contains("single-player")
+                    || cats_low.contains("单人")
+                    || tags_low.contains("singleplayer")
+                    || igdb_modes_low.contains("single player")
+                    || wiki_modes_low.iter().any(|m| m.contains("single-player") || m.contains("single player"));
+
+                if has_local {
+                    assign(rec, &mut plans, "multiplayer", "local_coop", "本地同屏 / 远程同乐", "支持同屏/分屏或远程同乐".into());
+                }
+                if has_online_coop {
+                    assign(rec, &mut plans, "multiplayer", "online_coop", "在线合作 / Co-op", "支持在线联机合作".into());
+                }
+                if has_pvp {
+                    assign(rec, &mut plans, "multiplayer", "pvp", "多人竞技 / PvP", "支持玩家对抗/竞技".into());
+                }
+                if has_mmo {
+                    assign(rec, &mut plans, "multiplayer", "mmo", "大型多人在线 / MMO", "MMO/MMORPG".into());
+                }
+                if has_single && !(has_online_coop || has_pvp || has_mmo) {
+                    assign(rec, &mut plans, "multiplayer", "singleplayer_only", "纯粹单人", "仅单人游玩体验".into());
+                }
+            }
+
+            // 5. Features & Platforms
+            if self.dim_enabled("features") {
+                let cats_low: HashSet<String> = rec.categories.iter().map(|c| c.to_lowercase()).collect();
+                if rec.steam_deck_category == 3 {
+                    assign(rec, &mut plans, "features", "deck_verified", "Steam Deck 认证", "Deck 官方绿标认证".into());
+                } else if rec.steam_deck_category == 2 {
+                    assign(rec, &mut plans, "features", "deck_playable", "Steam Deck 可玩", "Deck 官方黄标可玩".into());
+                }
+                if !rec.supported_languages.is_empty() {
+                    if rec.has_chinese() {
+                        assign(rec, &mut plans, "features", "chinese", "官方支持中文", "支持简体或繁体中文".into());
+                    } else {
+                        assign(rec, &mut plans, "features", "no_chinese", "无官方中文", "商店语言列表不含中文".into());
+                    }
+                }
+                if rec.controller_support == "full"
+                    || cats_low.contains("full controller support")
+                    || cats_low.contains("完全支持控制器")
+                {
+                    assign(rec, &mut plans, "features", "full_controller", "完美支持手柄", "Full Controller Support".into());
+                }
+                if cats_low.contains("steam workshop")
+                    || cats_low.contains("steam 创意工坊")
+                    || rec.tags.contains_key("Moddable")
+                {
+                    assign(rec, &mut plans, "features", "workshop", "支持创意工坊 / Mod", "Steam Workshop 或高可塑性 Mod".into());
+                }
+                if rec.vr_support == "only" {
+                    assign(rec, &mut plans, "features", "vr_only", "VR 专属", "需要 VR 头显".into());
+                } else if rec.vr_support == "supported"
+                    || rec.tags.contains_key("VR")
+                    || rec
+                        .igdb_perspectives
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case("Virtual Reality"))
+                {
+                    assign(rec, &mut plans, "features", "vr_supported", "支持 VR", "支持 VR 模式".into());
+                }
+                if rec.os_list.iter().any(|o| o == "macos") {
+                    assign(rec, &mut plans, "features", "macos", "原生支持 macOS", "支持 macOS 平台".into());
+                }
+                if rec.os_list.iter().any(|o| o == "linux") {
+                    assign(rec, &mut plans, "features", "linux", "原生支持 Linux", "支持 Linux 平台".into());
+                }
+            }
+
+            // 6. Reception
+            if self.dim_enabled("reception") {
+                let pct = rec.review_positive_pct;
+                let total = rec.review_total;
+                let desc_low = rec.review_score_desc.to_lowercase();
+                if desc_low.contains("overwhelmingly positive")
+                    || (pct.map(|p| p >= 95.0).unwrap_or(false) && total >= 500)
+                {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "reception",
+                        "overwhelmingly_pos",
+                        "好评如潮",
+                        format!("好评率 {}% ({} 评测)", pct.unwrap_or(0.0), total),
+                    );
+                } else if desc_low.contains("very positive")
+                    || (pct.map(|p| p >= 80.0).unwrap_or(false) && total >= 50)
+                {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "reception",
+                        "very_pos",
+                        "特别好评",
+                        format!("好评率 {}% ({} 评测)", pct.unwrap_or(0.0), total),
+                    );
+                } else if total >= 30 && pct.map(|p| p < 70.0).unwrap_or(false) {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "reception",
+                        "mixed_neg",
+                        "褒贬不一 / 差评预警",
+                        format!("好评率 {}% ({} 评测)", pct.unwrap_or(0.0), total),
+                    );
+                }
+                if rec.metacritic_score.map(|m| m >= 85).unwrap_or(false)
+                    || rec.igdb_rating.map(|r| r >= 86.0).unwrap_or(false)
+                    || (pct.map(|p| p >= 95.0).unwrap_or(false) && total >= 5000)
+                {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "reception",
+                        "masterpiece",
+                        "神作殿堂 (高分必玩)",
+                        format!(
+                            "MC {} / IGDB {} / 好评率 {}%",
+                            rec.metacritic_score
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                            rec.igdb_rating
+                                .map(|v| format!("{:.0}", v))
+                                .unwrap_or_else(|| "-".into()),
+                            pct.map(|v| format!("{:.1}", v))
+                                .unwrap_or_else(|| "-".into())
+                        ),
+                    );
+                }
+            }
+
+            // 7. Length
+            if self.dim_enabled("length") {
+                let med = rec.median_playtime_minutes;
+                if med > 0 {
+                    if med < 300 {
+                        assign(rec, &mut plans, "length", "short", "精致短篇 (<5小时)", format!("玩家中位时长 {:.1} 小时", med as f64 / 60.0));
+                    } else if med < 1500 {
+                        assign(rec, &mut plans, "length", "medium", "标准中篇 (5~25小时)", format!("玩家中位时长 {:.1} 小时", med as f64 / 60.0));
+                    } else {
+                        assign(rec, &mut plans, "length", "long", "鸿篇巨制 / 耐玩黑洞 (25小时+)", format!("玩家中位时长 {:.1} 小时", med as f64 / 60.0));
+                    }
+                } else if rec.tags.contains_key("Short") {
+                    assign(rec, &mut plans, "length", "short", "精致短篇 (<5小时)", "标签包含 Short".into());
+                }
+            }
+
+            // 8. Era
+            if self.dim_enabled("era") {
+                if let Some(yr) = rec.release_year {
+                    let (slug, label) = if yr <= 2010 {
+                        ("classic_2010", "经典怀旧 (2010及以前)")
+                    } else if yr <= 2019 {
+                        ("golden_2011_2019", "黄金十年 (2011-2019)")
+                    } else if yr <= 2023 {
+                        ("recent_2020_2023", "近年佳作 (2020-2023)")
+                    } else {
+                        ("latest_2024", "最新发售 (2024+)")
+                    };
+                    assign(rec, &mut plans, "era", slug, label, format!("{} 年发行", yr));
+                }
+            }
+
+            // 9. Series & Developer clustering
+            if let Some(sname) = series_map.get(&rec.app_id) {
+                assign(
+                    rec,
+                    &mut plans,
+                    "series",
+                    &format!("s_{}", sname.to_lowercase()),
+                    sname,
+                    format!("自动识别为「{}」系列作品", sname),
+                );
+            }
+            if let Some(studios) = dev_map.get(&rec.app_id) {
+                for studio in studios {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "developer",
+                        &format!("d_{}", studio.to_lowercase()),
+                        studio,
+                        format!("来自厂商 {}", studio),
+                    );
+                }
+            }
+
+            // 10. Custom rules & manual overrides
+            self.apply_custom_and_manual(
+                rec,
+                &mut plans,
+                is_non_game,
+                &compiled_custom,
+                &manual_add_u64,
+                &assign,
+            );
+        }
+
+        let min_sz = self.config.min_collection_size.max(1);
+        let ignored_set: HashSet<&str> = self
+            .config
+            .ignored_collections
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+
+        // Apply user-configured category ignores, merges, and renames cleanly
+        let mut final_plans: BTreeMap<String, CollectionPlan> = BTreeMap::new();
+        let mut name_remap: HashMap<String, Option<String>> = HashMap::new();
+
+        for mut p in plans.into_values() {
+            p.app_ids.sort_unstable();
+            p.app_ids.dedup();
+            if p.app_ids.len() < min_sz && p.dimension != "custom" && p.dimension != "special" {
+                name_remap.insert(p.name.clone(), None);
+                continue;
+            }
+            if ignored_set.contains(p.name.as_str()) || ignored_set.contains(p.collection_id.as_str())
+            {
+                name_remap.insert(p.name.clone(), None);
+                continue;
+            }
+
+            let orig_name = p.name.clone();
+            // Resolve merge target (if this collection was merged into another name)
+            let merged_name = self
+                .config
+                .category_merges
+                .get(&p.name)
+                .or_else(|| self.config.category_merges.get(&p.collection_id))
+                .cloned()
+                .unwrap_or_else(|| p.name.clone());
+
+            // Resolve rename (applied after merge)
+            let display_name = self
+                .config
+                .category_renames
+                .get(&merged_name)
+                .or_else(|| self.config.category_renames.get(&p.collection_id))
+                .cloned()
+                .unwrap_or(merged_name);
+
+            if ignored_set.contains(display_name.as_str()) {
+                name_remap.insert(orig_name, None);
+                continue;
+            }
+
+            name_remap.insert(orig_name, Some(display_name.clone()));
+
+            // Merge app_ids if two plans map to the same display_name
+            let target_id = if display_name == p.name {
+                p.collection_id.clone()
+            } else {
+                make_collection_id(&p.dimension, &format!("merged_{}", display_name.to_lowercase()))
+            };
+
+            let entry = final_plans
+                .entry(display_name.clone())
+                .or_insert_with(|| CollectionPlan {
+                    collection_id: target_id,
+                    name: display_name.clone(),
+                    dimension: p.dimension.clone(),
+                    app_ids: Vec::new(),
+                    description: p.description.clone(),
+                });
+            entry.app_ids.extend(p.app_ids);
+        }
+
+        // Sync remapped/ignored category names back onto each GameRecord for UI accuracy
+        if !name_remap.is_empty() {
+            for rec in games.values_mut() {
+                let mut next_cats = Vec::new();
+                let mut next_reasons = BTreeMap::new();
+                for cname in &rec.assigned_categories {
+                    match name_remap.get(cname) {
+                        Some(Some(mapped)) => {
+                            if !next_cats.contains(mapped) {
+                                next_cats.push(mapped.clone());
+                            }
+                            if let Some(reason) = rec.category_reasons.get(cname) {
+                                next_reasons.entry(mapped.clone()).or_insert_with(|| reason.clone());
+                            }
+                        }
+                        Some(None) => {} // Filtered or ignored
+                        None => {
+                            if !next_cats.contains(cname) {
+                                next_cats.push(cname.clone());
+                            }
+                            if let Some(reason) = rec.category_reasons.get(cname) {
+                                next_reasons.insert(cname.clone(), reason.clone());
+                            }
+                        }
+                    }
+                }
+                rec.assigned_categories = next_cats;
+                rec.category_reasons = next_reasons;
+            }
+        }
+
+        let mut result: Vec<CollectionPlan> = final_plans
+            .into_values()
+            .map(|mut p| {
+                p.app_ids.sort_unstable();
+                p.app_ids.dedup();
+                p
+            })
+            .collect();
+        // Sort using Steam's exact sidebar ordering comparator (WYSIWYG!)
+        result.sort_by(|a, b| steam_collection_cmp(&a.name, &b.name));
+        result
+    }
+
+    fn igdb_bonus_for_rule_low(
+        &self,
+        g: &HashSet<String>,
+        t: &HashSet<String>,
+        p: &HashSet<String>,
+        rule_key: &str,
+    ) -> (f64, Option<&'static str>) {
+        if g.is_empty() && t.is_empty() {
+            return (0.0, None);
+        }
+
+        match rule_key {
+            "fps" if g.contains("shooter") && p.contains("first person") => (3.6, Some("IGDB:FPS")),
+            "tps_shmup" if g.contains("shooter") && !p.contains("first person") => (3.2, Some("IGDB:Shooter")),
+            "hack_slash" if g.iter().any(|x| x.contains("hack and slash") || x.contains("beat 'em up")) => {
+                (3.4, Some("IGDB:Hack&Slash"))
+            }
+            "rpg_general" if g.iter().any(|x| x.contains("role-playing")) => (2.8, Some("IGDB:RPG")),
+            "grand_strategy" if g.iter().any(|x| x.contains("turn-based strategy")) => (3.2, Some("IGDB:TBS")),
+            "tactical_srpg" if g.contains("tactical") => (3.2, Some("IGDB:Tactical")),
+            "rts_td" if g.iter().any(|x| x.contains("real time strategy")) || g.contains("moba") => {
+                (3.3, Some("IGDB:RTS"))
+            }
+            "strategy_general" if g.contains("strategy") => (2.5, Some("IGDB:Strategy")),
+            "survival_sandbox" if t.contains("survival") || t.contains("sandbox") => (2.9, Some("IGDB:Survival/Sandbox")),
+            "card_board" if g.iter().any(|x| x.contains("card & board")) => (3.5, Some("IGDB:Card&Board")),
+            "puzzle_detective" if g.contains("puzzle") || g.contains("point-and-click") || t.contains("mystery") => {
+                (3.2, Some("IGDB:Puzzle"))
+            }
+            "platformer" if g.contains("platform") => (3.3, Some("IGDB:Platformer")),
+            "visual_novel" if g.contains("visual novel") => (3.8, Some("IGDB:VisualNovel")),
+            "horror" if t.contains("horror") => (3.6, Some("IGDB:Horror")),
+            "stealth" if t.contains("stealth") => (3.4, Some("IGDB:Stealth")),
+            "fighting" if g.contains("fighting") => (3.6, Some("IGDB:Fighting")),
+            "racing_sports" if g.contains("racing") || g.contains("sport") => (3.5, Some("IGDB:Racing/Sport")),
+            "rhythm_music" if g.contains("music") => (3.6, Some("IGDB:Music")),
+            "party_comedy" if t.contains("party") => (3.2, Some("IGDB:Party")),
+            "simulation_general" if g.contains("simulator") => (2.7, Some("IGDB:Simulator")),
+            "action_adventure" if g.contains("adventure") && t.contains("action") => (2.6, Some("IGDB:Action-Adv")),
+            _ => (0.0, None),
+        }
+    }
+
+    /// Maps authoritative Wikidata (P136) & PCGamingWiki editorial genres onto our 25 genre rules
+    /// using pre-lowercased genre slices (zero allocations per rule).
+    fn wiki_bonus_for_rule_low(
+        &self,
+        wiki_genres_low: &[String],
+        rule_key: &str,
+    ) -> (f64, Option<&'static str>) {
+        if wiki_genres_low.is_empty() {
+            return (0.0, None);
+        }
+        let has = |needles: &[&str]| {
+            wiki_genres_low
+                .iter()
+                .any(|low| needles.iter().any(|n| low.contains(n)))
+        };
+        match rule_key {
+            "souls_like" if has(&["soulslike", "souls-like"]) => (3.0, Some("Wiki:Souls-like")),
+            "metroidvania" if has(&["metroidvania"]) => (3.0, Some("Wiki:Metroidvania")),
+            "roguelike" if has(&["roguelike", "roguelite"]) => (3.0, Some("Wiki:Roguelike")),
+            "fps_tps" if has(&["first-person shooter", "third-person shooter", "shooter", "shoot 'em up"]) => (2.6, Some("Wiki:Shooter")),
+            "action_rpg" if has(&["action role-playing", "action rpg", "hack and slash"]) => (2.6, Some("Wiki:ARPG")),
+            "jrpg" if has(&["jrpg", "japanese role-playing"]) => (2.8, Some("Wiki:JRPG")),
+            "crpg" if has(&["crpg", "computer role-playing", "isometric role-playing"]) => (2.8, Some("Wiki:CRPG")),
+            "rpg_general" if has(&["role-playing"]) => (2.2, Some("Wiki:RPG")),
+            "action_adventure" if has(&["action-adventure", "action adventure"]) => (2.5, Some("Wiki:Action-Adventure")),
+            "grand_strategy" if has(&["grand strategy", "4x", "turn-based strategy", "wargame"]) => (2.8, Some("Wiki:Strategy")),
+            "tactical_srpg" if has(&["tactical role-playing", "turn-based tactics", "tactical"]) => (2.8, Some("Wiki:Tactical")),
+            "rts_td" if has(&["real-time strategy", "tower defense", "real-time tactics", "moba"]) => (2.8, Some("Wiki:RTS/TD")),
+            "strategy_general" if has(&["strategy"]) => (2.0, Some("Wiki:Strategy")),
+            "city_automation" if has(&["city-building", "city building", "construction and management", "business simulation", "factory"]) => (2.8, Some("Wiki:Management")),
+            "survival_sandbox" if has(&["survival game", "sandbox"]) && !has(&["survival horror"]) => (2.6, Some("Wiki:Survival/Sandbox")),
+            "card_board" if has(&["deck-building", "card game", "board game", "tabletop", "collectible card"]) => (2.8, Some("Wiki:Card/Board")),
+            "puzzle_detective" if has(&["puzzle", "hidden object", "point-and-click", "graphic adventure", "detective", "mystery"]) => (2.6, Some("Wiki:Puzzle")),
+            "platformer" if has(&["platform"]) => (2.7, Some("Wiki:Platformer")),
+            "visual_novel" if has(&["visual novel", "interactive fiction", "interactive movie", "dating sim", "otome"]) => (3.0, Some("Wiki:Visual Novel")),
+            "horror" if has(&["horror", "thriller"]) => (3.0, Some("Wiki:Horror")),
+            "stealth" if has(&["stealth"]) => (2.9, Some("Wiki:Stealth")),
+            "fighting" if has(&["fighting", "beat 'em up"]) => (2.8, Some("Wiki:Fighting")),
+            "racing_sports" if has(&["racing", "sports", "vehicular combat", "driving"]) => (2.8, Some("Wiki:Racing/Sports")),
+            "rhythm_music" if has(&["rhythm", "music video game"]) => (2.9, Some("Wiki:Rhythm")),
+            "life_sim" if has(&["life simulation", "farming", "social simulation", "simulation"]) => (2.2, Some("Wiki:Simulation")),
+            "casual_party" if has(&["party", "casual", "minigame"]) => (2.2, Some("Wiki:Casual")),
+            "action_general" if has(&["action game"]) => (1.8, Some("Wiki:Action")),
+            "adventure_general" if has(&["adventure"]) => (1.8, Some("Wiki:Adventure")),
+            _ => (0.0, None),
+        }
+    }
+
+    fn score_genres(&self, rec: &GameRecord) -> Vec<(&'static GenreRule, f64, String)> {
+        if rec.tags.is_empty()
+            && rec.genres.is_empty()
+            && rec.igdb_genres.is_empty()
+            && rec.igdb_themes.is_empty()
+            && rec.wiki_genres.is_empty()
+        {
+            return Vec::new();
+        }
+        let tag_low: HashMap<String, f64> = rec
+            .tags
+            .iter()
+            .map(|(k, &v)| (k.to_lowercase(), v as f64))
+            .collect();
+        let max_weight = tag_low
+            .values()
+            .copied()
+            .fold(1.0_f64, |acc, v| acc.max(v));
+        let store_genres_low: HashSet<String> =
+            rec.genres.iter().map(|g| g.to_lowercase()).collect();
+
+        let has_igdb = !rec.igdb_genres.is_empty() || !rec.igdb_themes.is_empty();
+        let (igdb_g_low, igdb_t_low, igdb_p_low) = if has_igdb && self.config.igdb.prefer_igdb_genres {
+            (
+                rec.igdb_genres.iter().map(|s| s.to_lowercase()).collect::<HashSet<_>>(),
+                rec.igdb_themes.iter().map(|s| s.to_lowercase()).collect::<HashSet<_>>(),
+                rec.igdb_perspectives.iter().map(|s| s.to_lowercase()).collect::<HashSet<_>>(),
+            )
+        } else {
+            (HashSet::new(), HashSet::new(), HashSet::new())
+        };
+        let igdb_is_horror = rec
+            .igdb_themes
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("Horror") || t.eq_ignore_ascii_case("Thriller"));
+
+        let has_wiki = !rec.wiki_genres.is_empty();
+        let wiki_genres_low: Vec<String> = if has_wiki {
+            rec.wiki_genres.iter().map(|g| g.to_lowercase()).collect()
+        } else {
+            Vec::new()
+        };
+        let wiki_is_horror = wiki_genres_low
+            .iter()
+            .any(|low| low.contains("horror") || low.contains("thriller"));
+
+        let mut scored: HashMap<&'static str, (&'static GenreRule, f64, Vec<String>)> = HashMap::new();
+
+        for compiled in compiled_genre_rules() {
+            let rule = compiled.rule;
+            // Anti-meme-tag guard: if IGDB or Wikidata/PCGW editorial data exists & says game is NOT Horror/Thriller,
+            // ignore troll "Psychological Horror" Steam user tags!
+            if rule.key == "horror"
+                && ((self.config.igdb.prefer_igdb_genres && has_igdb && !igdb_is_horror)
+                    || (self.config.open_wiki.prefer_wiki_genres
+                        && has_wiki
+                        && !wiki_is_horror
+                        && !igdb_is_horror))
+            {
+                continue;
+            }
+
+            let mut score = 0.0;
+            let mut hits: Vec<String> = Vec::new();
+
+            if self.config.igdb.prefer_igdb_genres && has_igdb {
+                let (bonus, tag_opt) =
+                    self.igdb_bonus_for_rule_low(&igdb_g_low, &igdb_t_low, &igdb_p_low, rule.key);
+                if bonus > 0.0 {
+                    score += bonus;
+                    if let Some(tag) = tag_opt {
+                        hits.push(tag.to_string());
+                    }
+                }
+            }
+            if self.config.open_wiki.prefer_wiki_genres && has_wiki {
+                let (bonus, tag_opt) = self.wiki_bonus_for_rule_low(&wiki_genres_low, rule.key);
+                if bonus > 0.0 {
+                    score += bonus;
+                    if let Some(tag) = tag_opt {
+                        hits.push(tag.to_string());
+                    }
+                }
+            }
+
+            for (pt_orig, pt_low) in rule.primary_tags.iter().zip(compiled.primary_low.iter()) {
+                if let Some(&w) = tag_low.get(pt_low.as_str()) {
+                    let norm = if max_weight > 0.0 {
+                        0.4 + 0.6 * (w / max_weight)
+                    } else {
+                        1.0
+                    };
+                    score += 3.0 * norm;
+                    hits.push((*pt_orig).to_string());
+                }
+            }
+            for (st_orig, st_low) in rule.secondary_tags.iter().zip(compiled.secondary_low.iter()) {
+                if let Some(&w) = tag_low.get(st_low.as_str()) {
+                    let norm = if max_weight > 0.0 {
+                        0.3 + 0.7 * (w / max_weight)
+                    } else {
+                        1.0
+                    };
+                    score += 1.0 * norm;
+                    if hits.len() < 3 {
+                        hits.push((*st_orig).to_string());
+                    }
+                }
+            }
+            for (sg_orig, sg_low) in rule.store_genres.iter().zip(compiled.store_genres_low.iter()) {
+                if store_genres_low.contains(sg_low.as_str()) {
+                    score += 1.2;
+                    if !hits.iter().any(|h| h == sg_orig) && hits.len() < 3 {
+                        hits.push((*sg_orig).to_string());
+                    }
+                }
+            }
+
+            if score >= rule.base_threshold {
+                scored.insert(rule.key, (rule, score, hits));
+            }
+        }
+
+        let matched_keys: Vec<&'static str> = scored.keys().copied().collect();
+        for k in matched_keys {
+            for &drop_key in suppressed_parents(k) {
+                scored.remove(drop_key);
+            }
+        }
+
+        let mut ranked: Vec<(&'static GenreRule, f64, String)> = scored
+            .into_values()
+            .map(|(r, s, h)| (r, s, h.into_iter().take(3).collect::<Vec<_>>().join("/")))
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked
+    }
+
+    fn compute_series_clusters(
+        &self,
+        games: &BTreeMap<u64, GameRecord>,
+        game_flags: &HashMap<u64, (bool, Option<&'static str>)>,
+    ) -> HashMap<u64, String> {
+        const BLACKLIST: &[&str] = &[
+            "the", "super", "dark", "star", "world", "project", "age", "shadow", "lost", "dead",
+            "last", "final", "cyber", "hero", "war", "king", "dragon", "space", "mini", "tiny",
+            "pixel", "retro", "neon", "hyper", "ultra", "mega", "iron", "blood", "soul", "ghost",
+            "night", "dream", "legend", "tales", "chronicles", "story", "quest", "adventure",
+        ];
+
+        let mut buckets: HashMap<String, Vec<u64>> = HashMap::new();
+
+        for rec in games.values() {
+            let (is_nsfw, non_game_kind) = game_flags
+                .get(&rec.app_id)
+                .copied()
+                .unwrap_or((false, None));
+            if non_game_kind.is_some() {
+                continue;
+            }
+            if is_nsfw && self.config.exclude_nsfw_from_general {
+                continue;
+            }
+            let combined = format!("{} {}", rec.name, rec.localized_name);
+            let combined_low = combined.to_lowercase();
+            let mut matched: Option<String> = None;
+
+            // 0. User-defined zero-regex Series Keyword Aliases (highest priority!)
+            for alias in &self.config.series_aliases {
+                if alias.series_name.trim().is_empty() || alias.keywords.is_empty() {
+                    continue;
+                }
+                if alias
+                    .keywords
+                    .iter()
+                    .any(|kw| !kw.trim().is_empty() && combined_low.contains(&kw.trim().to_lowercase()))
+                {
+                    matched = Some(alias.series_name.trim().to_string());
+                    break;
+                }
+            }
+
+            // 1. Built-in curated franchise dictionary (single-pass RegexSet DFA!)
+            if matched.is_none() {
+                if let Some(sname) = match_known_series(&combined) {
+                    matched = Some(sname.to_string());
+                }
+            }
+            // 2. Authoritative IGDB Collection / Franchise (when enabled & present!)
+            if matched.is_none() && self.config.igdb.prefer_igdb_series {
+                if let Some(igdb_col) = rec
+                    .igdb_collections
+                    .first()
+                    .or_else(|| rec.igdb_franchises.first())
+                {
+                    let trimmed = igdb_col.trim();
+                    if !trimmed.is_empty() {
+                        let dual = match_known_series(trimmed).map(|s| s.to_string());
+                        matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
+                    }
+                }
+            }
+            // 2.5 Authoritative Open Wiki (Wikidata P179/P8345 + PCGamingWiki Series — keyless!)
+            if matched.is_none() && self.config.open_wiki.prefer_wiki_series {
+                if let Some(wiki_s) = rec.wiki_series.first() {
+                    let trimmed = wiki_s.trim();
+                    if !trimmed.is_empty() {
+                        let dual = match_known_series(trimmed).map(|s| s.to_string());
+                        matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
+                    }
+                }
+            }
+            // 3. Official Steam Franchise name
+            if matched.is_none() {
+                if let Some(franchise) = rec.steam_franchises.first() {
+                    if !franchise.trim().is_empty() {
+                        matched = Some(franchise.trim().to_string());
+                    }
+                }
+            }
+            // 3. AI-detected series
+            if matched.is_none() && !rec.ai_series.is_empty() {
+                matched = Some(rec.ai_series.clone());
+            }
+            // 4. Automatic normalized title-stem clustering
+            if matched.is_none() {
+                let raw_title = if !rec.name.is_empty() {
+                    &rec.name
+                } else {
+                    &rec.localized_name
+                };
+                let stem = extract_title_stem(raw_title);
+                let low = stem.to_lowercase();
+                if stem.chars().count() >= 4 && !BLACKLIST.contains(&low.as_str()) {
+                    matched = Some(format!("__stem__:{}", stem));
+                }
+            }
+
+            if let Some(key) = matched {
+                buckets.entry(key).or_default().push(rec.app_id);
+            }
+        }
+
+        // 5. Smart same-developer 2-word prefix consolidation!
+        //    Prevents fragmenting families like "Foo Bar Birds", "Foo Bar Cats", "Foo Bar Dogs"
+        //    by the same studio into separate tiny 2-game series folders -> merges into "Foo Bar"!
+        let stem_keys: Vec<String> = buckets
+            .keys()
+            .filter(|k| k.starts_with("__stem__:"))
+            .cloned()
+            .collect();
+        let mut prefix_groups: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for skey in &stem_keys {
+            let stem = skey.trim_start_matches("__stem__:");
+            let words: Vec<&str> = stem.split_whitespace().collect();
+            if words.len() >= 3 {
+                let two_word = format!("{} {}", words[0], words[1]);
+                let two_low = two_word.to_lowercase();
+                let first_low = words[0].to_lowercase();
+                if two_word.chars().count() >= 5
+                    && !BLACKLIST.contains(&two_low.as_str())
+                    && !matches!(first_low.as_str(), "the" | "a" | "an" | "in" | "of" | "my" | "to")
+                {
+                    if let Some(aids) = buckets.get(skey) {
+                        if let Some(first_rec) = aids.first().and_then(|id| games.get(id)) {
+                            let studio = first_rec
+                                .developers
+                                .first()
+                                .or_else(|| first_rec.publishers.first())
+                                .map(|d| normalize_studio(d).to_lowercase())
+                                .unwrap_or_default();
+                            if !studio.is_empty() {
+                                prefix_groups
+                                    .entry((studio, two_low))
+                                    .or_default()
+                                    .push(skey.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ((_studio, _two_low), keys_to_merge) in prefix_groups {
+            if keys_to_merge.len() >= 2 {
+                // Pick clean display casing from the first stem's first two words
+                let display_prefix = keys_to_merge[0]
+                    .trim_start_matches("__stem__:")
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut merged_ids = Vec::new();
+                for k in keys_to_merge {
+                    if let Some(ids) = buckets.remove(&k) {
+                        merged_ids.extend(ids);
+                    }
+                }
+                buckets
+                    .entry(format!("__stem__:{}", display_prefix))
+                    .or_default()
+                    .extend(merged_ids);
+            }
+        }
+
+        let min_size = self.config.min_series_size.max(2);
+        let mut out = HashMap::new();
+
+        for (key, app_ids) in buckets {
+            if app_ids.len() < min_size {
+                continue;
+            }
+            let display = if let Some(stem_name) = key.strip_prefix("__stem__:") {
+                let mut seen_creators: HashSet<String> = HashSet::new();
+                let mut shared_creator = false;
+                'check_shared: for aid in &app_ids {
+                    if let Some(r) = games.get(aid) {
+                        let mut per_game: HashSet<String> = HashSet::new();
+                        for d in r.developers.iter().chain(r.publishers.iter()) {
+                            let norm = normalize_studio(d);
+                            if !norm.is_empty() && per_game.insert(norm.clone()) {
+                                if !seen_creators.insert(norm) {
+                                    shared_creator = true;
+                                    break 'check_shared;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !shared_creator && stem_name.chars().count() < 6 {
+                    continue;
+                }
+                stem_name.to_string()
+            } else {
+                key
+            };
+
+            for aid in app_ids {
+                out.insert(aid, display.clone());
+            }
+        }
+        out
+    }
+
+    fn compute_developer_clusters(
+        &self,
+        games: &BTreeMap<u64, GameRecord>,
+        game_flags: &HashMap<u64, (bool, Option<&'static str>)>,
+    ) -> HashMap<u64, Vec<String>> {
+        let mut studio_apps: HashMap<String, HashSet<u64>> = HashMap::new();
+        for rec in games.values() {
+            let (is_nsfw, non_game_kind) = game_flags
+                .get(&rec.app_id)
+                .copied()
+                .unwrap_or((false, None));
+            if non_game_kind.is_some() {
+                continue;
+            }
+            if is_nsfw && self.config.exclude_nsfw_from_general {
+                continue;
+            }
+            let creators = if !rec.developers.is_empty() {
+                &rec.developers
+            } else {
+                &rec.publishers
+            };
+            let mut seen = HashSet::new();
+            for raw in creators {
+                let norm = normalize_studio(raw);
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    studio_apps.entry(norm).or_default().insert(rec.app_id);
+                }
+            }
+        }
+
+        let min_cnt = self.config.min_developer_games.max(2);
+        let mut out: HashMap<u64, Vec<String>> = HashMap::new();
+        for (studio, aids) in studio_apps {
+            if aids.len() >= min_cnt {
+                for aid in aids {
+                    out.entry(aid).or_default().push(studio.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn apply_custom_and_manual<F>(
+        &self,
+        rec: &mut GameRecord,
+        plans: &mut BTreeMap<String, CollectionPlan>,
+        is_non_game: bool,
+        compiled_custom: &[CompiledCustomRule<'_>],
+        manual_add_u64: &HashMap<u64, &Vec<String>>,
+        assign: &F,
+    ) where
+        F: Fn(&mut GameRecord, &mut BTreeMap<String, CollectionPlan>, &str, &str, &str, String),
+    {
+        if !compiled_custom.is_empty() {
+            for crule in compiled_custom {
+                if crule.rule.exclude_non_games && is_non_game {
+                    continue;
+                }
+                if self.match_compiled_custom_rule(rec, crule) {
+                    let dim = if crule.rule.dimension.is_empty() {
+                        "custom"
+                    } else {
+                        crule.rule.dimension.as_str()
+                    };
+                    assign(
+                        rec,
+                        plans,
+                        dim,
+                        &format!("rule_{}", crule.rule.id),
+                        &crule.rule.name,
+                        format!("命中自定义规则「{}」", crule.rule.name),
+                    );
+                }
+            }
+        }
+
+        if let Some(extras) = manual_add_u64.get(&rec.app_id) {
+            for label in *extras {
+                assign(
+                    rec,
+                    plans,
+                    "custom",
+                    &format!("manual_{}", label),
+                    label,
+                    "手动指定分类".to_string(),
+                );
+            }
+        }
+    }
+
+    fn match_compiled_custom_rule(&self, rec: &GameRecord, crule: &CompiledCustomRule<'_>) -> bool {
+        let rule = crule.rule;
+        let mut has_any = false;
+
+        if !rule.app_ids.is_empty() {
+            has_any = true;
+            if rule.app_ids.contains(&rec.app_id) {
+                return true;
+            }
+            if rule.name_regex.is_empty()
+                && rule.tags_any.is_empty()
+                && rule.tags_all.is_empty()
+                && rule.developers_any.is_empty()
+                && rule.publishers_any.is_empty()
+                && rule.min_playtime_minutes.is_none()
+                && rule.max_playtime_minutes.is_none()
+                && !rule.installed_only
+            {
+                return false;
+            }
+        }
+
+        if !rule.name_regex.is_empty() {
+            has_any = true;
+            let Some(ref re) = crule.regex else {
+                return false;
+            };
+            let hay = format!("{} {}", rec.name, rec.localized_name);
+            if !re.is_match(&hay) {
+                return false;
+            }
+        }
+
+        if !crule.tags_any_low.is_empty() || !crule.tags_all_low.is_empty() {
+            let tags_low: HashSet<String> = rec
+                .tags
+                .keys()
+                .chain(rec.genres.iter())
+                .chain(rec.categories.iter())
+                .map(|s| s.to_lowercase())
+                .collect();
+
+            if !crule.tags_any_low.is_empty() {
+                has_any = true;
+                if !crule.tags_any_low.iter().any(|t| tags_low.contains(t.as_str())) {
+                    return false;
+                }
+            }
+
+            if !crule.tags_all_low.is_empty() {
+                has_any = true;
+                if !crule.tags_all_low.iter().all(|t| tags_low.contains(t.as_str())) {
+                    return false;
+                }
+            }
+        }
+
+        if !crule.devs_any_low.is_empty() {
+            has_any = true;
+            let devs_low = rec.developers.join(" ").to_lowercase();
+            if !crule.devs_any_low.iter().any(|d| devs_low.contains(d.as_str())) {
+                return false;
+            }
+        }
+
+        if !crule.pubs_any_low.is_empty() {
+            has_any = true;
+            let pubs_low = rec.publishers.join(" ").to_lowercase();
+            if !crule.pubs_any_low.iter().any(|p| pubs_low.contains(p.as_str())) {
+                return false;
+            }
+        }
+
+        if let Some(min_pt) = rule.min_playtime_minutes {
+            has_any = true;
+            if rec.playtime_minutes < min_pt {
+                return false;
+            }
+        }
+
+        if let Some(max_pt) = rule.max_playtime_minutes {
+            has_any = true;
+            if rec.playtime_minutes > max_pt {
+                return false;
+            }
+        }
+
+        if rule.installed_only {
+            has_any = true;
+            if !rec.is_installed {
+                return false;
+            }
+        }
+
+        has_any
+    }
+}

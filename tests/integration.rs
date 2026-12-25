@@ -1,0 +1,1872 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use steamfolio::categorizer::{
+    detect_non_game_kind, detect_nsfw, steam_collection_cmp, CategorizationEngine, SORTED_EMOJIS,
+};
+use steamfolio::enricher::{
+    apply_achievements_payload, apply_ai_payload, apply_igdb_payload, apply_reviews_payload,
+    apply_steamspy_payload, apply_store_browse_item, apply_store_payload, apply_wiki_payload,
+    clean_wiki_series_label, parse_pcgw_cargo_items, parse_release_year, parse_wikidata_bindings,
+};
+use steamfolio::local_reader::{
+    compute_shortcut_appid, discover_accounts, parse_cloud_collections, steam_id64_to_account_id,
+    strip_windows_verbatim_prefix, LocalSteamReader,
+};
+use steamfolio::models::{AppConfig, CustomRule, GameRecord, SeriesAliasRule};
+use steamfolio::service::SteamCateService;
+use steamfolio::vdf_parser::{
+    appinfo_v42_shard_index, ci_get_str, parse_appinfo_from_steam_dir, parse_packageinfo_vdf,
+    parse_text_vdf,
+};
+use steamfolio::web::build_mcp_router;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+enum MockVal {
+    Obj(Vec<(&'static str, MockVal)>),
+    Str(&'static str),
+    Int(i32),
+}
+
+fn encode_bvdf(entries: &[(&str, MockVal)], string_table: Option<&mut Vec<String>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut st_opt = string_table;
+    for (k, v) in entries {
+        let tb = match v {
+            MockVal::Obj(_) => 0x00,
+            MockVal::Str(_) => 0x01,
+            MockVal::Int(_) => 0x02,
+        };
+        out.push(tb);
+        if let Some(ref mut table) = st_opt {
+            let idx = match table.iter().position(|s| s == k) {
+                Some(i) => i,
+                None => {
+                    table.push((*k).to_string());
+                    table.len() - 1
+                }
+            };
+            out.extend_from_slice(&(idx as u32).to_le_bytes());
+        } else {
+            out.extend_from_slice(k.as_bytes());
+            out.push(0);
+        }
+        match v {
+            MockVal::Obj(children) => {
+                let sub = match st_opt {
+                    Some(ref mut table) => encode_bvdf(children, Some(table)),
+                    None => encode_bvdf(children, None),
+                };
+                out.extend_from_slice(&sub);
+            }
+            MockVal::Str(s) => {
+                out.extend_from_slice(s.as_bytes());
+                out.push(0);
+            }
+            MockVal::Int(i) => {
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+    }
+    out.push(0x08);
+    out
+}
+
+fn write_mock_appinfo_v29(path: &Path, apps: Vec<(u32, Vec<(&'static str, MockVal)>)>) {
+    let mut string_table: Vec<String> = Vec::new();
+    let mut entries_blob = Vec::new();
+
+    for (aid, info) in apps {
+        let root = vec![("appinfo", MockVal::Obj(info))];
+        let vdf_bytes = encode_bvdf(&root, Some(&mut string_table));
+        let mut payload = vec![0u8; 60]; // v28/v29 60-byte header
+        payload.extend_from_slice(&vdf_bytes);
+        entries_blob.extend_from_slice(&aid.to_le_bytes());
+        entries_blob.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        entries_blob.extend_from_slice(&payload);
+    }
+    entries_blob.extend_from_slice(&0u32.to_le_bytes());
+
+    let table_offset = (16 + entries_blob.len()) as i64;
+    let mut table_blob = Vec::new();
+    table_blob.extend_from_slice(&(string_table.len() as u32).to_le_bytes());
+    for s in string_table {
+        table_blob.extend_from_slice(s.as_bytes());
+        table_blob.push(0);
+    }
+
+    let mut full = Vec::new();
+    full.extend_from_slice(&0x07564429u32.to_le_bytes());
+    full.extend_from_slice(&1u32.to_le_bytes());
+    full.extend_from_slice(&table_offset.to_le_bytes());
+    full.extend_from_slice(&entries_blob);
+    full.extend_from_slice(&table_blob);
+
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, full).unwrap();
+}
+
+fn create_mock_steam_dir(root: &Path) -> (String, u64) {
+    let sid64 = "76561198000001234".to_string();
+    let acc_id = steam_id64_to_account_id(&sid64).unwrap();
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(
+        root.join("config/loginusers.vdf"),
+        format!(
+            "\"users\"\n{{\n  \"{}\"\n  {{\n    \"AccountName\" \"testgamer\"\n    \"PersonaName\" \"TestGamer\"\n    \"MostRecent\" \"1\"\n    \"Timestamp\" \"1730000000\"\n  }}\n}}\n",
+            sid64
+        ),
+    )
+    .unwrap();
+
+    let steamapps = root.join("steamapps");
+    fs::create_dir_all(&steamapps).unwrap();
+    fs::write(
+        steamapps.join("libraryfolders.vdf"),
+        format!(
+            "\"libraryfolders\"\n{{\n  \"0\"\n  {{\n    \"path\" \"{}\"\n    \"apps\"\n    {{\n      \"1145360\" \"100\"\n      \"292030\" \"200\"\n      \"999001\" \"300\"\n    }}\n  }}\n}}\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        steamapps.join("appmanifest_1145360.acf"),
+        format!(
+            "\"AppState\"\n{{\n  \"appid\" \"1145360\"\n  \"name\" \"Hades\"\n  \"installdir\" \"Hades\"\n  \"SizeOnDisk\" \"11000000000\"\n  \"LastOwner\" \"{}\"\n}}\n",
+            sid64
+        ),
+    )
+    .unwrap();
+
+    // Family shared (different LastOwner)
+    fs::write(
+        steamapps.join("appmanifest_999001.acf"),
+        "\"AppState\"\n{\n  \"appid\" \"999001\"\n  \"name\" \"Elden Ring\"\n  \"installdir\" \"ELDEN RING\"\n  \"LastOwner\" \"76561198999999999\"\n}\n",
+    )
+    .unwrap();
+
+    let ud_cfg = root.join("userdata").join(acc_id.to_string()).join("config");
+    fs::create_dir_all(ud_cfg.join("cloudstorage")).unwrap();
+    fs::write(
+        ud_cfg.join("localconfig.vdf"),
+        format!(
+            "\"UserLocalConfigStore\"\n{{\n  \"Software\"\n  {{\n    \"Valve\"\n    {{\n      \"Steam\"\n      {{\n        \"apps\"\n        {{\n          \"1145360\" {{ \"LastPlayed\" \"{}\" \"Playtime\" \"3200\" \"Playtime2wks\" \"180\" }}\n          \"292030\" {{ \"LastPlayed\" \"{}\" \"Playtime\" \"7200\" }}\n          \"431960\" {{ \"LastPlayed\" \"{}\" \"Playtime\" \"500\" }}\n        }}\n      }}\n    }}\n  }}\n}}\n",
+            now_ts - 86400,
+            now_ts - 400 * 86400,
+            now_ts - 3600
+        ),
+    )
+    .unwrap();
+
+    let manual_val = json!({"id": "uc-manual1", "name": "My Favorites", "added": [1145360], "removed": []}).to_string();
+    let hidden_val = json!({"id": "hidden", "added": [555000], "removed": []}).to_string();
+    let cloud = json!([
+        [
+            "user-collections.uc-manual1",
+            {
+                "key": "user-collections.uc-manual1",
+                "timestamp": 1700000000,
+                "value": manual_val,
+                "version": "3",
+                "conflictResolutionMethod": "custom",
+                "strMethodId": "union-collections"
+            }
+        ],
+        [
+            "user-collections.hidden",
+            {
+                "key": "user-collections.hidden",
+                "timestamp": 1700000000,
+                "value": hidden_val,
+                "version": "1"
+            }
+        ]
+    ]);
+    fs::write(
+        ud_cfg.join("cloudstorage/cloud-storage-namespace-1.json"),
+        cloud.to_string(),
+    )
+    .unwrap();
+
+    // Non-Steam shortcut
+    let shortcut_bytes = encode_bvdf(
+        &[(
+            "shortcuts",
+            MockVal::Obj(vec![(
+                "0",
+                MockVal::Obj(vec![
+                    ("AppName", MockVal::Str("Genshin Impact")),
+                    ("Exe", MockVal::Str("\"/Games/Genshin.exe\"")),
+                    ("IsHidden", MockVal::Int(0)),
+                    ("LastPlayTime", MockVal::Int((now_ts - 7200) as i32)),
+                ]),
+            )]),
+        )],
+        None,
+    );
+    fs::write(ud_cfg.join("shortcuts.vdf"), shortcut_bytes).unwrap();
+
+    // appinfo.vdf v29 with string table
+    write_mock_appinfo_v29(
+        &root.join("appcache/appinfo.vdf"),
+        vec![
+            (
+                1145360,
+                vec![(
+                    "common",
+                    MockVal::Obj(vec![
+                        ("name", MockVal::Str("Hades")),
+                        ("name_localized", MockVal::Obj(vec![("schinese", MockVal::Str("哈迪斯"))])),
+                        ("type", MockVal::Str("Game")),
+                        ("oslist", MockVal::Str("windows,macos")),
+                        ("controller_support", MockVal::Str("full")),
+                        ("steam_deck_compatibility", MockVal::Obj(vec![("category", MockVal::Str("3"))])),
+                        (
+                            "supported_languages",
+                            MockVal::Obj(vec![("schinese", MockVal::Obj(vec![("supported", MockVal::Str("1"))]))]),
+                        ),
+                        (
+                            "store_tags",
+                            MockVal::Obj(vec![
+                                ("0", MockVal::Str("42804")),
+                                ("1", MockVal::Str("1716")),
+                                ("2", MockVal::Str("1646")),
+                                ("3", MockVal::Str("4182")),
+                            ]),
+                        ),
+                        ("review_percentage", MockVal::Str("98")),
+                        ("metacritic_score", MockVal::Str("93")),
+                        ("steam_release_date", MockVal::Str("1600300800")),
+                        (
+                            "associations",
+                            MockVal::Obj(vec![(
+                                "0",
+                                MockVal::Obj(vec![
+                                    ("type", MockVal::Str("developer")),
+                                    ("name", MockVal::Str("Supergiant Games")),
+                                ]),
+                            )]),
+                        ),
+                        (
+                            "category",
+                            MockVal::Obj(vec![
+                                ("category_2", MockVal::Str("1")),
+                                ("category_28", MockVal::Str("1")),
+                            ]),
+                        ),
+                    ]),
+                )],
+            ),
+            (
+                292030,
+                vec![(
+                    "common",
+                    MockVal::Obj(vec![
+                        ("name", MockVal::Str("The Witcher 3: Wild Hunt")),
+                        ("name_localized", MockVal::Obj(vec![("schinese", MockVal::Str("巫师 3：狂猎"))])),
+                        ("type", MockVal::Str("Game")),
+                        ("oslist", MockVal::Str("windows")),
+                        (
+                            "supported_languages",
+                            MockVal::Obj(vec![("schinese", MockVal::Obj(vec![("supported", MockVal::Str("1"))]))]),
+                        ),
+                        (
+                            "store_tags",
+                            MockVal::Obj(vec![
+                                ("0", MockVal::Str("122")),
+                                ("1", MockVal::Str("1695")),
+                                ("2", MockVal::Str("4231")),
+                                ("3", MockVal::Str("12095")),
+                                ("4", MockVal::Str("6650")),
+                            ]),
+                        ),
+                        (
+                            "content_descriptors",
+                            MockVal::Obj(vec![("0", MockVal::Str("1")), ("1", MockVal::Str("4"))]),
+                        ),
+                        ("review_percentage", MockVal::Str("96")),
+                        ("metacritic_score", MockVal::Str("92")),
+                        ("steam_release_date", MockVal::Str("1431993600")),
+                        (
+                            "associations",
+                            MockVal::Obj(vec![(
+                                "0",
+                                MockVal::Obj(vec![
+                                    ("type", MockVal::Str("developer")),
+                                    ("name", MockVal::Str("CD PROJEKT RED")),
+                                ]),
+                            )]),
+                        ),
+                    ]),
+                )],
+            ),
+            (
+                431960,
+                vec![(
+                    "common",
+                    MockVal::Obj(vec![
+                        ("name", MockVal::Str("Wallpaper Engine")),
+                        ("type", MockVal::Str("Application")),
+                        ("store_tags", MockVal::Obj(vec![("0", MockVal::Str("87")), ("1", MockVal::Str("8013"))])),
+                    ]),
+                )],
+            ),
+        ],
+    );
+
+    (sid64, acc_id)
+}
+
+#[test]
+fn test_appinfo_v42_sharded_parser() {
+    let tmp = TempDir::new().unwrap();
+    let shard_dir = tmp.path().join("appcache/appinfo");
+    fs::create_dir_all(&shard_dir).unwrap();
+
+    let app_id: u32 = 1145360;
+    let shard_idx = appinfo_v42_shard_index(app_id);
+
+    // Build string table and data entry for Hades (1145360)
+    let mut string_table: Vec<String> = Vec::new();
+    let vdf_bytes = encode_bvdf(
+        &[(
+            "appinfo",
+            MockVal::Obj(vec![(
+                "common",
+                MockVal::Obj(vec![
+                    ("name", MockVal::Str("Hades")),
+                    ("type", MockVal::Str("Game")),
+                ]),
+            )]),
+        )],
+        Some(&mut string_table),
+    );
+    let mut data_block = vec![0u8; 20]; // 20-byte binary SHA-1
+    data_block.extend_from_slice(&vdf_bytes);
+
+    let mut str_block = Vec::new();
+    for s in &string_table {
+        str_block.extend_from_slice(s.as_bytes());
+        str_block.push(0);
+    }
+
+    // Build 1 index entry: app_id(4) + data_offset(4) + data_size(4) + summary_size(4) + dummy summary(40)
+    let summary_size: u32 = 40;
+    let mut index_block = Vec::new();
+    index_block.extend_from_slice(&app_id.to_le_bytes());
+    index_block.extend_from_slice(&0u32.to_le_bytes()); // data_offset = 0
+    index_block.extend_from_slice(&(data_block.len() as u32).to_le_bytes());
+    index_block.extend_from_slice(&summary_size.to_le_bytes());
+    index_block.extend_from_slice(&vec![0u8; summary_size as usize]);
+
+    // Build 44-byte shard header (magic 0x0756442A)
+    let mut shard = Vec::new();
+    shard.extend_from_slice(&0x0756_442Au32.to_le_bytes()); // magic
+    shard.extend_from_slice(&1u32.to_le_bytes()); // universe
+    shard.extend_from_slice(&(shard_idx as u32).to_le_bytes()); // shard_index
+    shard.extend_from_slice(&256u32.to_le_bytes()); // shard_count
+    shard.extend_from_slice(&1u32.to_le_bytes()); // app_count
+    shard.extend_from_slice(&(index_block.len() as u32).to_le_bytes()); // index_size
+    shard.extend_from_slice(&(string_table.len() as u32).to_le_bytes()); // string_count
+    shard.extend_from_slice(&(str_block.len() as u32).to_le_bytes()); // string_table_size
+    shard.extend_from_slice(&(data_block.len() as u32).to_le_bytes()); // data_size
+    shard.extend_from_slice(&0u32.to_le_bytes()); // index_crc
+    shard.extend_from_slice(&0u32.to_le_bytes()); // header_crc
+    shard.extend_from_slice(&index_block);
+    shard.extend_from_slice(&str_block);
+    shard.extend_from_slice(&data_block);
+
+    fs::write(shard_dir.join(format!("appinfo_{:02x}.vdf", shard_idx)), shard).unwrap();
+
+    let mut targets = std::collections::HashSet::new();
+    targets.insert(app_id as u64);
+    let parsed = parse_appinfo_from_steam_dir(tmp.path(), Some(&targets)).unwrap();
+    assert!(parsed.contains_key(&(app_id as u64)));
+    assert_eq!(ci_get_str(&parsed[&(app_id as u64)], &["common", "name"]), "Hades");
+    assert_eq!(ci_get_str(&parsed[&(app_id as u64)], &["common", "type"]), "Game");
+}
+
+#[test]
+fn test_packageinfo_v28_parser() {
+    let tmp = TempDir::new().unwrap();
+    let pkg_path = tmp.path().join("packageinfo.vdf");
+
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0x06565528u32.to_le_bytes()); // v28
+    blob.extend_from_slice(&1u32.to_le_bytes()); // universe
+
+    // Package 0 (should be skipped)
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&[0u8; 32]); // sha1(20) + change(4) + token(8)
+    blob.extend_from_slice(&encode_bvdf(
+        &[("0", MockVal::Obj(vec![("appids", MockVal::Obj(vec![("0", MockVal::Int(480))]))]))],
+        None,
+    ));
+
+    // Package 12345 with AppIDs 1145360 and 292030
+    blob.extend_from_slice(&12345u32.to_le_bytes());
+    blob.extend_from_slice(&[0u8; 32]);
+    blob.extend_from_slice(&encode_bvdf(
+        &[(
+            "12345",
+            MockVal::Obj(vec![(
+                "appids",
+                MockVal::Obj(vec![("0", MockVal::Int(1145360)), ("1", MockVal::Int(292030))]),
+            )]),
+        )],
+        None,
+    ));
+
+    // EOF sentinel
+    blob.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    fs::write(&pkg_path, blob).unwrap();
+
+    let pkgs = parse_packageinfo_vdf(&pkg_path).unwrap();
+    assert!(!pkgs.contains_key(&0));
+    assert_eq!(pkgs.get(&12345), Some(&vec![1145360, 292030]));
+}
+
+#[test]
+fn test_strip_windows_verbatim_prefix() {
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\?\C:\Program Files (x86)\Steam"),
+        r"C:\Program Files (x86)\Steam"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\?\UNC\server\share\Steam"),
+        r"\\server\share\Steam"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix("/Users/demo/Steam"),
+        "/Users/demo/Steam"
+    );
+}
+
+#[test]
+fn test_text_vdf_parser_escapes_comments_and_conditionals() {
+    let raw = r#"
+    // Leading comment
+    "Root"
+    {
+        "Quoted" "Hello \"Steam\""
+        "WinOnly" "1" [$WINDOWS]
+        "Nested" { "Key" "Val" }
+        "Nested" { "Key2" "Val2" }
+    }
+    "#;
+    let parsed = parse_text_vdf(raw);
+    assert_eq!(ci_get_str(&parsed, &["Root", "Quoted"]), r#"Hello "Steam""#);
+    assert_eq!(ci_get_str(&parsed, &["Root", "Nested", "Key"]), "Val");
+    assert_eq!(ci_get_str(&parsed, &["Root", "Nested", "Key2"]), "Val2");
+}
+
+#[test]
+fn test_local_reader_merges_all_sources_including_v29_appinfo_and_shortcuts() {
+    let tmp = TempDir::new().unwrap();
+    let (sid64, acc_id) = create_mock_steam_dir(tmp.path());
+
+    let accounts = discover_accounts(tmp.path());
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].steam_id64, sid64);
+    assert_eq!(accounts[0].account_id, acc_id);
+
+    let reader = LocalSteamReader::new(tmp.path().to_path_buf(), accounts[0].clone());
+    let (games, existing_cols, _diag) = reader.read_all();
+
+    assert!(games.contains_key(&1145360));
+    assert!(games.contains_key(&292030));
+    assert!(games.contains_key(&431960));
+    assert!(games.contains_key(&999001));
+    assert!(games.contains_key(&555000));
+
+    let hades = &games[&1145360];
+    assert_eq!(hades.localized_name, "哈迪斯");
+    assert_eq!(hades.steam_deck_category, 3);
+    assert!(hades.has_chinese());
+    assert!(hades.is_installed);
+    assert!(hades.tags.contains_key("Roguelike"));
+    assert!(hades.os_list.contains(&"macos".to_string()));
+
+    assert!(games[&999001].is_family_shared);
+    assert!(games[&555000].is_hidden);
+
+    let expected_shortcut = compute_shortcut_appid("\"/Games/Genshin.exe\"", "Genshin Impact");
+    assert!(games.contains_key(&expected_shortcut));
+    assert!(games[&expected_shortcut].is_non_steam);
+    assert_eq!(games[&expected_shortcut].name, "Genshin Impact");
+
+    assert!(existing_cols.contains_key("uc-manual1"));
+}
+
+#[test]
+fn test_nsfw_and_non_game_edge_cases() {
+    let mut witcher = GameRecord::new(292030);
+    witcher.name = "The Witcher 3: Wild Hunt".into();
+    witcher.tags.insert("RPG".into(), 500);
+    witcher.tags.insert("Open World".into(), 480);
+    witcher.tags.insert("Action RPG".into(), 400);
+    witcher.tags.insert("Sexual Content".into(), 120);
+    witcher.tags.insert("Nudity".into(), 110);
+    witcher.content_descriptors = vec![1, 4];
+    assert!(!detect_nsfw(&witcher));
+
+    let mut r18 = GameRecord::new(888888);
+    r18.name = "Explicit Adult Visual Novel".into();
+    r18.tags.insert("Hentai".into(), 300);
+    r18.content_descriptors = vec![3];
+    assert!(detect_nsfw(&r18));
+
+    // Troll Hentai/NSFW meme tags on mainstream all-ages games (e.g. Cookie Clicker, AppID 1454400)
+    // even with synthetic appinfo.vdf weights or high meme votes MUST NOT trigger R18 when Valve
+    // declares zero sexual content descriptors!
+    let mut cookie = GameRecord::new(1454400);
+    cookie.name = "Cookie Clicker".into();
+    cookie.add_source("steam_store_batch");
+    cookie.add_source("appinfo.vdf");
+    for (t, w) in [
+        ("Clicker", 200),
+        ("Idler", 190),
+        ("Casual", 180),
+        ("Singleplayer", 170),
+        ("Indie", 160),
+        ("2D", 150),
+        ("Hentai", 80), // troll meme tag with 40% synthetic weight but empty content_descriptors!
+        ("NSFW", 50),
+    ] {
+        cookie.tags.insert(t.into(), w);
+    }
+    assert!(!detect_nsfw(&cookie));
+
+    // Genuine R18 game with sexual descriptor (4) + top Hentai tag MUST still be isolated
+    let mut real_hentai = GameRecord::new(999123);
+    real_hentai.name = "Real Adult Galgame".into();
+    real_hentai.add_source("steam_store_batch");
+    real_hentai.content_descriptors = vec![4];
+    real_hentai.tags.insert("Hentai".into(), 450);
+    real_hentai.tags.insert("Visual Novel".into(), 500);
+    assert!(detect_nsfw(&real_hentai));
+
+    let mut proton = GameRecord::new(1);
+    proton.name = "Proton Experimental".into();
+    assert_eq!(detect_non_game_kind(&proton), Some("runtime"));
+
+    let mut ost = GameRecord::new(2);
+    ost.name = "Hades Original Soundtrack".into();
+    assert_eq!(detect_non_game_kind(&ost), Some("media"));
+
+    let mut playtest = GameRecord::new(3);
+    playtest.name = "Monster Hunter Wilds Playtest".into();
+    assert_eq!(detect_non_game_kind(&playtest), Some("demo_beta"));
+
+    let mut tool = GameRecord::new(4);
+    tool.name = "Wallpaper Engine".into();
+    tool.app_type = "application".into();
+    assert_eq!(detect_non_game_kind(&tool), Some("tool_software"));
+}
+
+#[test]
+fn test_multidimensional_series_developer_and_custom_rules() {
+    let mut games = BTreeMap::new();
+
+    let mut re2 = GameRecord::new(1);
+    re2.name = "Resident Evil 2".into();
+    re2.localized_name = "生化危机2 重制版".into();
+    re2.tags.insert("Survival Horror".into(), 500);
+    re2.tags.insert("Horror".into(), 450);
+    re2.developers.push("CAPCOM Co., Ltd.".into());
+    re2.playtime_minutes = 900;
+    re2.release_year = Some(2019);
+    re2.achievements_total = 44;
+    re2.achievements_unlocked = 44;
+    re2.supported_languages.push("Simplified Chinese".into());
+    games.insert(1, re2);
+
+    let mut re4 = GameRecord::new(2);
+    re4.name = "Resident Evil 4".into();
+    re4.localized_name = "生化危机4 重制版".into();
+    re4.tags.insert("Survival Horror".into(), 500);
+    re4.developers.push("CAPCOM Co., Ltd.".into());
+    re4.release_year = Some(2023);
+    games.insert(2, re4);
+
+    let mut hm1 = GameRecord::new(3);
+    hm1.name = "Hotline Miami".into();
+    hm1.tags.insert("Top-Down Shooter".into(), 500);
+    hm1.developers.push("Dennaton Games".into());
+    games.insert(3, hm1);
+
+    let mut hm2 = GameRecord::new(4);
+    hm2.name = "Hotline Miami 2: Wrong Number".into();
+    hm2.tags.insert("Top-Down Shooter".into(), 500);
+    hm2.developers.push("Dennaton Games".into());
+    games.insert(4, hm2);
+
+    let mut adult = GameRecord::new(5);
+    adult.name = "Adult Hentai VN".into();
+    adult.tags.insert("Hentai".into(), 300);
+    adult.tags.insert("Visual Novel".into(), 200);
+    adult.content_descriptors = vec![3];
+    games.insert(5, adult);
+
+    let mut delisted = GameRecord::new(6);
+    delisted.name = "Delisted Mystery Game".into();
+    delisted.is_delisted = true;
+    games.insert(6, delisted);
+
+    let mut cfg = AppConfig::default();
+    cfg.naming_style = "numbered".into();
+    cfg.sub_item_logical_order = false;
+    cfg.min_developer_games = 2;
+    cfg.min_series_size = 2;
+    cfg.exclude_nsfw_from_general = true;
+    cfg.custom_rules.push(CustomRule {
+        id: "r1".into(),
+        name: "卡普空精品".into(),
+        developers_any: vec!["CAPCOM".into()],
+        ..Default::default()
+    });
+    cfg.manual_add.insert("6".into(), vec!["绝版收藏".into()]);
+
+    let engine = CategorizationEngine::new(cfg);
+    let plans = engine.categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans
+        .into_iter()
+        .map(|p| (p.name, p.app_ids))
+        .collect();
+
+    assert_eq!(by_name["08.[系列] 生化危机 / Resident Evil"], vec![1, 2]);
+    assert_eq!(by_name["08.[系列] 迈阿密热线 / Hotline Miami"], vec![3, 4]);
+    assert_eq!(by_name["09.[厂商] Capcom / 卡普空"], vec![1, 2]);
+    assert!(by_name["01.[状态] 全成就 / 白金达成"].contains(&1));
+
+    // NSFW isolated ONLY in special R18
+    assert!(by_name["10.[特殊] 成人 / R18 隔离"].contains(&5));
+    for (name, aids) in &by_name {
+        if name.contains("[题材]") {
+            assert!(!aids.contains(&5), "R18 leaked into genre: {}", name);
+        }
+    }
+
+    assert!(by_name["10.[特殊] 已下架 / 绝版游戏"].contains(&6));
+    assert!(by_name["02.[题材] 待分类 / 信息不足"].contains(&6));
+    assert!(by_name["00.[自定] 绝版收藏"].contains(&6));
+    assert_eq!(by_name["00.[自定] 卡普空精品"], vec![1, 2]);
+}
+
+#[test]
+fn test_series_prefix_consolidation_aliases_merge_rename_and_ignore() {
+    let mut games = BTreeMap::new();
+    // 100 hidden birds / cats / snails -> should all merge into ONE "100 Hidden 寻物系列"
+    for (id, name) in [
+        (10, "100 hidden birds"),
+        (11, "100 hidden birds 2"),
+        (12, "100 hidden cats"),
+        (13, "100 hidden snails"),
+    ] {
+        let mut r = GameRecord::new(id);
+        r.name = name.into();
+        r.developers.push("Anatoliy Loginovskikh".into());
+        games.insert(id, r);
+    }
+
+    // Unknown indie 2-word prefix by same studio -> auto-consolidated!
+    for (id, name) in [
+        (20, "Neon Drift Tokyo"),
+        (21, "Neon Drift Tokyo 2"),
+        (22, "Neon Drift Paris"),
+        (23, "Neon Drift Paris 2"),
+    ] {
+        let mut r = GameRecord::new(id);
+        r.name = name.into();
+        r.developers.push("IndieDrift Studio".into());
+        games.insert(id, r);
+    }
+
+    // Custom keyword alias
+    for (id, name) in [(30, "Kiseki Sky"), (31, "Cold Steel Kiseki")] {
+        let mut r = GameRecord::new(id);
+        r.name = name.into();
+        games.insert(id, r);
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.naming_style = "numbered".into();
+    cfg.sub_item_logical_order = false;
+    cfg.series_aliases.push(SeriesAliasRule {
+        id: "sa1".into(),
+        series_name: "轨迹专属合集".into(),
+        keywords: vec!["kiseki".into()],
+    });
+    cfg.category_renames.insert(
+        "08.[系列] 100 Hidden 寻物系列".into(),
+        "08.[系列] 100 寻物全家桶".into(),
+    );
+    cfg.ignored_collections
+        .push("02.[题材] 待分类 / 信息不足".into());
+
+    let engine = CategorizationEngine::new(cfg);
+    let plans = engine.categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans.into_iter().map(|p| (p.name, p.app_ids)).collect();
+
+    assert_eq!(by_name["08.[系列] 100 寻物全家桶"], vec![10, 11, 12, 13]);
+    assert_eq!(by_name["08.[系列] Neon Drift"], vec![20, 21, 22, 23]);
+    assert_eq!(by_name["08.[系列] 轨迹专属合集"], vec![30, 31]);
+    assert!(!by_name.contains_key("02.[题材] 待分类 / 信息不足"));
+}
+
+#[tokio::test]
+async fn test_safe_write_rollback_and_web_api_router() {
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir = tmp.path().join("data");
+    let (sid64, acc_id) = create_mock_steam_dir(&steam_root);
+
+    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    service
+        .update_config_patch(&json!({
+            "steam_path": steam_root.to_string_lossy(),
+            "steam_id64": sid64,
+        }))
+        .unwrap();
+
+    service.scan_and_enrich(true, None, None).await.unwrap();
+
+    // Verify dry-run diff preserves manual collection
+    let diff = service.preview_diff(false).unwrap();
+    assert!(diff["summary"]["create"].as_u64().unwrap() > 0);
+    assert_eq!(diff["summary"]["preserve_manual"].as_u64().unwrap(), 1);
+
+    // Apply with force=true
+    let res = service.apply_to_steam(false, true).unwrap();
+    assert_eq!(res["success"], json!(true));
+    let backup_id = res["backup"]["backup_id"].as_str().unwrap().to_string();
+
+    let cloud_path = steam_root
+        .join("userdata")
+        .join(acc_id.to_string())
+        .join("config/cloudstorage/cloud-storage-namespace-1.json");
+    let (cols_after, hidden_after, _) = parse_cloud_collections(&cloud_path).unwrap();
+    assert!(cols_after.contains_key("uc-manual1"));
+    assert!(hidden_after.contains(&555000));
+    assert!(cols_after.keys().any(|k| k.starts_with("scate-")));
+
+    // Clear managed -> manual stays intact
+    service.clear_managed_in_steam(true).unwrap();
+    let (cols_cleared, _, _) = parse_cloud_collections(&cloud_path).unwrap();
+    assert!(cols_cleared.contains_key("uc-manual1"));
+    assert!(!cols_cleared.keys().any(|k| k.starts_with("scate-")));
+
+    // Rollback restores exact initial state
+    service.rollback_backup(&backup_id, true).unwrap();
+    let (cols_rb, _, _) = parse_cloud_collections(&cloud_path).unwrap();
+    assert_eq!(cols_rb.keys().cloned().collect::<Vec<_>>(), vec!["uc-manual1"]);
+
+    // Verify library payload directly from service
+    let lib = service.library_payload();
+    assert!(lib["collections"].as_array().unwrap().len() > 3);
+    assert!(lib["games"].as_array().unwrap().len() >= 5);
+
+    // Test export markdown & json
+    let md_path = service.export_reports("markdown", None).unwrap();
+    assert!(md_path.exists());
+    assert!(fs::read_to_string(&md_path).unwrap().contains("哈迪斯"));
+}
+
+#[test]
+fn test_enricher_payload_parsers() {
+    let mut rec = GameRecord::new(646570);
+    rec.name = "Slay the Spire".into();
+
+    apply_store_payload(
+        &mut rec,
+        &json!({
+            "name": "杀戮尖塔",
+            "type": "game",
+            "is_free": false,
+            "genres": [{"description": "策略"}],
+            "categories": [{"id": 2, "description": "单人"}, {"id": 30, "description": "Steam 创意工坊"}],
+            "developers": ["Mega Crit Games"],
+            "supported_languages": "English, Simplified Chinese<strong>*</strong>",
+            "platforms": {"windows": true, "mac": true, "linux": true},
+            "release_date": {"date": "2019 年 1 月 23 日"},
+            "metacritic": {"score": 89}
+        }),
+    );
+    apply_steamspy_payload(
+        &mut rec,
+        &json!({"tags": {"Roguelike Deckbuilder": 5000}, "median_forever": 2400}),
+    );
+    apply_reviews_payload(
+        &mut rec,
+        &json!({"total_reviews": 120000, "total_positive": 117000, "review_score_desc": "Overwhelmingly Positive"}),
+    );
+    apply_achievements_payload(&mut rec, &json!({"total": 46, "unlocked": 46}));
+    apply_ai_payload(
+        &mut rec,
+        &json!({"tags": ["Deckbuilding"], "series": "杀戮尖塔", "is_nsfw": false, "is_utility": false, "notes": "经典肉鸽卡牌"}),
+    );
+
+    assert_eq!(rec.localized_name, "杀戮尖塔");
+    assert_eq!(rec.release_year, Some(2019));
+    assert!(rec.has_chinese());
+    assert!(rec.is_perfect_achievements());
+    assert_eq!(rec.metacritic_score, Some(89));
+    assert_eq!(parse_release_year("Aug 3, 2023"), Some(2023));
+    assert!(rec.tags.contains_key("Deckbuilding"));
+    assert_eq!(rec.ai_series, "杀戮尖塔");
+
+    // Verify IStoreBrowseService batched item parsing
+    let mut browse_rec = GameRecord::new(1145360);
+    apply_store_browse_item(
+        &mut browse_rec,
+        &json!({
+            "id": 1145360,
+            "appid": 1145360,
+            "success": 1,
+            "visible": true,
+            "name": "Hades",
+            "type": 0,
+            "is_free": false,
+            "tags": [{"tagid": 42804, "weight": 1049}, {"tagid": 1716, "weight": 622}],
+            "categories": {
+                "supported_player_categoryids": [2],
+                "feature_categoryids": [22, 62],
+                "controller_categoryids": [28]
+            },
+            "reviews": {
+                "summary_filtered": {
+                    "review_count": 289325,
+                    "percent_positive": 97,
+                    "review_score_label": "好评如潮"
+                }
+            },
+            "basic_info": {
+                "developers": [{"name": "Supergiant Games"}],
+                "franchises": [{"name": "Hades"}]
+            },
+            "release": {"steam_release_date": 1600353507},
+            "platforms": {"windows": true, "mac": true, "steam_deck_compat_category": 3},
+            "supported_languages": [{"elanguage": 6, "supported": true}]
+        }),
+    );
+    assert_eq!(browse_rec.localized_name, "Hades");
+    assert_eq!(browse_rec.review_total, 289325);
+    assert_eq!(browse_rec.review_positive_pct, Some(97.0));
+    assert_eq!(browse_rec.steam_deck_category, 3);
+    assert!(browse_rec.has_chinese());
+    assert_eq!(browse_rec.controller_support, "full");
+    assert_eq!(browse_rec.steam_franchises, vec!["Hades"]);
+    assert_eq!(browse_rec.tags.get("Action Roguelike"), Some(&1049));
+
+    let mut delisted_rec = GameRecord::new(17585);
+    apply_store_browse_item(
+        &mut delisted_rec,
+        &json!({"id": 17585, "success": 15, "visible": false, "name": ""}),
+    );
+    assert!(delisted_rec.is_delisted);
+}
+
+#[test]
+fn test_steam_collection_cmp_sorted_emojis_and_naming_styles() {
+    // 1. Verify SORTED_EMOJIS strictly ascend by first-char Unicode codepoint
+    let cps: Vec<u32> = SORTED_EMOJIS
+        .iter()
+        .map(|s| s.chars().next().unwrap() as u32)
+        .collect();
+    for w in cps.windows(2) {
+        assert!(w[0] < w[1], "SORTED_EMOJIS must strictly increase: {:X} vs {:X}", w[0], w[1]);
+    }
+
+    // 2. Verify exact Keylol t1047959 Steam sidebar sort tiers
+    let mut names = vec![
+        "中文分类",
+        "~ [特殊] 软件工具",
+        "Zelda",
+        "alpha",
+        "[题材] 动作",
+        "🎮 题材｜肉鸽",
+        "⚡ 自定｜最爱",
+        "2.其他",
+        "10.其他",
+        "01.[状态] 1.正在游玩",
+        "* 置顶二",
+        "# [自定] 最爱",
+    ];
+    names.sort_by(|a, b| steam_collection_cmp(a, b));
+    assert_eq!(
+        names,
+        vec![
+            "# [自定] 最爱",
+            "* 置顶二",
+            "01.[状态] 1.正在游玩",
+            "10.其他",
+            "2.其他",
+            "⚡ 自定｜最爱",
+            "🎮 题材｜肉鸽",
+            "[题材] 动作",
+            "alpha",
+            "Zelda",
+            "~ [特殊] 软件工具",
+            "中文分类",
+        ]
+    );
+
+    // 3. Verify pinned_hybrid + sub_item_logical_order + custom dimension_order
+    let mut games = BTreeMap::new();
+    let mut g1 = GameRecord::new(101);
+    g1.name = "Hades".into();
+    g1.playtime_minutes = 600;
+    g1.achievements_total = 49;
+    g1.achievements_unlocked = 49;
+    g1.tags.insert("Roguelike".into(), 500);
+    games.insert(101, g1);
+
+    let mut g2 = GameRecord::new(102);
+    g2.name = "Wallpaper Engine".into();
+    g2.app_type = "application".into();
+    games.insert(102, g2);
+
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.naming_style, "pinned_hybrid");
+    assert!(cfg.sub_item_logical_order);
+    cfg.manual_add.insert("101".into(), vec!["年度最爱".into()]);
+    let plans = CategorizationEngine::new(cfg.clone()).categorize(&mut games);
+    let plan_names: Vec<String> = plans.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(plan_names.first().unwrap(), "# [自定] 年度最爱");
+    assert!(plan_names.iter().any(|n| n == "01.[状态] 2.全成就 / 白金达成"));
+    assert!(plan_names.last().unwrap().starts_with("~ [特殊]"));
+
+    // 4. Verify bottom_quiet sinks everything with `~`
+    cfg.naming_style = "bottom_quiet".into();
+    let plans_quiet = CategorizationEngine::new(cfg.clone()).categorize(&mut games);
+    assert!(plans_quiet.iter().all(|p| p.name.starts_with('~')));
+
+    // 5. Verify emoji_sorted produces strictly ascending emojis matching dimension_order
+    cfg.naming_style = "emoji_sorted".into();
+    let plans_emoji = CategorizationEngine::new(cfg).categorize(&mut games);
+    assert!(plans_emoji.first().unwrap().name.starts_with("⚡ 自定｜"));
+}
+
+#[test]
+fn test_igdb_payload_series_priority_and_anti_meme_horror() {
+    let mut games = BTreeMap::new();
+
+    // Game 1: Cozy farming sim falsely meme-tagged "Psychological Horror" on Steam,
+    // while IGDB clearly classifies it as Simulator/Indie (NO Horror/Thriller).
+    let mut cozy = GameRecord::new(501);
+    cozy.name = "Cozy Farm Simulator".into();
+    cozy.tags.insert("Farming Sim".into(), 400);
+    cozy.tags.insert("Psychological Horror".into(), 220); // meme tag!
+    apply_igdb_payload(
+        &mut cozy,
+        &json!({
+            "id": 9001,
+            "genres": [{"name": "Simulator"}, {"name": "Indie"}],
+            "themes": [{"name": "Sandbox"}],
+            "game_modes": [{"name": "Single player"}],
+            "collections": [{"name": "Cozy Farm Series"}],
+            "franchises": [],
+            "player_perspectives": [{"name": "Bird view / Isometric"}],
+            "total_rating": 88.5
+        }),
+    );
+    assert_eq!(cozy.igdb_id, Some(9001));
+    assert_eq!(cozy.igdb_collections, vec!["Cozy Farm Series"]);
+    assert_eq!(cozy.igdb_rating, Some(88.5));
+    games.insert(501, cozy);
+
+    // Game 2: Second entry in the same IGDB collection with completely different title
+    let mut cozy_spinoff = GameRecord::new(502);
+    cozy_spinoff.name = "Harvest Moonlit Valley".into();
+    apply_igdb_payload(
+        &mut cozy_spinoff,
+        &json!({
+            "id": 9002,
+            "genres": [{"name": "Simulator"}],
+            "themes": [],
+            "game_modes": [{"name": "Single player"}],
+            "collections": [{"name": "Cozy Farm Series"}],
+            "franchises": [],
+            "player_perspectives": []
+        }),
+    );
+    games.insert(502, cozy_spinoff);
+
+    // Game 3: Genuine Horror game backed by IGDB Horror theme
+    let mut real_horror = GameRecord::new(503);
+    real_horror.name = "Silent Shadows".into();
+    real_horror.tags.insert("Psychological Horror".into(), 220);
+    apply_igdb_payload(
+        &mut real_horror,
+        &json!({
+            "id": 9003,
+            "genres": [{"name": "Adventure"}],
+            "themes": [{"name": "Horror"}],
+            "game_modes": [{"name": "Single player"}],
+            "collections": [],
+            "franchises": [],
+            "player_perspectives": [{"name": "First person"}]
+        }),
+    );
+    games.insert(503, real_horror);
+
+    let mut cfg = AppConfig::default();
+    cfg.min_series_size = 2;
+    cfg.igdb.prefer_igdb_series = true;
+    cfg.igdb.prefer_igdb_genres = true;
+
+    let plans = CategorizationEngine::new(cfg).categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans.into_iter().map(|p| (p.name, p.app_ids)).collect();
+
+    // IGDB collection grouped 501 and 502 despite completely different titles!
+    assert_eq!(by_name.get("08.[系列] Cozy Farm Series"), Some(&vec![501, 502]));
+
+    // Cozy game 501 MUST NOT be put into Horror, while true horror 503 MUST be in Horror!
+    let horror_apps = by_name.get("02.[题材] 恐怖 / 惊悚").cloned().unwrap_or_default();
+    assert!(!horror_apps.contains(&501), "IGDB should suppress meme Psychological Horror on cozy game");
+    assert!(horror_apps.contains(&503), "Genuine IGDB Horror game should be classified as Horror");
+}
+
+#[test]
+fn test_open_wiki_wikidata_pcgw_series_and_anti_meme_horror() {
+    assert_eq!(clean_wiki_series_label("Series:The Legend of Heroes"), "The Legend of Heroes");
+    assert_eq!(clean_wiki_series_label("英雄传说系列"), "英雄传说");
+    assert_eq!(clean_wiki_series_label("Resident Evil (video game series)"), "Resident Evil");
+
+    // 1. Parse real-shaped Wikidata SPARQL JSON bindings (for a series NOT in built-in regex table!)
+    let wd_json = json!({
+        "results": {
+            "bindings": [
+                {
+                    "steamId": {"type": "literal", "value": "251150"},
+                    "seriesZhs": {"type": "literal", "value": "伊甸编年史系列"},
+                    "seriesEns": {"type": "literal", "value": "Eden Chronicles (video game series)"},
+                    "franZhs": {"type": "literal", "value": ""},
+                    "franEns": {"type": "literal", "value": ""},
+                    "genreEns": {"type": "literal", "value": "Japanese role-playing game"},
+                    "modeEns": {"type": "literal", "value": "single-player video game"}
+                }
+            ]
+        }
+    });
+    let wd_map = parse_wikidata_bindings(&wd_json);
+    assert!(wd_map.contains_key(&251150));
+    assert_eq!(wd_map[&251150].series_zh, vec!["伊甸编年史"]);
+    assert_eq!(wd_map[&251150].series, vec!["Eden Chronicles"]);
+
+    // 2. Parse real-shaped PCGamingWiki Cargo JSON response
+    let pcgw_json = json!({
+        "cargoquery": [
+            {
+                "title": {
+                    "Steam AppID": "538680, 999999",
+                    "Series": "Series:Eden Chronicles",
+                    "Genres": "Role-playing (RPG), JRPG",
+                    "Modes": "Singleplayer"
+                }
+            }
+        ]
+    });
+    let mut allowed = std::collections::HashSet::new();
+    allowed.insert(538680u64);
+    let pcgw_map = parse_pcgw_cargo_items(&pcgw_json, &allowed);
+    assert!(pcgw_map.contains_key(&538680));
+    assert!(!pcgw_map.contains_key(&999999));
+    assert_eq!(pcgw_map[&538680].series, vec!["Eden Chronicles"]);
+
+    // 3. Apply Wiki payloads to two differently-named games & verify series clustering + anti-meme Horror suppression
+    let mut games = BTreeMap::new();
+    let mut g1 = GameRecord::new(251150);
+    g1.name = "Dawn of Solaris".into();
+    g1.tags.insert("Psychological Horror".into(), 260); // troll Steam tag!
+    apply_wiki_payload(&mut g1, &wd_map[&251150].to_json());
+    games.insert(251150, g1);
+
+    let mut g2 = GameRecord::new(538680);
+    g2.name = "Eclipse of Lunaris".into();
+    apply_wiki_payload(&mut g2, &wd_map[&251150].to_json());
+    games.insert(538680, g2);
+
+    let mut cfg = AppConfig::default();
+    cfg.min_series_size = 2;
+    let plans = CategorizationEngine::new(cfg).categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans.into_iter().map(|p| (p.name, p.app_ids)).collect();
+
+    // Bilingual Chinese/English series name from Wikidata automatically grouped both!
+    assert_eq!(
+        by_name.get("08.[系列] 伊甸编年史 / Eden Chronicles"),
+        Some(&vec![251150, 538680])
+    );
+    // JRPG recognized from Wikidata P136 editorial genre
+    assert!(by_name
+        .get("02.[题材] 日式角色扮演 / JRPG")
+        .map(|v| v.contains(&251150))
+        .unwrap_or(false));
+    // Troll Psychological Horror suppressed because Wikidata says JRPG, NOT Horror!
+    assert!(!by_name
+        .get("02.[题材] 恐怖 / 惊悚")
+        .map(|v| v.contains(&251150))
+        .unwrap_or(false));
+}
+
+#[tokio::test]
+async fn test_mcp_jsonrpc_and_http_endpoint_workflow() {
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir = tmp.path().join("data");
+    let (sid64, _acc_id) = create_mock_steam_dir(&steam_root);
+
+    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    service
+        .update_config_patch(&json!({
+            "steam_path": steam_root.to_string_lossy(),
+            "steam_id64": sid64,
+        }))
+        .unwrap();
+    service.scan_and_enrich(true, None, None).await.unwrap();
+
+    // 1. Test MCP `initialize` & `tools/list` directly via JSON-RPC dispatcher
+    let init_resp = steamfolio::mcp::handle_mcp_jsonrpc(
+        &service,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "steamfolio");
+
+    let list_resp = steamfolio::mcp::handle_mcp_jsonrpc(
+        &service,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 9);
+
+    // Notification returns None
+    assert!(steamfolio::mcp::handle_mcp_jsonrpc(
+        &service,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await
+    .is_none());
+
+    // 2. Test MCP Streamable HTTP endpoint (`POST /mcp`) calling `batch_enrich_games` + `manage_collections`
+    let app = build_mcp_router(Arc::clone(&service));
+    let call_body = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "batch_enrich_games",
+            "arguments": {
+                "items": [{
+                    "app_id": 555000,
+                    "tags": ["Metroidvania", "Platformer"],
+                    "series": "MCP Test Series",
+                    "notes": "Classified by MCP Agent"
+                }]
+            }
+        }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(call_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let rpc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rpc["result"]["isError"], json!(false));
+
+    // Verify the Agent's enrichment was persisted & categorized!
+    let game_555 = service.state.read().unwrap().games.get(&555000).cloned().unwrap();
+    assert!(game_555.ai_enriched);
+    assert!(game_555.tags.contains_key("Metroidvania"));
+    assert!(game_555
+        .assigned_categories
+        .iter()
+        .any(|c| c.contains("银河恶魔城")));
+}
+
+#[test]
+fn test_build_local_game_image_index_covers_all_steam_layouts() {
+    use steamfolio::local_reader::build_local_game_image_index;
+
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let lib_cache = steam_root.join("appcache").join("librarycache");
+    let userdata_dir = steam_root.join("userdata").join("123456");
+    let grid = userdata_dir.join("config").join("grid");
+    fs::create_dir_all(&lib_cache).unwrap();
+    fs::create_dir_all(&grid).unwrap();
+
+    // 1. Flat layout: header.jpg beats library_600x900.jpg
+    fs::write(lib_cache.join("1145360_library_600x900.jpg"), b"low").unwrap();
+    fs::write(lib_cache.join("1145360_header.jpg"), b"high").unwrap();
+
+    // 2. Nested 2024+ layout: <appid>/header.jpg
+    let nested = lib_cache.join("292030");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("header.jpg"), b"nested_hdr").unwrap();
+
+    // 3. Nested hashed 2025+ layout: <appid>/<sha1>/capsule_231x87.jpg
+    let hashed = lib_cache.join("570").join("abcdef1234567890");
+    fs::create_dir_all(&hashed).unwrap();
+    fs::write(hashed.join("capsule_231x87.jpg"), b"hashed_cap").unwrap();
+
+    // 4. Custom grid artwork fallback
+    fs::write(grid.join("999.png"), b"custom_grid").unwrap();
+
+    let index = build_local_game_image_index(&steam_root, Some(&userdata_dir));
+    assert_eq!(index.len(), 4);
+    assert!(index[&1145360].ends_with("1145360_header.jpg"));
+    assert!(index[&292030].ends_with("header.jpg"));
+    assert!(index[&570].ends_with("capsule_231x87.jpg"));
+    assert!(index[&999].ends_with("999.png"));
+}
+
+#[test]
+fn test_default_keybindings_parse_without_panic() {
+    let bindings = steamfolio::ui::default_keybindings();
+    assert!(bindings.len() >= 10);
+
+    // Also explicitly validate every keystroke string used on BOTH macOS and Windows/Linux
+    for ks in [
+        "cmd-q",
+        "cmd-w",
+        "cmd-h",
+        "cmd-alt-h",
+        "cmd-m",
+        "cmd-1",
+        "cmd-2",
+        "cmd-3",
+        "cmd-4",
+        "cmd-,",
+        "cmd-f",
+        "cmd-k",
+        "cmd-r",
+        "alt-f4",
+        "ctrl-w",
+        "ctrl-1",
+        "ctrl-2",
+        "ctrl-3",
+        "ctrl-4",
+        "ctrl-,",
+        "ctrl-f",
+        "ctrl-k",
+        "ctrl-r",
+        "escape",
+    ] {
+        let parsed = gpui_kit::Keystroke::parse(ks);
+        assert!(parsed.is_ok(), "invalid GPUI keystroke {:?}: {:?}", ks, parsed);
+    }
+}
+
+#[test]
+fn test_lru_bookkeeper_caps_capacity_and_evicts_oldest() {
+    use steamfolio::ui::image_cache::LruBookkeeper;
+
+    let mut lru = LruBookkeeper::new(160);
+    for id in 1u64..=500 {
+        lru.access(id);
+    }
+    assert_eq!(lru.len(), 160);
+    assert_eq!(lru.evicted, 340);
+    assert!(!lru.contains(1));
+    assert!(!lru.contains(340));
+    assert!(lru.contains(341));
+    assert!(lru.contains(500));
+
+    // Touching an older live entry keeps it alive across subsequent evictions
+    lru.access(341);
+    lru.access(501);
+    assert!(lru.contains(341));
+    assert!(!lru.contains(342));
+}
+
+#[test]
+fn test_phase1_10k_library_performance_benchmark() {
+    use std::time::Instant;
+
+    let mut games = BTreeMap::new();
+    let sample_tags = [
+        ("Action Roguelike", 850i64),
+        ("Roguelike", 600),
+        ("Singleplayer", 1200),
+        ("Indie", 900),
+        ("Great Soundtrack", 450),
+        ("Metroidvania", 300),
+    ];
+    let sample_devs = ["Supergiant Games", "Capcom", "Valve", "FromSoftware", "Indie Studio"];
+    let sample_titles = [
+        "Hades",
+        "Resident Evil",
+        "Dark Souls",
+        "Hollow Knight",
+        "Slay the Spire",
+        "Cyber Drift",
+        "100 Hidden Cats",
+        "Starlight Chronicle",
+    ];
+
+    for i in 0u64..10_000 {
+        let mut r = GameRecord::new(100_000 + i);
+        r.name = format!("{} {}", sample_titles[(i as usize) % sample_titles.len()], i % 25);
+        r.playtime_minutes = if i % 3 == 0 { 0 } else { (i % 400) * 15 };
+        r.is_installed = i % 50 == 0;
+        r.is_hidden = i % 4 == 0;
+        r.review_total = 1500;
+        r.review_positive_pct = Some(92.0);
+        r.developers.push(sample_devs[(i as usize) % sample_devs.len()].into());
+        r.genres.push("Action".into());
+        r.genres.push("Indie".into());
+        for (k, v) in sample_tags.iter().take(4 + (i as usize % 3)) {
+            r.tags.insert((*k).into(), *v);
+        }
+        games.insert(r.app_id, r);
+    }
+
+    let cfg = AppConfig::default();
+    let engine = CategorizationEngine::new(cfg);
+
+    // Warm up OnceLock regex sets first, then time steady-state interactive categorize_fast on 10,000 games
+    let _warmup = engine.categorize_fast(&mut games, false);
+    let t0 = Instant::now();
+    let plans = engine.categorize_fast(&mut games, false);
+    let cat_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(plans.len() >= 10);
+
+    // On-demand explainability for 1 inspected game
+    let sample_game = games.values().next().unwrap().clone();
+    let t_exp = Instant::now();
+    let reasons = engine.explain_single_game(&sample_game);
+    let exp_ms = t_exp.elapsed().as_secs_f64() * 1000.0;
+    assert!(!reasons.is_empty());
+
+    // Direct typed snapshot serialization + deserialization (no intermediate serde_json::Value DOM)
+    let games_vec: Vec<&GameRecord> = games.values().collect();
+    let t_ser = Instant::now();
+    let raw_json = serde_json::to_string(&games_vec).unwrap();
+    let ser_ms = t_ser.elapsed().as_secs_f64() * 1000.0;
+
+    let t_de = Instant::now();
+    let restored: Vec<GameRecord> = serde_json::from_str(&raw_json).unwrap();
+    let de_ms = t_de.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(restored.len(), 10_000);
+
+    // Precomputed zero-allocation search haystack across 10,000 games
+    let haystacks: Vec<Box<str>> = restored
+        .iter()
+        .map(|g| format!("{}\x1f{}\x1f{}", g.display_name().to_lowercase(), g.app_id, g.developers.join(" ").to_lowercase()).into_boxed_str())
+        .collect();
+    let t_search = Instant::now();
+    let hits = haystacks.iter().filter(|h| h.contains("hades")).count();
+    let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+    assert!(hits >= 1000);
+
+    eprintln!(
+        "[BENCH 10,000 games] categorize_fast={:.2}ms | explain_1={:.3}ms | ser={:.2}ms ({:.2} MB) | de={:.2}ms | search={:.3}ms",
+        cat_ms,
+        exp_ms,
+        ser_ms,
+        raw_json.len() as f64 / (1024.0 * 1024.0),
+        de_ms,
+        search_ms,
+    );
+}
+
+#[test]
+fn test_localized_small_capsule_and_header_image_priority() {
+    use steamfolio::local_reader::build_local_game_image_index_for_lang;
+
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let lib_cache = steam_root.join("appcache").join("librarycache");
+    let hashed = lib_cache.join("1145360").join("deadbeef01");
+    fs::create_dir_all(&hashed).unwrap();
+
+    // App 1145360: has localized schinese + english small_capsule & header_image (NO tchinese)
+    fs::write(hashed.join("capsule_231x87.jpg"), b"en_cap").unwrap();
+    fs::write(hashed.join("capsule_231x87_schinese.jpg"), b"zh_cap").unwrap();
+    fs::write(hashed.join("header.jpg"), b"en_hdr").unwrap();
+    fs::write(hashed.join("header_schinese.jpg"), b"zh_hdr").unwrap();
+
+    // App 292030: ONLY has header_tchinese.jpg + header.jpg (NO small_capsule -> list falls back to header!)
+    let app2 = lib_cache.join("292030");
+    fs::create_dir_all(&app2).unwrap();
+    fs::write(app2.join("header.jpg"), b"en_hdr2").unwrap();
+    fs::write(app2.join("header_tchinese.jpg"), b"tw_hdr2").unwrap();
+
+    // 1. Simplified Chinese: picks _schinese for both small_capsule & header_image
+    let idx_cn = build_local_game_image_index_for_lang(&steam_root, None, "schinese");
+    assert!(idx_cn[&1145360]
+        .small_capsule
+        .as_ref()
+        .unwrap()
+        .ends_with("capsule_231x87_schinese.jpg"));
+    assert!(idx_cn[&1145360]
+        .header_image
+        .as_ref()
+        .unwrap()
+        .ends_with("header_schinese.jpg"));
+    // App 292030 lacks _schinese -> falls back to English header.jpg (NOT _tchinese!)
+    assert!(idx_cn[&292030]
+        .header_image
+        .as_ref()
+        .unwrap()
+        .ends_with("header.jpg"));
+
+    // 2. Traditional Chinese: 1145360 lacks _tchinese -> falls back to English (NOT _schinese!);
+    //    292030 has _tchinese -> picks header_tchinese.jpg!
+    let idx_tw = build_local_game_image_index_for_lang(&steam_root, None, "tchinese");
+    assert!(idx_tw[&1145360]
+        .small_capsule
+        .as_ref()
+        .unwrap()
+        .ends_with("capsule_231x87.jpg"));
+    assert!(idx_tw[&1145360]
+        .header_image
+        .as_ref()
+        .unwrap()
+        .ends_with("header.jpg"));
+    assert!(idx_tw[&292030]
+        .header_image
+        .as_ref()
+        .unwrap()
+        .ends_with("header_tchinese.jpg"));
+    assert!(idx_tw[&292030]
+        .small_capsule
+        .as_ref()
+        .unwrap()
+        .ends_with("header_tchinese.jpg"));
+
+    // 3. English: picks English default assets
+    let idx_en = build_local_game_image_index_for_lang(&steam_root, None, "english");
+    assert!(idx_en[&1145360]
+        .small_capsule
+        .as_ref()
+        .unwrap()
+        .ends_with("capsule_231x87.jpg"));
+    assert!(idx_en[&1145360]
+        .header_image
+        .as_ref()
+        .unwrap()
+        .ends_with("header.jpg"));
+    assert!(idx_en[&1145360].small_capsule_exact);
+    assert!(idx_en[&1145360].header_image_exact);
+    assert!(!idx_en[&292030].small_capsule_exact);
+}
+
+#[test]
+fn test_store_browse_assets_extraction() {
+    let mut rec = GameRecord::new(2358720);
+    steamfolio::enricher::apply_store_browse_item(
+        &mut rec,
+        &json!({
+            "appid": 2358720,
+            "success": 1,
+            "visible": true,
+            "name": "黑神话：悟空",
+            "assets": {
+                "asset_url_format": "steam/apps/2358720/${FILENAME}?t=1724136154",
+                "small_capsule": "a1b2c3/capsule_231x87_schinese.jpg",
+                "header": "d4e5f6/header_schinese.jpg"
+            }
+        }),
+    );
+    assert_eq!(
+        rec.small_capsule,
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/2358720/a1b2c3/capsule_231x87_schinese.jpg?t=1724136154"
+    );
+    assert_eq!(
+        rec.header_image,
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/2358720/d4e5f6/header_schinese.jpg?t=1724136154"
+    );
+}
+
+#[test]
+fn test_single_instance_lock_blocks_second_and_releases_on_drop() {
+    use steamfolio::single_instance::{
+        acquire_gui_single_instance, notify_running_gui_mcp_sync, LocalIpcEvent,
+        SingleInstanceAcquire,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. First instance acquires exclusive kernel lock
+    let mut guard1 = match acquire_gui_single_instance(tmp.path()).unwrap() {
+        SingleInstanceAcquire::Acquired(g) => g,
+        SingleInstanceAcquire::AlreadyRunning => panic!("first instance must acquire lock"),
+    };
+    let ipc_rx = guard1.take_ipc_receiver();
+
+    // 2. Second instance in the same data dir MUST be rejected as AlreadyRunning
+    match acquire_gui_single_instance(tmp.path()).unwrap() {
+        SingleInstanceAcquire::AlreadyRunning => {}
+        SingleInstanceAcquire::Acquired(_) => {
+            panic!("second instance must NOT acquire lock while first holds it")
+        }
+    }
+
+    // If loopback IPC bound cleanly (not blocked by a strict network sandbox), first instance
+    // receives ActivateWindow for second launch and McpDiskSync for headless Stdio MCP writes!
+    if let Some(rx) = ipc_rx {
+        if let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(400)) {
+            assert_eq!(ev, LocalIpcEvent::ActivateWindow);
+            notify_running_gui_mcp_sync(tmp.path(), "manage_collections");
+            let sync_ev = rx.recv_timeout(std::time::Duration::from_millis(400)).unwrap();
+            assert_eq!(
+                sync_ev,
+                LocalIpcEvent::McpDiskSync("manage_collections".to_string())
+            );
+        }
+    }
+
+    // 3. Once first instance exits (drops guard), a new launch cleanly acquires the lock again
+    drop(guard1);
+    // Notifying when no GUI is running must safely no-op without panicking
+    notify_running_gui_mcp_sync(tmp.path(), "scan_library");
+    match acquire_gui_single_instance(tmp.path()).unwrap() {
+        SingleInstanceAcquire::Acquired(_guard3) => {}
+        SingleInstanceAcquire::AlreadyRunning => {
+            panic!("lock must be released after first instance exits")
+        }
+    }
+}
+
+#[test]
+fn test_backup_timestamp_format_and_safe_delete() {
+    use steamfolio::steam_writer::{format_backup_timestamp, SteamCollectionWriter};
+
+    assert_eq!(
+        format_backup_timestamp("2026-12-24T15:30:12"),
+        "2026-12-24 15:30:12"
+    );
+    assert_eq!(
+        format_backup_timestamp("2026-12-24T15:30:12.456+08:00"),
+        "2026-12-24 15:30:12"
+    );
+    assert_eq!(
+        format_backup_timestamp("2026-12-24 15:30:12"),
+        "2026-12-24 15:30:12"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let ud = tmp.path().join("userdata/12345");
+    let bak_root = tmp.path().join("backups");
+    let writer = SteamCollectionWriter::new(&ud, &bak_root, 12345);
+
+    // Create a legacy backup containing "T" in meta.json
+    let legacy_dir = writer.backup_dir.join("20261224_120000_000");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("meta.json"),
+        json!({
+            "backup_id": "20261224_120000_000",
+            "created_at": "2026-12-24T12:00:00",
+            "action": "apply"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let list = writer.list_backups();
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        list[0].get("created_at").and_then(|v| v.as_str()),
+        Some("2026-12-24 12:00:00")
+    );
+
+    // Reject path traversal
+    assert!(writer.delete_backup("../12345").is_err());
+    assert!(writer.delete_backup("..").is_err());
+
+    // Valid delete removes backup cleanly
+    writer.delete_backup("20261224_120000_000").unwrap();
+    assert!(writer.list_backups().is_empty());
+}
+
+#[test]
+fn test_dimension_numbering_skips_disabled_dimensions_and_mcp_copy() {
+    use steamfolio::categorizer::{enabled_dimension_order, format_dimension_slot_badge};
+    use steamfolio::mcp::mcp_tool_definitions;
+
+    // 1. Verify MCP tool definitions use clean terminology (no "分类夹"/"小夹" or stale "Steam Cate")
+    let mcp_str = mcp_tool_definitions().to_string();
+    assert!(!mcp_str.contains("分类夹"), "MCP description must not use 分类夹");
+    assert!(!mcp_str.contains("小夹"), "MCP description must not use 小夹");
+    assert!(!mcp_str.contains("Steam Cate"), "MCP description must use SteamFolio");
+
+    // 2. Simulate clean_large preset: disable reception, length, era, developer
+    let mut cfg = AppConfig::default();
+    cfg.naming_style = "pinned_hybrid".into();
+    cfg.sub_item_logical_order = false;
+    cfg.min_series_size = 2;
+    for d in ["reception", "length", "era", "developer"] {
+        cfg.dimensions.insert(d.into(), false);
+    }
+
+    let enabled = enabled_dimension_order(&cfg);
+    assert_eq!(
+        enabled,
+        vec![
+            "custom",
+            "play_status",
+            "genre",
+            "multiplayer",
+            "features",
+            "series",
+            "special"
+        ]
+    );
+    // Disabled dimensions show "—" and enabled series cleanly gets "05" (no jump from 04 to 08!)
+    assert_eq!(format_dimension_slot_badge("custom", "pinned_hybrid", &enabled), "#置顶");
+    assert_eq!(format_dimension_slot_badge("play_status", "pinned_hybrid", &enabled), "01");
+    assert_eq!(format_dimension_slot_badge("features", "pinned_hybrid", &enabled), "04");
+    assert_eq!(format_dimension_slot_badge("reception", "pinned_hybrid", &enabled), "—");
+    assert_eq!(format_dimension_slot_badge("series", "pinned_hybrid", &enabled), "05");
+    assert_eq!(format_dimension_slot_badge("special", "pinned_hybrid", &enabled), "~沉底");
+
+    // CategorizationEngine uses the same contiguous numbering
+    let mut games = BTreeMap::new();
+    for (id, name) in [(10, "Resident Evil 2"), (11, "Resident Evil 4")] {
+        let mut r = GameRecord::new(id);
+        r.name = name.into();
+        r.playtime_minutes = 600;
+        r.tags.insert("Horror".into(), 500);
+        games.insert(id, r);
+    }
+    let plans = CategorizationEngine::new(cfg.clone()).categorize(&mut games);
+    let names: Vec<String> = plans.into_iter().map(|p| p.name).collect();
+    assert!(names.iter().any(|n| n.starts_with("01.[状态]")));
+    assert!(names.iter().any(|n| n.starts_with("02.[题材]")));
+    assert!(
+        names.iter().any(|n| n == "05.[系列] 生化危机 / Resident Evil"),
+        "expected contiguous 05.[系列], got: {:?}",
+        names
+    );
+
+    // 3. Disabling `custom` in `numbered` starts enabled dims cleanly at 01 (never 00)
+    cfg.naming_style = "numbered".into();
+    cfg.dimensions.insert("custom".into(), false);
+    let enabled_no_custom = enabled_dimension_order(&cfg);
+    assert_eq!(format_dimension_slot_badge("custom", "numbered", &enabled_no_custom), "—");
+    assert_eq!(format_dimension_slot_badge("play_status", "numbered", &enabled_no_custom), "01");
+    assert_eq!(format_dimension_slot_badge("series", "numbered", &enabled_no_custom), "05");
+    assert_eq!(format_dimension_slot_badge("special", "numbered", &enabled_no_custom), "06");
+}
+
+#[tokio::test]
+async fn test_http_mcp_broadcasts_live_sync_only_for_mutating_tools() {
+    use steamfolio::mcp::handle_mcp_jsonrpc;
+
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir = tmp.path().join("data");
+    let (sid64, _acc_id) = create_mock_steam_dir(&steam_root);
+
+    let svc = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    svc.update_config_patch(&json!({
+        "steam_path": steam_root.to_string_lossy(),
+        "steam_id64": sid64,
+    }))
+    .unwrap();
+
+    let mut rx = svc.subscribe_mcp_changes();
+
+    // Read-only tool MUST NOT fire a live sync event
+    let _ = handle_mcp_jsonrpc(
+        &svc,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_library_summary", "arguments": {} }
+        }),
+    )
+    .await;
+    assert!(rx.try_recv().is_err(), "read-only tool should not emit sync event");
+
+    // Mutating tool: scan_library -> MUST broadcast "scan_library"
+    let _ = handle_mcp_jsonrpc(
+        &svc,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "scan_library", "arguments": { "offline_only": true } }
+        }),
+    )
+    .await;
+    assert_eq!(rx.try_recv().ok().as_deref(), Some("scan_library"));
+
+    // Mutating tool: update_categorization_config -> MUST broadcast "update_categorization_config"
+    let _ = handle_mcp_jsonrpc(
+        &svc,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "update_categorization_config",
+                "arguments": { "naming_style": "numbered" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        rx.try_recv().ok().as_deref(),
+        Some("update_categorization_config")
+    );
+
+    // Mutating tool: manage_collections -> MUST broadcast "manage_collections"
+    let _ = handle_mcp_jsonrpc(
+        &svc,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_collections",
+                "arguments": {
+                    "action": "add_custom_rule",
+                    "name": "MCP 实时同步测试",
+                    "tags_any": ["Action"]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(rx.try_recv().ok().as_deref(), Some("manage_collections"));
+}
+
+#[test]
+fn test_shareable_json_and_markdown_export_sanitize_and_import_roundtrip() {
+    use steamfolio::models::CollectionPlan;
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir_a = tmp.path().join("data_a");
+    let data_dir_b = tmp.path().join("data_b");
+    let (sid64, _acc_id) = create_mock_steam_dir(&steam_root);
+
+    // User A scans library and exports both JSON and Markdown
+    let svc_a = SteamCateService::new(Some(&data_dir_a)).unwrap();
+    svc_a
+        .update_config_patch(&json!({
+            "steam_path": steam_root.to_string_lossy(),
+            "steam_id64": sid64,
+        }))
+        .unwrap();
+    {
+        let mut st = svc_a.state.write().unwrap();
+        let mut g1 = GameRecord::new(1001);
+        // Inject unusual Unicode line/paragraph separators to ensure sanitization!
+        g1.name = "Alpha\u{2028}Line\u{2029}Game".into();
+        g1.playtime_minutes = 600;
+        let mut g2 = GameRecord::new(1002);
+        g2.name = "Beta Roguelike".into();
+        let mut g3 = GameRecord::new(9999);
+        g3.name = "Only Owned By A".into();
+        st.games.insert(1001, g1);
+        st.games.insert(1002, g2);
+        st.games.insert(9999, g3);
+        st.plans = vec![
+            CollectionPlan {
+                collection_id: "scate-status-deep".into(),
+                name: "01.[状态] 4.深度沉迷 (20~100小时)".into(),
+                dimension: "play_status".into(),
+                app_ids: vec![1001, 1002],
+                description: "test".into(),
+            },
+            CollectionPlan {
+                collection_id: "scate-genre-onlya".into(),
+                name: "02.[题材] A 专属分类".into(),
+                dimension: "genre".into(),
+                app_ids: vec![9999],
+                description: "test".into(),
+            },
+        ];
+    }
+
+    let json_path = tmp.path().join("shared.json");
+    let md_path = tmp.path().join("shared.md");
+    svc_a.export_reports("json", Some(&json_path)).unwrap();
+    svc_a.export_reports("markdown", Some(&md_path)).unwrap();
+
+    // 1. Neither JSON nor Markdown may contain raw U+2028 / U+2029 (VSCode unusual line terminators)
+    let json_raw = fs::read_to_string(&json_path).unwrap();
+    assert!(!json_raw.contains('\u{2028}'));
+    assert!(!json_raw.contains('\u{2029}'));
+    assert!(json_raw.contains("\"schema\": \"steamfolio-collections-v1\""));
+    assert!(!json_raw.contains("\"games\": ["), "compact share JSON must not dump bloated full GameRecords");
+
+    let md_raw = fs::read_to_string(&md_path).unwrap();
+    assert!(!md_raw.contains('\u{2028}'));
+    assert!(!md_raw.contains('\u{2029}'));
+
+    // 2. User B owns 1001 (in file) and 2002 (NOT in file), does NOT own 1002 or 9999
+    let svc_b = SteamCateService::new(Some(&data_dir_b)).unwrap();
+    {
+        let mut st = svc_b.state.write().unwrap();
+        let mut g1 = GameRecord::new(1001);
+        g1.name = "Alpha Game".into();
+        let mut g_unmatched = GameRecord::new(2002);
+        g_unmatched.name = "Unmatched Game".into();
+        st.games.insert(1001, g1);
+        st.games.insert(2002, g_unmatched);
+    }
+
+    // Import JSON
+    let res_json = svc_b.import_collections_from_file(&json_path).unwrap();
+    assert_eq!(res_json["matched_games"], 1);
+    assert_eq!(res_json["unmatched_games"], 1);
+    assert_eq!(res_json["skipped_empty_collections"], 1);
+    assert_eq!(res_json["imported_collections"], 2); // 1 matched collection + 1 待分类
+    {
+        let st = svc_b.state.read().unwrap();
+        assert_eq!(
+            st.games[&1001].assigned_categories,
+            vec!["01.[状态] 4.深度沉迷 (20~100小时)".to_string()]
+        );
+        assert!(st.games[&2002]
+            .assigned_categories
+            .iter()
+            .any(|c| c.contains("待分类")));
+    }
+
+    // Import Markdown (including heading with embedded parens `(20~100小时) (2)`!)
+    let res_md = svc_b.import_collections_from_file(&md_path).unwrap();
+    assert_eq!(res_md["format"], "markdown");
+    assert_eq!(res_md["matched_games"], 1);
+    assert_eq!(res_md["unmatched_games"], 1);
+    {
+        let st = svc_b.state.read().unwrap();
+        assert_eq!(
+            st.games[&1001].assigned_categories,
+            vec!["01.[状态] 4.深度沉迷 (20~100小时)".to_string()]
+        );
+        assert!(st.games[&2002]
+            .assigned_categories
+            .iter()
+            .any(|c| c.contains("待分类")));
+    }
+}
