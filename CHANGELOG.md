@@ -2,6 +2,15 @@
 
 本文档仅记录 SteamFolio 桌面应用与内置 MCP Server 的功能变更与问题修复。
 
+## [v1.0.6] - 2026-12-26
+
+### 新增与优化
+- **MCP Server 能力全面对齐**：
+  - `query_games` 新增 `sort_by`（`playtime` / `last_played` / `name` / `app_id`）与 `sort_asc` 多维排序，搜索升级为「标题/AppID > 开发商/分类 > 标签」三层优先级排序，并返回 `last_played` 与 `last_played_date`。
+  - `manage_collections` 的 `override_game` 新增 `move`（支持指定 `source_collection` 移出或替换原全部分类）与多目标 `categories` 批量参数，并新增 `unmerge`、`unrename`、`reset_manual_edits`（`all` / `collections` / `games`）。
+  - `get_library_summary` 补充返回 `manual_edits` 手动微调记录汇总与明细（含分类级与单游戏级统计）及 `exclude_unowned_history` 配置状态。
+- **跨版本更新日志自动聚合**：应用内自动更新在跨多个版本升级时（例如 `1.0.6` → `1.0.8`），自动从 `CHANGELOG.md` 合并展示中间所有版本的更新内容，不再遗漏跳过版本的改动说明。
+
 ## [v1.0.5] - 2026-12-26
 
 ### 新增

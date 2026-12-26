@@ -2836,3 +2836,169 @@ fn test_manual_add_joins_existing_collections_without_duplicate_custom_prefix() 
     assert!(!cfg_patched.manual_exclude.contains_key("100"));
     assert!(cfg_patched.manual_exclude.contains_key("200"));
 }
+
+#[tokio::test]
+async fn test_mcp_v105_sort_tiered_search_move_and_manual_edits() {
+    use steamfolio::mcp::handle_mcp_jsonrpc;
+
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir = tmp.path().join("data");
+    let (sid64, _) = create_mock_steam_dir(&steam_root);
+
+    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    service
+        .update_config_patch(&json!({
+            "steam_path": steam_root.to_string_lossy(),
+            "steam_id64": sid64,
+            "min_collection_size": 1,
+        }))
+        .unwrap();
+    service.scan_and_enrich(true, None, None).await.unwrap();
+
+    // 1. Seed distinct `last_played` timestamps & verify `query_games(sort_by="last_played")` + `last_played_date`
+    {
+        let mut st = service.state.write().unwrap();
+        if let Some(g) = st.games.get_mut(&1145360) {
+            g.last_played = 1760000000; // newer
+        }
+        if let Some(g) = st.games.get_mut(&292030) {
+            g.last_played = 1700000000; // older
+        }
+    }
+    let resp_sort = handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "query_games",
+                "arguments": { "filter": "visible_games", "sort_by": "last_played", "sort_asc": false }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let sort_data: Value =
+        serde_json::from_str(resp_sort["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let games_arr = sort_data["games"].as_array().unwrap();
+    assert_eq!(games_arr[0]["app_id"], 1145360);
+    assert_eq!(games_arr[0]["last_played"], 1760000000);
+    assert!(games_arr[0]["last_played_date"].as_str().unwrap().starts_with("2025-"));
+
+    // 2. Test `manage_collections` -> `override_game` with `move` (from existing collection to another existing collection)
+    let (hades_orig_col, witcher_col) = {
+        let st = service.state.read().unwrap();
+        let h_col = st.games[&1145360]
+            .assigned_categories
+            .iter()
+            .find(|c| !st.games[&292030].assigned_categories.contains(c))
+            .cloned()
+            .unwrap_or_else(|| st.games[&1145360].assigned_categories[0].clone());
+        let w_col = st.games[&292030]
+            .assigned_categories
+            .iter()
+            .find(|c| !st.games[&1145360].assigned_categories.contains(c))
+            .cloned()
+            .unwrap_or_else(|| st.games[&292030].assigned_categories[0].clone());
+        (h_col, w_col)
+    };
+
+    let resp_move = handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_collections",
+                "arguments": {
+                    "action": "override_game",
+                    "app_id": 1145360,
+                    "override_action": "move",
+                    "source_collection": hades_orig_col,
+                    "categories": [witcher_col]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_move["result"]["isError"], false);
+    {
+        let st = service.state.read().unwrap();
+        assert!(!st.games[&1145360].assigned_categories.contains(&hades_orig_col));
+        assert!(st.games[&1145360].assigned_categories.contains(&witcher_col));
+    }
+
+    // 3. `get_library_summary` must expose `manual_edits` counts & maps
+    let resp_sum = handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_library_summary", "arguments": {} }
+        }),
+    )
+    .await
+    .unwrap();
+    let sum_data: Value =
+        serde_json::from_str(resp_sum["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(sum_data["manual_edits"]["game_edits_count"].as_u64().unwrap() >= 2);
+    assert!(sum_data["manual_edits"]["manual_add"]["1145360"].is_array());
+    assert!(sum_data["manual_edits"]["manual_exclude"]["1145360"].is_array());
+
+    // 4. `reset_manual_edits(scope="games")` clears per-game overrides cleanly
+    let resp_reset = handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_collections",
+                "arguments": { "action": "reset_manual_edits", "scope": "games" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_reset["result"]["isError"], false);
+    let cfg_after = service.get_config();
+    assert!(cfg_after.manual_add.is_empty());
+    assert!(cfg_after.manual_exclude.is_empty());
+
+    // 5. Verify cross-version changelog aggregation (`1.0.4` -> `1.0.6` combines both `v1.0.6` & `v1.0.5`)
+    use steamfolio::updater::parse_sections_since_from_changelog;
+    let mock_cl = "\
+# Changelog
+
+## [v1.0.6] - 2026-12-26
+### 新增
+- MCP 能力对齐
+
+## [v1.0.5] - 2026-12-26
+### 修复
+- 家庭共享精准识别
+
+## [v1.0.4] - 2026-12-25
+### 修复
+- 多语言补全
+";
+    let (v_multi, notes_multi) =
+        parse_sections_since_from_changelog(mock_cl, "1.0.4", Some("1.0.6")).unwrap();
+    assert_eq!(v_multi, "1.0.6");
+    assert!(notes_multi.contains("## [v1.0.6]"));
+    assert!(notes_multi.contains("MCP 能力对齐"));
+    assert!(notes_multi.contains("## [v1.0.5]"));
+    assert!(notes_multi.contains("家庭共享精准识别"));
+    assert!(!notes_multi.contains("多语言补全"));
+
+    let (v_single, notes_single) =
+        parse_sections_since_from_changelog(mock_cl, "1.0.5", Some("1.0.6")).unwrap();
+    assert_eq!(v_single, "1.0.6");
+    assert!(!notes_single.contains("## [v1.0.6]"));
+    assert!(notes_single.contains("MCP 能力对齐"));
+}

@@ -143,6 +143,73 @@ pub fn parse_section_from_changelog(md: &str, target_version: &str) -> Option<St
     }
 }
 
+/// Extract all released sections strictly newer than `current_version` (and `<= max_version` if given)
+/// from `CHANGELOG.md`, ordered newest-first.
+/// - Single version ahead: returns `(latest_ver, single_section_body)` cleanly without a redundant heading.
+/// - Multi-version jump (e.g. `1.0.4` -> `1.0.6`): joins every intermediate version with its `## ` heading.
+pub fn parse_sections_since_from_changelog(
+    md: &str,
+    current_version: &str,
+    max_version: Option<&str>,
+) -> Option<(String, String)> {
+    let cur_sem = parse_semver(current_version)?;
+    let max_sem = max_version.and_then(parse_semver);
+
+    let mut sections: Vec<(String, String, Vec<&str>)> = Vec::new();
+    let mut active_idx: Option<usize> = None;
+
+    for line in md.lines() {
+        if let Some(rest) = line.strip_prefix("## ") {
+            let heading = rest.trim();
+            let token = heading
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| c == '[' || c == ']');
+            if let Some(sem) = parse_semver(token) {
+                let in_range = sem > cur_sem && max_sem.map(|m| sem <= m).unwrap_or(true);
+                if in_range {
+                    let ver_str = format!("{}.{}.{}", sem.0, sem.1, sem.2);
+                    sections.push((ver_str, heading.to_string(), Vec::new()));
+                    active_idx = Some(sections.len() - 1);
+                } else {
+                    active_idx = None;
+                }
+            } else {
+                active_idx = None;
+            }
+            continue;
+        }
+        if let Some(idx) = active_idx {
+            sections[idx].2.push(line);
+        }
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+
+    let latest_ver = sections[0].0.clone();
+    let combined = if sections.len() == 1 {
+        sections[0].2.join("\n").trim().to_string()
+    } else {
+        sections
+            .into_iter()
+            .filter_map(|(_, heading, lines)| {
+                let body = lines.join("\n").trim().to_string();
+                if body.is_empty() {
+                    None
+                } else {
+                    Some(format!("## {}\n{}", heading, body))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    Some((latest_ver, combined))
+}
+
 /// Extract the topmost released `(version, notes)` section from `CHANGELOG.md`.
 pub fn parse_latest_from_changelog(md: &str) -> Option<(String, String)> {
     let mut found_ver: Option<String> = None;
@@ -239,7 +306,10 @@ fn make_update_info(
     }
 }
 
-async fn try_check_direct_github(client: &Client) -> Result<(String, String, Option<String>)> {
+async fn try_check_direct_github(
+    client: &Client,
+    current_version: &str,
+) -> Result<(String, String, Option<String>)> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/releases/latest",
         REPO_OWNER, REPO_NAME
@@ -259,12 +329,33 @@ async fn try_check_direct_github(client: &Client) -> Result<(String, String, Opt
         .ok_or_else(|| anyhow!("missing tag_name"))?;
     let (maj, min, pat) = parse_semver(tag).ok_or_else(|| anyhow!("invalid semver: {}", tag))?;
     let version = format!("{}.{}.{}", maj, min, pat);
-    let notes = json
+    let mut notes = json
         .get("body")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
+    // When jumping across multiple versions (e.g. 1.0.6 -> 1.0.8), aggregate all intermediate
+    // release notes from CHANGELOG.md so users don't miss changes from skipped versions.
+    if is_newer_version(current_version, &version) {
+        let raw_cl = format!(
+            "https://raw.githubusercontent.com/{}/{}/main/CHANGELOG.md",
+            REPO_OWNER, REPO_NAME
+        );
+        if let Ok(r) = client.get(&raw_cl).timeout(Duration::from_secs(4)).send().await {
+            if r.status().is_success() {
+                if let Ok(text) = r.text().await {
+                    if let Some((_, combined)) =
+                        parse_sections_since_from_changelog(&text, current_version, Some(&version))
+                    {
+                        if !combined.is_empty() {
+                            notes = combined;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let want_asset = platform_asset_name();
     let asset_url = json
         .get("assets")
@@ -287,7 +378,10 @@ async fn try_check_direct_github(client: &Client) -> Result<(String, String, Opt
 /// Rate-limit-free direct GitHub fallback: resolves `github.com/.../releases/latest` redirect
 /// (never subject to the 60 req/hr unauthenticated `api.github.com` IP quota) and pulls matching
 /// release notes directly from `raw.githubusercontent.com/.../CHANGELOG.md`.
-async fn try_check_direct_github_web(client: &Client) -> Result<(String, String, Option<String>)> {
+async fn try_check_direct_github_web(
+    client: &Client,
+    current_version: &str,
+) -> Result<(String, String, Option<String>)> {
     let latest_url = format!(
         "https://github.com/{}/{}/releases/latest",
         REPO_OWNER, REPO_NAME
@@ -317,7 +411,9 @@ async fn try_check_direct_github_web(client: &Client) -> Result<(String, String,
     let notes = match client.get(&raw_cl).send().await {
         Ok(r) if r.status().is_success() => {
             let text = r.text().await.unwrap_or_default();
-            parse_section_from_changelog(&text, &version)
+            parse_sections_since_from_changelog(&text, current_version, Some(&version))
+                .map(|(_, n)| n)
+                .or_else(|| parse_section_from_changelog(&text, &version))
                 .or_else(|| {
                     parse_latest_from_changelog(&text)
                         .filter(|(v, _)| v == &version)
@@ -333,12 +429,18 @@ async fn try_check_direct_github_web(client: &Client) -> Result<(String, String,
 
 async fn try_check_via_raw_base(
     client: &Client,
+    current_version: &str,
     changelog_url: &str,
     cargo_url: &str,
 ) -> Result<(String, String)> {
     if let Ok(resp) = client.get(changelog_url).send().await {
         if resp.status().is_success() {
             if let Ok(text) = resp.text().await {
+                if let Some((ver, notes)) =
+                    parse_sections_since_from_changelog(&text, current_version, None)
+                {
+                    return Ok((ver, notes));
+                }
                 if let Some((ver, notes)) = parse_latest_from_changelog(&text) {
                     return Ok((ver, notes));
                 }
@@ -366,7 +468,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
     let mut errors = Vec::new();
 
     // 1a. Direct GitHub Releases API
-    match try_check_direct_github(&client).await {
+    match try_check_direct_github(&client, current_version).await {
         Ok((ver, notes, asset_url)) => {
             if is_newer_version(current_version, &ver) {
                 return Ok(Some(make_update_info(
@@ -382,7 +484,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
     }
 
     // 1b. Direct GitHub Web (/releases/latest redirect + raw CHANGELOG.md — immune to 60/hr API rate limits!)
-    match try_check_direct_github_web(&client).await {
+    match try_check_direct_github_web(&client, current_version).await {
         Ok((ver, notes, asset_url)) => {
             if is_newer_version(current_version, &ver) {
                 return Ok(Some(make_update_info(
@@ -406,7 +508,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
         "https://gh-proxy.com/https://raw.githubusercontent.com/{}/{}/main/Cargo.toml",
         REPO_OWNER, REPO_NAME
     );
-    match try_check_via_raw_base(&client, &gh_proxy_cl, &gh_proxy_cargo).await {
+    match try_check_via_raw_base(&client, current_version, &gh_proxy_cl, &gh_proxy_cargo).await {
         Ok((ver, notes)) => {
             if is_newer_version(current_version, &ver) {
                 return Ok(Some(make_update_info(
@@ -430,7 +532,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
         "https://fastly.jsdelivr.net/gh/{}/{}@main/Cargo.toml",
         REPO_OWNER, REPO_NAME
     );
-    match try_check_via_raw_base(&client, &jsd_cl, &jsd_cargo).await {
+    match try_check_via_raw_base(&client, current_version, &jsd_cl, &jsd_cargo).await {
         Ok((ver, notes)) => {
             if is_newer_version(current_version, &ver) {
                 return Ok(Some(make_update_info(

@@ -19,7 +19,7 @@ pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "get_library_summary",
-            "description": "获取当前 Steam 账号的库概况、统计数据（可见游戏、隐藏、已下架、待分类等）、当前分类配置与全部已生成分类目录。",
+            "description": "获取当前 Steam 账号的库概况、统计数据（可见游戏、隐藏、家庭共享、已下架、本次新增、待分类等）、当前分类配置、已保存的手动微调记录摘要与全部已生成分类目录。",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -41,7 +41,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "query_games",
-            "description": "分页查询游戏列表，支持按状态筛选（如待分类 uncategorized、本次新增 newly_added、已下架 delisted、非Steam non_steam、隐藏 hidden、已安装 installed、未玩 unplayed）、按分类名筛选或关键词搜索。返回精简字段以节省上下文 Token。",
+            "description": "分页查询游戏列表，支持按状态筛选（如待分类 uncategorized、本次新增 newly_added、家庭共享 family、已下架 delisted、非Steam non_steam、隐藏 hidden、已安装 installed、未玩 unplayed）、按分类名筛选、分层优先级关键词搜索（标题/AppID > 开发商/分类 > 标签）以及按游玩时长/最近游玩/游戏名/AppID 排序。返回精简字段以节省上下文 Token。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -56,7 +56,17 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "search": {
                         "type": "string",
-                        "description": "可选：按游戏名、中文名、AppID、开发商或标签关键词搜索"
+                        "description": "可选：按游戏名、中文名、AppID、开发商、分类或标签关键词搜索（标题/AppID 命中优先）"
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["playtime", "last_played", "name", "app_id"],
+                        "description": "排序字段：playtime（游玩时长，默认）、last_played（最近游玩）、name（游戏名）、app_id（AppID）",
+                        "default": "playtime"
+                    },
+                    "sort_asc": {
+                        "type": "boolean",
+                        "description": "是否升序排列（不传时 playtime/last_played 默认降序，name/app_id 默认升序）"
                     },
                     "limit": {
                         "type": "integer",
@@ -124,21 +134,21 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "manage_collections",
-            "description": "对分类执行合并、重命名、屏蔽/取消屏蔽、添加关键词系列归并、添加自定义规则或针对单游戏手动追加/排除分类，修改后立即持久保存并重算。",
+            "description": "对分类执行合并/撤销合并、重命名/撤销重命名、屏蔽/取消屏蔽、添加关键词系列归并、添加自定义规则、针对单游戏添加/移动/排除一个或多个现有或自定义分类，以及重置手动微调记录，修改后立即持久保存并重算。",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["merge", "rename", "ignore", "unignore", "add_series_alias", "add_custom_rule", "override_game"],
+                        "enum": ["merge", "unmerge", "rename", "unrename", "ignore", "unignore", "add_series_alias", "add_custom_rule", "override_game", "reset_manual_edits"],
                         "description": "操作类型"
                     },
                     "sources": { "type": "array", "items": { "type": "string" }, "description": "merge 时要合并的源分类名列表" },
                     "target": { "type": "string", "description": "merge 后的目标分类名" },
-                    "from": { "type": "string", "description": "rename 原分类名" },
+                    "from": { "type": "string", "description": "rename / unrename / unmerge 的原分类名" },
                     "to": { "type": "string", "description": "rename 新分类名" },
-                    "name": { "type": "string", "description": "ignore/unignore 分类名，或 add_custom_rule 规则名称" },
+                    "name": { "type": "string", "description": "ignore/unignore/unmerge/unrename 分类名，或 add_custom_rule 规则名称" },
                     "series_name": { "type": "string", "description": "add_series_alias 的目标系列名" },
                     "keywords": { "type": "array", "items": { "type": "string" }, "description": "add_series_alias 匹配的标题关键词列表" },
                     "tags_any": { "type": "array", "items": { "type": "string" }, "description": "add_custom_rule 匹配的标签列表" },
@@ -146,8 +156,11 @@ pub fn mcp_tool_definitions() -> Value {
                     "name_regex": { "type": "string", "description": "add_custom_rule 匹配的游戏名正则" },
                     "app_ids": { "type": "array", "items": { "type": "integer" }, "description": "add_custom_rule 指定的 AppID 列表" },
                     "app_id": { "type": "integer", "description": "override_game 目标游戏 AppID" },
-                    "override_action": { "type": "string", "enum": ["add", "exclude", "reset"], "description": "override_game 子操作" },
-                    "category": { "type": "string", "description": "override_game 要追加或排除的分类名" }
+                    "override_action": { "type": "string", "enum": ["add", "exclude", "move", "reset"], "description": "override_game 子操作：add（加入现有或自定义分类）、move（从 source_collection 移出或替换原分类并加入目标分类）、exclude（排除）、reset（重置该游戏微调）" },
+                    "category": { "type": "string", "description": "override_game 单个目标分类名（匹配现有分类名时直接并入原分类，不生成重复自定义前缀）" },
+                    "categories": { "type": "array", "items": { "type": "string" }, "description": "override_game 多个目标分类名列表（可与 category 配合用于批量 add / move / exclude）" },
+                    "source_collection": { "type": "string", "description": "可选：override_action=move 时指定要移出的来源分类名；省略则移出当前已分配的其他全部分类" },
+                    "scope": { "type": "string", "enum": ["all", "collections", "games"], "description": "reset_manual_edits 重置范围：all（全部，默认）、collections（仅合并/改名/屏蔽）、games（仅单游戏添加/排除）" }
                 }
             }
         },
@@ -366,6 +379,11 @@ async fn execute_tool(
                     })
                 })
                 .collect();
+            let col_edits_count = cfg.category_merges.len()
+                + cfg.category_renames.len()
+                + cfg.ignored_collections.len();
+            let game_edits_count: usize = cfg.manual_add.values().map(|v| v.len()).sum::<usize>()
+                + cfg.manual_exclude.values().map(|v| v.len()).sum::<usize>();
             Ok(json!({
                 "steam_running": env["steam_running"],
                 "active_steam_path": env["active_steam_path"],
@@ -388,7 +406,18 @@ async fn execute_tool(
                     "min_series_size": cfg.min_series_size,
                     "min_developer_games": cfg.min_developer_games,
                     "min_collection_size": cfg.min_collection_size,
+                    "exclude_unowned_history": cfg.exclude_unowned_history,
                     "dimensions": cfg.dimensions,
+                },
+                "manual_edits": {
+                    "total_count": col_edits_count + game_edits_count,
+                    "collection_edits_count": col_edits_count,
+                    "game_edits_count": game_edits_count,
+                    "category_merges": cfg.category_merges,
+                    "category_renames": cfg.category_renames,
+                    "ignored_collections": cfg.ignored_collections,
+                    "manual_add": cfg.manual_add,
+                    "manual_exclude": cfg.manual_exclude,
                 },
                 "collections": cols,
             }))
@@ -416,6 +445,13 @@ async fn execute_tool(
                 .unwrap_or("")
                 .trim()
                 .to_lowercase();
+            let sort_by = args
+                .get("sort_by")
+                .and_then(|v| v.as_str())
+                .unwrap_or("playtime");
+            let sort_asc = args.get("sort_asc").and_then(|v| v.as_bool()).unwrap_or(
+                matches!(sort_by, "name" | "app_id"),
+            );
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -424,16 +460,9 @@ async fn execute_tool(
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
 
             let st = service.state.read().unwrap();
-            let mut matched: Vec<Value> = Vec::new();
-            let mut sorted_games: Vec<_> = st.games.values().collect();
-            sorted_games.sort_by(|a, b| {
-                b.playtime_minutes
-                    .cmp(&a.playtime_minutes)
-                    .then_with(|| a.app_id.cmp(&b.app_id))
-            });
+            let mut filtered_games: Vec<(u8, &crate::models::GameRecord)> = Vec::new();
 
-            let mut total_matched = 0usize;
-            for g in sorted_games {
+            for g in st.games.values() {
                 let pass_filter = match filter {
                     "visible_games" => g.app_type == "game" && !g.is_hidden && !g.is_non_steam,
                     "newly_added" => st.newly_added_app_ids.contains(&g.app_id),
@@ -443,7 +472,7 @@ async fn execute_tool(
                     "non_steam" => g.is_non_steam,
                     "hidden" => g.is_hidden,
                     "installed" => g.is_installed,
-                    "unplayed" => g.playtime_minutes == 0 && g.app_type == "game",
+                    "unplayed" => g.playtime_minutes == 0 && g.app_type == "game" && !g.is_non_steam,
                     _ => true,
                 };
                 if !pass_filter {
@@ -457,40 +486,80 @@ async fn execute_tool(
                 {
                     continue;
                 }
-                if !search.is_empty() {
-                    let hit = g.display_name().to_lowercase().contains(&search)
-                        || g.name.to_lowercase().contains(&search)
-                        || g.app_id.to_string().contains(&search)
-                        || g.developers.iter().any(|d| d.to_lowercase().contains(&search))
-                        || g.tags.keys().any(|t| t.to_lowercase().contains(&search));
-                    if !hit {
-                        continue;
-                    }
-                }
-                if total_matched >= offset && matched.len() < limit {
-                    let mut top_tags: Vec<(&String, &i64)> = g.tags.iter().collect();
-                    top_tags.sort_by(|a, b| b.1.cmp(a.1));
-                    let tags_short: Vec<&str> =
-                        top_tags.into_iter().take(8).map(|(k, _)| k.as_str()).collect();
-                    matched.push(json!({
-                        "app_id": g.app_id,
-                        "name": g.name,
-                        "localized_name": g.localized_name,
-                        "app_type": g.app_type,
-                        "playtime_hours": (g.playtime_minutes as f64 / 60.0 * 10.0).round() / 10.0,
-                        "release_year": g.release_year,
-                        "developers": g.developers,
-                        "top_tags": tags_short,
-                        "wiki_series": g.wiki_series,
-                        "assigned_categories": g.assigned_categories,
-                        "is_owned": g.is_owned,
-                        "is_family_shared": g.is_family_shared,
-                        "is_delisted": g.is_delisted,
-                        "is_hidden": g.is_hidden,
-                        "sources": g.sources,
-                    }));
-                }
-                total_matched += 1;
+                let tier = if search.is_empty() {
+                    0u8
+                } else if g.display_name().to_lowercase().contains(&search)
+                    || g.name.to_lowercase().contains(&search)
+                    || g.localized_name.to_lowercase().contains(&search)
+                    || g.app_id.to_string().contains(&search)
+                {
+                    0u8
+                } else if g.developers.iter().any(|d| d.to_lowercase().contains(&search))
+                    || g.publishers.iter().any(|p| p.to_lowercase().contains(&search))
+                    || g.assigned_categories
+                        .iter()
+                        .any(|c| c.to_lowercase().contains(&search))
+                {
+                    1u8
+                } else if g.tags.keys().any(|t| t.to_lowercase().contains(&search)) {
+                    2u8
+                } else {
+                    continue;
+                };
+                filtered_games.push((tier, g));
+            }
+
+            filtered_games.sort_by(|(ta, a), (tb, b)| {
+                let primary = match sort_by {
+                    "last_played" => a
+                        .last_played
+                        .cmp(&b.last_played)
+                        .then_with(|| a.playtime_minutes.cmp(&b.playtime_minutes)),
+                    "name" => a
+                        .display_name()
+                        .to_lowercase()
+                        .cmp(&b.display_name().to_lowercase()),
+                    "app_id" => a.app_id.cmp(&b.app_id),
+                    _ => a.playtime_minutes.cmp(&b.playtime_minutes),
+                };
+                let ordered = if sort_asc { primary } else { primary.reverse() };
+                ta.cmp(tb)
+                    .then(ordered)
+                    .then_with(|| a.app_id.cmp(&b.app_id))
+            });
+
+            let total_matched = filtered_games.len();
+            let mut matched: Vec<Value> = Vec::new();
+            for (_, g) in filtered_games.into_iter().skip(offset).take(limit) {
+                let mut top_tags: Vec<(&String, &i64)> = g.tags.iter().collect();
+                top_tags.sort_by(|a, b| b.1.cmp(a.1));
+                let tags_short: Vec<&str> =
+                    top_tags.into_iter().take(8).map(|(k, _)| k.as_str()).collect();
+                let last_played_date = if g.last_played > 0 {
+                    chrono::DateTime::from_timestamp(g.last_played, 0)
+                        .map(|dt| dt.format("%Y-%m-%d").to_string())
+                } else {
+                    None
+                };
+                matched.push(json!({
+                    "app_id": g.app_id,
+                    "name": g.name,
+                    "localized_name": g.localized_name,
+                    "app_type": g.app_type,
+                    "playtime_hours": (g.playtime_minutes as f64 / 60.0 * 10.0).round() / 10.0,
+                    "last_played": g.last_played,
+                    "last_played_date": last_played_date,
+                    "release_year": g.release_year,
+                    "developers": g.developers,
+                    "top_tags": tags_short,
+                    "wiki_series": g.wiki_series,
+                    "assigned_categories": g.assigned_categories,
+                    "is_owned": g.is_owned,
+                    "is_family_shared": g.is_family_shared,
+                    "is_delisted": g.is_delisted,
+                    "is_hidden": g.is_hidden,
+                    "sources": g.sources,
+                }));
             }
 
             Ok(json!({
@@ -498,6 +567,8 @@ async fn execute_tool(
                 "offset": offset,
                 "limit": limit,
                 "returned": matched.len(),
+                "sort_by": sort_by,
+                "sort_asc": sort_asc,
                 "games": matched,
             }))
         }
@@ -688,6 +759,36 @@ async fn execute_tool(
                     service.update_config_patch(&json!({ "custom_rules": rules }))?;
                     Ok(json!({ "ok": true, "rule_name": name }))
                 }
+                "unmerge" => {
+                    let src = args
+                        .get("from")
+                        .or_else(|| args.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if src.is_empty() {
+                        anyhow::bail!("unmerge 需要非空 from 或 name");
+                    }
+                    let mut merges = cfg.category_merges;
+                    let removed = merges.remove(src).is_some();
+                    service.update_config_patch(&json!({ "category_merges": merges }))?;
+                    Ok(json!({ "ok": true, "unmerged": src, "removed": removed }))
+                }
+                "unrename" => {
+                    let orig = args
+                        .get("from")
+                        .or_else(|| args.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if orig.is_empty() {
+                        anyhow::bail!("unrename 需要非空 from 或 name");
+                    }
+                    let mut renames = cfg.category_renames;
+                    let removed = renames.remove(orig).is_some();
+                    service.update_config_patch(&json!({ "category_renames": renames }))?;
+                    Ok(json!({ "ok": true, "unrenamed": orig, "removed": removed }))
+                }
                 "override_game" => {
                     let Some(aid) = args.get("app_id").and_then(|v| v.as_u64()) else {
                         anyhow::bail!("override_game 需要 app_id");
@@ -696,37 +797,106 @@ async fn execute_tool(
                         .get("override_action")
                         .and_then(|v| v.as_str())
                         .unwrap_or("add");
-                    let cat = args
-                        .get("category")
+                    let mut targets: Vec<String> = Vec::new();
+                    if let Some(cat) = args.get("category").and_then(|v| v.as_str()) {
+                        let t = cat.trim();
+                        if !t.is_empty() {
+                            targets.push(t.to_string());
+                        }
+                    }
+                    if let Some(arr) = args.get("categories").and_then(|v| v.as_array()) {
+                        for v in arr {
+                            if let Some(s) = v.as_str() {
+                                let t = s.trim();
+                                if !t.is_empty() && !targets.iter().any(|x| x == t) {
+                                    targets.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    let source_collection = args
+                        .get("source_collection")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty());
+
                     let key = aid.to_string();
                     let mut manual_add = cfg.manual_add;
                     let mut manual_exclude = cfg.manual_exclude;
                     match sub {
                         "add" => {
-                            if cat.is_empty() {
-                                anyhow::bail!("override_game add 需要 category");
+                            if targets.is_empty() {
+                                anyhow::bail!("override_game add 需要 category 或 categories");
                             }
                             let list = manual_add.entry(key.clone()).or_default();
-                            if !list.iter().any(|x| x == cat) {
-                                list.push(cat.to_string());
-                            }
-                            if let Some(ex) = manual_exclude.get_mut(&key) {
-                                ex.retain(|x| x != cat);
+                            for c in &targets {
+                                if !list.iter().any(|x| x == c) {
+                                    list.push(c.clone());
+                                }
+                                if let Some(ex) = manual_exclude.get_mut(&key) {
+                                    ex.retain(|x| x != c);
+                                }
                             }
                         }
                         "exclude" => {
-                            if cat.is_empty() {
-                                anyhow::bail!("override_game exclude 需要 category");
+                            if targets.is_empty() {
+                                anyhow::bail!("override_game exclude 需要 category 或 categories");
                             }
                             let list = manual_exclude.entry(key.clone()).or_default();
-                            if !list.iter().any(|x| x == cat) {
-                                list.push(cat.to_string());
+                            for c in &targets {
+                                if !list.iter().any(|x| x == c) {
+                                    list.push(c.clone());
+                                }
+                                if let Some(ad) = manual_add.get_mut(&key) {
+                                    ad.retain(|x| x != c);
+                                }
                             }
-                            if let Some(ad) = manual_add.get_mut(&key) {
-                                ad.retain(|x| x != cat);
+                        }
+                        "move" => {
+                            if targets.is_empty() {
+                                anyhow::bail!("override_game move 需要 category 或 categories");
+                            }
+                            let target_set: HashSet<&str> =
+                                targets.iter().map(|s| s.as_str()).collect();
+                            if let Some(src) = source_collection {
+                                if !target_set.contains(src) {
+                                    let ex_list = manual_exclude.entry(key.clone()).or_default();
+                                    if !ex_list.iter().any(|x| x == src) {
+                                        ex_list.push(src.to_string());
+                                    }
+                                    if let Some(ad) = manual_add.get_mut(&key) {
+                                        ad.retain(|x| x != src);
+                                    }
+                                }
+                            } else {
+                                let current_assigned: Vec<String> = service
+                                    .state
+                                    .read()
+                                    .unwrap()
+                                    .games
+                                    .get(&aid)
+                                    .map(|g| g.assigned_categories.clone())
+                                    .unwrap_or_default();
+                                let ex_list = manual_exclude.entry(key.clone()).or_default();
+                                for old_cat in current_assigned {
+                                    if !target_set.contains(old_cat.as_str())
+                                        && !ex_list.contains(&old_cat)
+                                    {
+                                        ex_list.push(old_cat);
+                                    }
+                                }
+                                if let Some(ad) = manual_add.get_mut(&key) {
+                                    ad.retain(|x| target_set.contains(x.as_str()));
+                                }
+                            }
+                            let add_list = manual_add.entry(key.clone()).or_default();
+                            for c in &targets {
+                                if !add_list.iter().any(|x| x == c) {
+                                    add_list.push(c.clone());
+                                }
+                                if let Some(ex) = manual_exclude.get_mut(&key) {
+                                    ex.retain(|x| x != c);
+                                }
                             }
                         }
                         "reset" => {
@@ -739,7 +909,40 @@ async fn execute_tool(
                         "manual_add": manual_add,
                         "manual_exclude": manual_exclude,
                     }))?;
-                    Ok(json!({ "ok": true, "app_id": aid, "override_action": sub, "category": cat }))
+                    Ok(json!({
+                        "ok": true,
+                        "app_id": aid,
+                        "override_action": sub,
+                        "categories": targets,
+                        "source_collection": source_collection,
+                    }))
+                }
+                "reset_manual_edits" => {
+                    let scope = args
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("all");
+                    let patch = match scope {
+                        "collections" => json!({
+                            "category_merges": {},
+                            "category_renames": {},
+                            "ignored_collections": [],
+                        }),
+                        "games" => json!({
+                            "manual_add": {},
+                            "manual_exclude": {},
+                        }),
+                        "all" => json!({
+                            "category_merges": {},
+                            "category_renames": {},
+                            "ignored_collections": [],
+                            "manual_add": {},
+                            "manual_exclude": {},
+                        }),
+                        other => anyhow::bail!("未知 scope: {}（支持 all / collections / games）", other),
+                    };
+                    service.update_config_patch(&patch)?;
+                    Ok(json!({ "ok": true, "reset_scope": scope }))
                 }
                 other => anyhow::bail!("未知 action: {}", other),
             }

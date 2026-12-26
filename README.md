@@ -25,7 +25,7 @@
 - **外部元数据补全与多语言素材**：默认集成免密钥的 Wikidata、PCGamingWiki 以及 SteamCMD PICS 归档兜底（补全已下架/缺标签游戏）与动态 `populartags` 标签映射，亦可选配置 IGDB；界面支持简体中文、繁體中文与 English，游戏封面（`small_capsule`）与详情横幅（`header_image`）跟随所选语言优先加载并自动回退，支持按需清理缓存（可选同步清空手动微调记录）重新拉取。
 - **与 Steam 客户端一致的侧边栏排序**：内置 5 套命名排序风格（`智能分层`、`纯净 Emoji`、`序号严格分组`、`自动分类沉底`、`简洁括号`），支持调整维度顺序、跳过未启用维度连续编号与组内进度编号，排序规则参考 [Keylol 实测研究](https://keylol.com/t1047959-1-1)，应用内预览顺序与 Steam 侧边栏保持一致。
 - **分类方案分享、安全写回与备份管理**：支持自选保存目录导出精简 JSON / Markdown 分类方案并导入他人分享的文件（按自有 AppID 比对归类，未匹配自动归入待分类）；仅托管带有 `scate-` 前缀的自动分类，默认 100% 保护原有手动收藏夹与原生动态收藏夹（`filterSpec`）；零子进程实时监测 Steam 运行状态与活跃会话，写入前提供 Dry-Run Diff 预览、写前结构校验、自动备份与原子写入，支持回滚与删除历史备份，并通过单实例锁避免多开并发写入。
-- **内置 10 工具 MCP Server 与应用内自动更新**：支持 Stdio 与 Streamable HTTP 双模式并在应用打开时自动实时同步界面，提供 10 个工具供兼容 MCP 的 Agent 查询游戏库（含 `newly_added` 筛选）、执行分类质量体检、整理待分类或碎片系列、调整规则并通过 `plan_hash` 防漂移安全写回 Steam；应用启动后台自动检查更新（GitHub 免限流直连 → `gh-proxy.com` → `fastly.jsdelivr.net`），支持一键下载并原地替换重启。
+- **内置 10 工具 MCP Server 与应用内自动更新**：支持 Stdio 与 Streamable HTTP 双模式并在应用打开时自动实时同步界面，提供 10 个工具供兼容 MCP 的 Agent 查询与多维排序游戏库（含 `newly_added` / `family` 等筛选）、执行分类质量体检、为单游戏批量添加/移动/排除现有分类、查看与撤销手动微调记录、调整规则并通过 `plan_hash` 防漂移安全写回 Steam；应用启动后台自动检查更新（GitHub 免限流直连 → `gh-proxy.com` → `fastly.jsdelivr.net`），支持一键下载并原地替换重启。
 
 ## 安装与使用
 
@@ -36,7 +36,7 @@
 - **macOS (Apple Silicon)**：`SteamFolio-macOS-arm64.dmg`（打开镜像后将 `SteamFolio.app` 拖入「应用程序」）
 - **Windows (x64)**：`SteamFolio-x64.exe`（下载后直接运行）
 
-> **macOS 首次打开提示（Gatekeeper）**  
+> **macOS 首次打开提示（Gatekeeper）**
 > 本应用未进行 Apple Developer 付费公证签名，首次打开可能提示「无法验证开发者」或「已损坏，无法打开」，可任选以下方式放行：
 > 1. **手动放行**：先尝试双击打开一次，随后进入 **「系统设置 → 隐私与安全性」**，在底部「安全性」区域点击 **「仍要打开」**（部分版本也可右键 `SteamFolio.app` 选择「打开」）。
 > 2. **终端命令**：将应用拖入「应用程序」后，在终端移除下载隔离属性：
