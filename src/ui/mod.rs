@@ -453,6 +453,75 @@ impl GameFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameSortField {
+    Playtime,
+    LastPlayed,
+    Name,
+    AppId,
+}
+
+impl GameSortField {
+    pub const ALL: &'static [GameSortField] = &[
+        GameSortField::Playtime,
+        GameSortField::LastPlayed,
+        GameSortField::Name,
+        GameSortField::AppId,
+    ];
+
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            GameSortField::Playtime => lang.t("游戏时长", "遊戲時長", "Playtime"),
+            GameSortField::LastPlayed => lang.t("最近游玩", "最近遊玩", "Recent"),
+            GameSortField::Name => lang.t("游戏名", "遊戲名", "Name"),
+            GameSortField::AppId => "AppID",
+        }
+    }
+
+    pub fn id_slug(self) -> &'static str {
+        match self {
+            GameSortField::Playtime => "playtime",
+            GameSortField::LastPlayed => "recent",
+            GameSortField::Name => "name",
+            GameSortField::AppId => "appid",
+        }
+    }
+
+    pub fn default_asc(self) -> bool {
+        matches!(self, GameSortField::Name | GameSortField::AppId)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHaystack {
+    pub primary: Box<str>,
+    pub secondary: Box<str>,
+    pub tags: Box<str>,
+    pub sort_name: Box<str>,
+}
+
+impl SearchHaystack {
+    pub fn match_tier(&self, q: &str) -> Option<u8> {
+        if self.primary.contains(q) {
+            Some(0)
+        } else if self.secondary.contains(q) {
+            Some(1)
+        } else if self.tags.contains(q) {
+            Some(2)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn format_last_played_date(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let dt = chrono::DateTime::from_timestamp(ts, 0)?.with_timezone(&chrono::Local);
+    Some(dt.format("%Y-%m-%d").to_string())
+}
+
 pub const NAMING_STYLE_KEYS: &[&str] = &[
     "pinned_hybrid",
     "emoji_sorted",
@@ -716,7 +785,7 @@ pub struct SteamFolioApp {
     pub filtered_collections: Vec<CollectionPlan>,
     pub all_games: Vec<GameRecord>,
     pub newly_added_ids: HashSet<u64>,
-    pub search_haystacks: Vec<Box<str>>,
+    pub search_haystacks: Vec<SearchHaystack>,
     pub collection_game_indices: HashMap<String, Vec<usize>>,
     pub filtered_game_indices: Vec<usize>,
     pub game_image_cache: HashMap<u64, LocalGameImages>,
@@ -736,6 +805,8 @@ pub struct SteamFolioApp {
     // Library view state
     pub selected_collection: Option<String>,
     pub game_filter: GameFilter,
+    pub game_sort_field: GameSortField,
+    pub game_sort_asc: bool,
     pub merge_mode: bool,
     pub merge_selected: HashSet<String>,
     pub col_scroll: UniformListScrollHandle,
@@ -932,6 +1003,8 @@ impl SteamFolioApp {
             inspector_add_input,
             selected_collection: None,
             game_filter: GameFilter::All,
+            game_sort_field: GameSortField::Playtime,
+            game_sort_asc: false,
             merge_mode: false,
             merge_selected: HashSet::new(),
             col_scroll: UniformListScrollHandle::new(),
@@ -2364,32 +2437,48 @@ impl SteamFolioApp {
         self.diagnostics_text = format_diagnostics(&diag, self.ui_lang());
         self.all_collections = plans;
 
-        // Precompute zero-allocation lowercase search haystacks & O(1) collection-to-game-index map
-        let mut haystacks: Vec<Box<str>> = Vec::with_capacity(games.len());
+        // Precompute zero-allocation tiered search haystacks & O(1) collection-to-game-index map
+        let lang_code = self.config.language.clone();
+        let mut haystacks: Vec<SearchHaystack> = Vec::with_capacity(games.len());
         let mut col_idx: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.all_collections.len());
         for (i, g) in games.iter().enumerate() {
-            let mut buf = String::with_capacity(96);
-            buf.push_str(&g.display_name().to_lowercase());
-            buf.push('\x1f');
+            let disp_low = g.display_name_for(&lang_code).to_lowercase();
+            let mut primary = String::with_capacity(disp_low.len() + g.name.len() + 20);
+            primary.push_str(&disp_low);
+            primary.push('\x1f');
             if !g.name.is_empty() {
-                buf.push_str(&g.name.to_lowercase());
-                buf.push('\x1f');
+                primary.push_str(&g.name.to_lowercase());
+                primary.push('\x1f');
             }
-            buf.push_str(&g.app_id.to_string());
+            if !g.localized_name.is_empty() {
+                primary.push_str(&g.localized_name.to_lowercase());
+                primary.push('\x1f');
+            }
+            primary.push_str(&g.app_id.to_string());
+
+            let mut secondary = String::with_capacity(64);
             for d in &g.developers {
-                buf.push('\x1f');
-                buf.push_str(&d.to_lowercase());
-            }
-            for t in g.tags.keys() {
-                buf.push('\x1f');
-                buf.push_str(&t.to_lowercase());
+                secondary.push_str(&d.to_lowercase());
+                secondary.push('\x1f');
             }
             for c in &g.assigned_categories {
-                buf.push('\x1f');
-                buf.push_str(&c.to_lowercase());
+                secondary.push_str(&c.to_lowercase());
+                secondary.push('\x1f');
                 col_idx.entry(c.clone()).or_default().push(i);
             }
-            haystacks.push(buf.into_boxed_str());
+
+            let mut tags = String::with_capacity(64);
+            for t in g.tags.keys() {
+                tags.push_str(&t.to_lowercase());
+                tags.push('\x1f');
+            }
+
+            haystacks.push(SearchHaystack {
+                primary: primary.into_boxed_str(),
+                secondary: secondary.into_boxed_str(),
+                tags: tags.into_boxed_str(),
+                sort_name: disp_low.into_boxed_str(),
+            });
         }
 
         self.all_games = games;
@@ -2445,9 +2534,11 @@ impl SteamFolioApp {
             .trim()
             .to_lowercase();
         let flt = self.game_filter;
+        let sort_field = self.game_sort_field;
+        let sort_asc = self.game_sort_asc;
 
-        let check_game = |i: usize, g: &GameRecord| -> bool {
-            let pass = match flt {
+        let check_filter = |g: &GameRecord| -> bool {
+            match flt {
                 GameFilter::All => true,
                 GameFilter::VisibleGames => {
                     g.app_type == "game" && !g.is_hidden && !g.is_non_steam
@@ -2455,47 +2546,85 @@ impl SteamFolioApp {
                 GameFilter::NewlyAdded => self.newly_added_ids.contains(&g.app_id),
                 GameFilter::Hidden => g.is_hidden,
                 GameFilter::Installed => g.is_installed,
-                GameFilter::Unplayed => g.playtime_minutes == 0,
+                GameFilter::Unplayed => {
+                    g.playtime_minutes == 0 && g.app_type == "game" && !g.is_non_steam
+                }
                 GameFilter::Delisted => g.is_delisted,
                 GameFilter::Family => g.is_family_shared,
                 GameFilter::NonSteam => g.is_non_steam,
                 GameFilter::Uncategorized => {
                     g.assigned_categories.iter().any(|c| c.contains("待分类"))
                 }
-            };
-            if !pass {
-                return false;
             }
-            if !q.is_empty() {
-                if let Some(hay) = self.search_haystacks.get(i) {
-                    if !hay.contains(&q) {
-                        return false;
-                    }
-                }
-            }
-            true
         };
 
         // O(k) fast path when a specific collection is selected instead of scanning all 10,000 games!
-        if let Some(sel) = self.selected_collection.as_deref() {
+        let mut matched: Vec<(u8, usize)> = if let Some(sel) = self.selected_collection.as_deref() {
             if let Some(candidates) = self.collection_game_indices.get(sel) {
-                self.filtered_game_indices = candidates
+                candidates
                     .iter()
                     .copied()
-                    .filter(|&i| self.all_games.get(i).map(|g| check_game(i, g)).unwrap_or(false))
-                    .collect();
+                    .filter_map(|i| {
+                        let g = self.all_games.get(i)?;
+                        if !check_filter(g) {
+                            return None;
+                        }
+                        if q.is_empty() {
+                            Some((0, i))
+                        } else {
+                            let tier = self.search_haystacks.get(i)?.match_tier(&q)?;
+                            Some((tier, i))
+                        }
+                    })
+                    .collect()
             } else {
-                self.filtered_game_indices.clear();
+                Vec::new()
             }
         } else {
-            self.filtered_game_indices = self
-                .all_games
+            self.all_games
                 .iter()
                 .enumerate()
-                .filter(|&(i, g)| check_game(i, g))
-                .map(|(i, _)| i)
-                .collect();
-        }
+                .filter_map(|(i, g)| {
+                    if !check_filter(g) {
+                        return None;
+                    }
+                    if q.is_empty() {
+                        Some((0, i))
+                    } else {
+                        let tier = self.search_haystacks.get(i)?.match_tier(&q)?;
+                        Some((tier, i))
+                    }
+                })
+                .collect()
+        };
+
+        let games = &self.all_games;
+        let haystacks = &self.search_haystacks;
+        matched.sort_by(|&(ta, ia), &(tb, ib)| {
+            let tier_ord = ta.cmp(&tb);
+            if tier_ord != std::cmp::Ordering::Equal {
+                return tier_ord;
+            }
+            let ga = &games[ia];
+            let gb = &games[ib];
+            let primary_ord = match sort_field {
+                GameSortField::Playtime => ga.playtime_minutes.cmp(&gb.playtime_minutes),
+                GameSortField::LastPlayed => ga
+                    .last_played
+                    .cmp(&gb.last_played)
+                    .then_with(|| ga.playtime_minutes.cmp(&gb.playtime_minutes)),
+                GameSortField::Name => haystacks[ia].sort_name.cmp(&haystacks[ib].sort_name),
+                GameSortField::AppId => ga.app_id.cmp(&gb.app_id),
+            };
+            let directed = if sort_asc {
+                primary_ord
+            } else {
+                primary_ord.reverse()
+            };
+            directed.then_with(|| haystacks[ia].sort_name.cmp(&haystacks[ib].sort_name))
+        });
+
+        self.filtered_game_indices = matched.into_iter().map(|(_, i)| i).collect();
     }
 
     pub fn switch_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
@@ -3670,6 +3799,26 @@ impl SteamFolioApp {
                     ),
             );
 
+        let last_played_str = format_last_played_date(live_game.last_played);
+        let recent_2w_str = if live_game.playtime_2weeks_minutes > 0 {
+            Some(match live_lang {
+                UiLang::ZhCn => format!(
+                    "近两周 {:.1} 小时",
+                    live_game.playtime_2weeks_minutes as f64 / 60.0
+                ),
+                UiLang::ZhTw => format!(
+                    "近兩週 {:.1} 小時",
+                    live_game.playtime_2weeks_minutes as f64 / 60.0
+                ),
+                UiLang::En => format!(
+                    "Past 2w: {:.1}h",
+                    live_game.playtime_2weeks_minutes as f64 / 60.0
+                ),
+            })
+        } else {
+            None
+        };
+
         let entity = cx.entity().clone();
         let e_add = entity.clone();
         let inp_add = self.inspector_add_input.clone();
@@ -3758,6 +3907,46 @@ impl SteamFolioApp {
                                 .gap(px(14.0))
                                 .overflow_y_scrollbar()
                                 .child(hero)
+                                .when(last_played_str.is_some() || recent_2w_str.is_some(), |el| {
+                                    el.child(
+                                        recessed_well()
+                                            .px(px(11.0))
+                                            .py(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted_color())
+                                                            .child(live_lang.t(
+                                                                "上次游玩",
+                                                                "上次遊玩",
+                                                                "Last Played",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(text_bright())
+                                                            .child(
+                                                                last_played_str
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| "—".into()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when_some(recent_2w_str.clone(), |row, r2w| {
+                                                row.child(pill(r2w, PillTone::Accent))
+                                            }),
+                                    )
+                                })
                                 // Quick Links: Open in Steam | Store Page | SteamDB
                                 .child(
                                     h_flex()
@@ -4392,23 +4581,40 @@ impl SteamFolioApp {
                     results.push((
                         IconName::FolderOpen.into(),
                         col.name.clone(),
-                        format!("分类 · {} 款", col.app_ids.len()),
+                        format!(
+                            "{} · {}",
+                            live_lang.t("分类", "分類", "Collection"),
+                            col.app_ids.len()
+                        ),
                         CmdAction::OpenCollection(col.name.clone()),
                     ));
                 }
-                // Top 8 matching games (zero-allocation haystack scan!)
-                for (i, hay) in app.search_haystacks.iter().enumerate() {
-                    if results.len() >= 18 {
-                        break;
-                    }
-                    if hay.contains(&q) {
-                        if let Some(g) = app.all_games.get(i) {
-                            results.push((
-                                IconName::Inspector.into(),
-                                g.display_name(),
-                                format!("游戏 · #{}", g.app_id),
-                                CmdAction::InspectGame(g.app_id),
-                            ));
+                // Top matching games prioritized by title/AppID hit first (zero-allocation haystack scan!)
+                let mut added_games: Vec<usize> = Vec::new();
+                for tier in 0u8..=1 {
+                    for (i, hay) in app.search_haystacks.iter().enumerate() {
+                        if results.len() >= 18 {
+                            break;
+                        }
+                        let hit = if tier == 0 {
+                            hay.primary.contains(&q)
+                        } else {
+                            hay.secondary.contains(&q) && !added_games.contains(&i)
+                        };
+                        if hit {
+                            if let Some(g) = app.all_games.get(i) {
+                                added_games.push(i);
+                                results.push((
+                                    IconName::Inspector.into(),
+                                    g.display_name_for(&app.config.language),
+                                    format!(
+                                        "{} · #{}",
+                                        live_lang.t("游戏", "遊戲", "Game"),
+                                        g.app_id
+                                    ),
+                                    CmdAction::InspectGame(g.app_id),
+                                ));
+                            }
                         }
                     }
                 }
@@ -5622,11 +5828,24 @@ fn format_diagnostics(diag: &Value, lang: UiLang) -> String {
         });
     }
     let ghosts = diag.get("ghosts_filtered").and_then(|v| v.as_u64()).unwrap_or(0);
-    if ghosts > 0 {
+    let unowned_hist = diag
+        .get("unowned_history_filtered")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if ghosts > 0 || unowned_hist > 0 {
         lines.push(match lang {
-            UiLang::ZhCn => format!("数据清洗: 已自动过滤 {} 条 localconfig 残留无效条目", ghosts),
-            UiLang::ZhTw => format!("資料清洗: 已自動過濾 {} 筆 localconfig 殘留無效項目", ghosts),
-            UiLang::En => format!("Cleanup: Filtered {} stale localconfig ghost entries", ghosts),
+            UiLang::ZhCn => format!(
+                "数据清洗: 过滤 {} 条无效残留 / {} 条非库内历史试玩与免费周末记录",
+                ghosts, unowned_hist
+            ),
+            UiLang::ZhTw => format!(
+                "資料清洗: 過濾 {} 筆無效殘留 / {} 筆非庫內歷史試玩與免費週末紀錄",
+                ghosts, unowned_hist
+            ),
+            UiLang::En => format!(
+                "Cleanup: Filtered {} stale ghost entries / {} unowned trial & free-weekend records",
+                ghosts, unowned_hist
+            ),
         });
     }
     let newly_added = diag.get("newly_added_count").and_then(|v| v.as_u64()).unwrap_or(0);

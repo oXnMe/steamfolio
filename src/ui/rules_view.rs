@@ -740,6 +740,23 @@ impl SteamFolioApp {
                                         cx,
                                     );
                                 })),
+                            ))
+                            .child(iso_row(
+                                "sw-ex-unowned-hist",
+                                lang.t(
+                                    "过滤非库内历史试玩 / 免费周末 / 已移除 Demo 残留（重新扫描生效）",
+                                    "過濾非庫內歷史試玩 / 免費週末 / 已移除 Demo 殘留（重新掃描生效）",
+                                    "Filter unowned free-weekend & removed demo history from localconfig (re-scan to apply)",
+                                ),
+                                self.config.exclude_unowned_history,
+                                Box::new(cx.listener(|this, checked, window, cx| {
+                                    this.apply_config_patch(
+                                        json!({"exclude_unowned_history": *checked}),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                })),
                             )),
                     ),
             );

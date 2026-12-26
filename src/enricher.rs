@@ -203,20 +203,6 @@ impl LibraryEnricher {
                         }
                     }
 
-                    // Infer family shared games: present locally as game, not in Web API owned set, not free
-                    if !owned_ids.is_empty() {
-                        for (&aid, rec) in games.iter_mut() {
-                            if !rec.is_non_steam
-                                && !owned_ids.contains(&aid)
-                                && !rec.is_free
-                                && rec.app_type == "game"
-                                && (rec.is_installed || rec.playtime_minutes > 0)
-                            {
-                                rec.is_family_shared = true;
-                            }
-                        }
-                    }
-
                     if let Some(cb) = progress_cb {
                         cb(
                             "remote_library",

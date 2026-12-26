@@ -8,7 +8,10 @@ use super::theme::{
     hairline, muted_color, ok_color, pill, recessed_well, subtle_color, svg_icon, text_bright,
     text_color, PillTone, RADIUS_MD, RADIUS_SM,
 };
-use super::{naming_style_label, preset_patch, ActiveTab, GameFilter, SteamFolioApp, NAMING_STYLE_KEYS};
+use super::{
+    format_last_played_date, naming_style_label, preset_patch, ActiveTab, GameFilter,
+    GameSortField, SteamFolioApp, NAMING_STYLE_KEYS,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -773,10 +776,27 @@ impl SteamFolioApp {
                                 };
                                 let aid = g.app_id;
                                 let title = g.display_name_for(lang_code);
+                                let by_recent = app.game_sort_field == GameSortField::LastPlayed;
                                 let hrs = if g.playtime_minutes > 0 {
                                     format!("{:.1}h", g.playtime_minutes as f64 / 60.0)
                                 } else {
                                     "—".into()
+                                };
+                                let col2_primary = if by_recent {
+                                    format_last_played_date(g.last_played)
+                                        .unwrap_or_else(|| "—".into())
+                                } else {
+                                    hrs.clone()
+                                };
+                                let col2_has_val = if by_recent {
+                                    g.last_played > 0
+                                } else {
+                                    g.playtime_minutes > 0
+                                };
+                                let col2_sub_hrs = if by_recent && g.playtime_minutes > 0 {
+                                    Some(hrs)
+                                } else {
+                                    None
                                 };
                                 let mut sub = String::new();
                                 if !g.name.is_empty() && g.name != title {
@@ -932,29 +952,42 @@ impl SteamFolioApp {
                                                         ),
                                                 ),
                                         )
-                                        // Col 2: Playtime + Flags
+                                        // Col 2: Playtime (or Last Played date when sorted by Recent) + Flags
                                         .child(
                                             v_flex()
-                                                .w(px(96.0))
+                                                .w(px(106.0))
+                                                .flex_shrink_0()
                                                 .gap(px(3.0))
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if g.playtime_minutes > 0 {
+                                                        .text_color(if col2_has_val {
                                                             text_bright()
                                                         } else {
                                                             subtle_color()
                                                         })
-                                                        .child(hrs),
+                                                        .child(col2_primary),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_wrap()
-                                                        .gap(px(3.0))
-                                                        .children(flags),
-                                                ),
+                                                .when(flags.is_empty(), |el| {
+                                                    el.when_some(col2_sub_hrs.clone(), |e, sh| {
+                                                        e.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(subtle_color())
+                                                                .child(sh),
+                                                        )
+                                                    })
+                                                })
+                                                .when(!flags.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap(px(3.0))
+                                                            .children(flags),
+                                                    )
+                                                }),
                                         )
                                         // Col 3: Restrained Dimension-Colored Category Badges
                                         .child(
@@ -1049,7 +1082,78 @@ impl SteamFolioApp {
             .size_full()
             .p(px(12.0))
             .gap(px(9.0))
-            .child(Input::new(&self.game_search_input).small().cleanable(true))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.game_search_input).small().cleanable(true)),
+                    )
+                    .child(
+                        recessed_well()
+                            .p(px(2.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .flex_shrink_0()
+                            .children(GameSortField::ALL.iter().map(|&sf| {
+                                let is_on = self.game_sort_field == sf;
+                                let arrow = if is_on {
+                                    if self.game_sort_asc { " ↑" } else { " ↓" }
+                                } else {
+                                    ""
+                                };
+                                let label: SharedString =
+                                    format!("{}{}", sf.label(lang), arrow).into();
+                                div()
+                                    .id(SharedString::from(format!("gsort-{}", sf.id_slug())))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(RADIUS_SM)
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(if is_on {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .border_1()
+                                    .border_color(if is_on {
+                                        accent_border()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .bg(if is_on {
+                                        accent_tint()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .text_color(if is_on {
+                                        text_bright()
+                                    } else {
+                                        muted_color()
+                                    })
+                                    .hover(|s| s.text_color(text_bright()))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.game_sort_field == sf {
+                                            this.game_sort_asc = !this.game_sort_asc;
+                                        } else {
+                                            this.game_sort_field = sf;
+                                            this.game_sort_asc = sf.default_asc();
+                                        }
+                                        this.rebuild_filtered_games(cx);
+                                        this.reset_game_scroll();
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
+            )
             .child(
                 h_flex()
                     .items_center()
@@ -1174,7 +1278,13 @@ impl SteamFolioApp {
                             .min_w(px(270.0))
                             .child(lang.t("游戏 / AppID", "遊戲 / AppID", "Game / AppID")),
                     )
-                    .child(div().w(px(96.0)).child(lang.t("时长 / 状态", "時長 / 狀態", "Time / Flags")))
+                    .child(div().w(px(106.0)).flex_shrink_0().child(
+                        if self.game_sort_field == GameSortField::LastPlayed {
+                            lang.t("上次游玩 / 状态", "上次遊玩 / 狀態", "Last Played")
+                        } else {
+                            lang.t("时长 / 状态", "時長 / 狀態", "Time / Flags")
+                        },
+                    ))
                     .child(div().flex_1().child(lang.t(
                         "已分配分类（悬停 +N 查看全部）",
                         "已分配分類（懸停 +N 檢視全部）",

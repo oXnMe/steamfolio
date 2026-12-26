@@ -2204,3 +2204,96 @@ async fn test_incremental_newly_added_and_mcp_audit_tool() {
     assert!(a_json.get("avg_genres_per_game").is_some());
     assert!(a_json.get("overlap_pairs").is_some());
 }
+
+#[tokio::test]
+async fn test_exclude_unowned_history_and_family_share_accuracy() {
+    use steamfolio::ui::SearchHaystack;
+
+    // 1. Verify tiered search matching ranks title hits above tag-only hits ("Great Soundtrack" vs "Soundtrack")
+    let title_hit = SearchHaystack {
+        primary: "arcade official soundtrack\x1f2021440".into(),
+        secondary: "pavel repin".into(),
+        tags: "free to play".into(),
+        sort_name: "arcade official soundtrack".into(),
+    };
+    let tag_only_hit = SearchHaystack {
+        primary: "bloons td 6\x1f960090".into(),
+        secondary: "ninja kiwi".into(),
+        tags: "tower defense\x1fgreat soundtrack".into(),
+        sort_name: "bloons td 6".into(),
+    };
+    assert_eq!(title_hit.match_tier("sound"), Some(0));
+    assert_eq!(tag_only_hit.match_tier("sound"), Some(2));
+    assert!(title_hit.match_tier("sound") < tag_only_hit.match_tier("sound"));
+
+    // 2. Verify `exclude_unowned_history` (default true) filters uninstalled localconfig-only
+    //    trials/demos when `packageinfo.vdf` licenses exist, while keeping licensed & installed games!
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir = tmp.path().join("data");
+    let (sid64, acc_id) = create_mock_steam_dir(&steam_root);
+
+    // Add a v28 packageinfo.vdf licensing ONLY AppID 1145360 (Hades), NOT 555000 (which is only in localconfig with playtime)
+    let appcache = steam_root.join("appcache");
+    fs::create_dir_all(&appcache).unwrap();
+    let mut pkg_blob = Vec::new();
+    pkg_blob.extend_from_slice(&0x06565528u32.to_le_bytes()); // v28
+    pkg_blob.extend_from_slice(&1u32.to_le_bytes()); // universe
+    pkg_blob.extend_from_slice(&42u32.to_le_bytes()); // pkg_id
+    pkg_blob.extend_from_slice(&[0u8; 20]); // sha1
+    pkg_blob.extend_from_slice(&1u32.to_le_bytes()); // change_number
+    pkg_blob.extend_from_slice(&0u64.to_le_bytes()); // pics_token
+    pkg_blob.extend_from_slice(&encode_bvdf(
+        &[(
+            "42",
+            MockVal::Obj(vec![("appids", MockVal::Obj(vec![("0", MockVal::Int(1145360))]))]),
+        )],
+        None,
+    ));
+    pkg_blob.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    fs::write(appcache.join("packageinfo.vdf"), pkg_blob).unwrap();
+
+    // Add an uninstalled free-weekend entry in localconfig (AppID 223670, playtime=1380)
+    let lc_path = steam_root
+        .join("userdata")
+        .join(acc_id.to_string())
+        .join("config")
+        .join("localconfig.vdf");
+    let old_lc = fs::read_to_string(&lc_path).unwrap();
+    let patched_lc = old_lc.replace(
+        "\"apps\"\n        {",
+        "\"apps\"\n        {\n          \"223670\" { \"Playtime\" \"1380\" }",
+    );
+    assert!(patched_lc.contains("223670"));
+    fs::write(&lc_path, patched_lc).unwrap();
+
+    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    assert!(service.get_config().exclude_unowned_history);
+    service
+        .update_config_patch(&json!({
+            "steam_path": steam_root.to_string_lossy(),
+            "steam_id64": sid64,
+        }))
+        .unwrap();
+
+    // Default (`exclude_unowned_history = true`): 223670 is pruned and NOT misclassified as family_shared!
+    let diag1 = service.scan_and_enrich(true, None, None).await.unwrap();
+    assert!(diag1["unowned_history_filtered"].as_u64().unwrap_or(0) >= 1);
+    {
+        let st = service.state.read().unwrap();
+        assert!(!st.games.contains_key(&223670));
+        assert!(st.games.contains_key(&1145360));
+    }
+
+    // Opt-out (`exclude_unowned_history = false`): 223670 is retained, and STILL NOT falsely marked family_shared!
+    service
+        .update_config_patch(&json!({ "exclude_unowned_history": false }))
+        .unwrap();
+    let diag2 = service.scan_and_enrich(true, None, None).await.unwrap();
+    assert_eq!(diag2["unowned_history_filtered"], 0);
+    {
+        let st = service.state.read().unwrap();
+        let g = st.games.get(&223670).expect("223670 should be kept when option is disabled");
+        assert!(!g.is_family_shared, "uninstalled localconfig trial must never be marked family_shared");
+    }
+}

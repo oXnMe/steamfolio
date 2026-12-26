@@ -394,6 +394,52 @@ impl SteamCateService {
             )
             .await;
 
+        let web_api_used = remote_diag
+            .get("web_api_used")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let has_pkg_licenses = local_diag
+            .pointer("/source_counts/packageinfo_licenses")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0;
+
+        // Post-enrichment Family Sharing accuracy pass (runs AFTER `is_free` & `app_type` are populated!):
+        // Never misclassify uninstalled historical free-weekend/demo/F2P entries as Family Shared.
+        for rec in games.values_mut() {
+            if rec.is_non_steam || rec.is_free || rec.app_type != "game" || rec.is_owned {
+                rec.is_family_shared = false;
+                continue;
+            }
+            if !rec.is_installed {
+                rec.is_family_shared = false;
+                continue;
+            }
+            if web_api_used && !rec.sources.iter().any(|s| s == "packageinfo.vdf") {
+                rec.is_family_shared = true;
+            }
+        }
+
+        // Option A (enabled by default via `exclude_unowned_history`): prune unowned historical
+        // localconfig-only entries (expired free weekends, removed demos, refunded titles) when
+        // authoritative ownership/license sources (`steam_web_api` or `packageinfo.vdf`) are available.
+        let mut unowned_history_filtered = 0usize;
+        if cfg.exclude_unowned_history && (web_api_used || has_pkg_licenses) {
+            let before_hist = games.len();
+            games.retain(|_, rec| {
+                rec.is_owned
+                    || rec.is_installed
+                    || rec.is_non_steam
+                    || rec.is_hidden
+                    || rec.is_family_shared
+                    || rec
+                        .sources
+                        .iter()
+                        .any(|s| s == "packageinfo.vdf" || s == "cloud_collection")
+            });
+            unowned_history_filtered = before_hist.saturating_sub(games.len());
+        }
+
         // Prune dead ghost IDs left over in localconfig/sharedconfig (e.g. expired demos/DLCs/removed betas)
         // that are NOT owned via Web API, NOT licensed in packageinfo, NOT installed, NOT hidden,
         // have 0 playtime, and have no valid name / are pure DLC/config.
@@ -443,6 +489,7 @@ impl SteamCateService {
             "remote": remote_diag,
             "enrich": enrich_diag,
             "ghosts_filtered": ghosts_filtered,
+            "unowned_history_filtered": unowned_history_filtered,
             "newly_added_count": newly_added_count,
             "total_games": total_games,
             "total_collections": total_collections,

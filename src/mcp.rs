@@ -171,7 +171,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "min_collection_size": { "type": "integer" },
                     "exclude_nsfw_from_general": { "type": "boolean" },
                     "exclude_tools_from_genres": { "type": "boolean" },
-                    "exclude_hidden_games": { "type": "boolean" }
+                    "exclude_hidden_games": { "type": "boolean" },
+                    "exclude_unowned_history": { "type": "boolean" }
                 }
             }
         },
@@ -752,6 +753,7 @@ async fn execute_tool(
                 "exclude_nsfw_from_general",
                 "exclude_tools_from_genres",
                 "exclude_hidden_games",
+                "exclude_unowned_history",
             ]
             .into_iter()
             .collect();
