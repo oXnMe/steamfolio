@@ -36,19 +36,98 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Fast (~2s) pre-flight check: prefer an online local self-hosted macOS ARM64 runner
-  # on trusted events (push / tags / manual), and instantly fall back to macos-latest
-  # when offline, unconfigured, or on untrusted pull_request events.
-  resolve-macos-runner:
-    name: Resolve macOS Runner
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+  # Fast (~3s) pre-flight check:
+  # 1. Skip duplicate `main` build when pushing a release commit or a commit already tagged `v*`
+  #    (so pushing `main` + `v*` together only builds once on the tag run and never contends on runners).
+  # 2. Skip builds on docs-only pushes to `main` (README / LICENSE / CHANGELOG / banner).
+  # 3. Prefer an online local self-hosted macOS ARM64 runner on trusted events, and fall back
+  #    to `macos-latest` when offline, unconfigured, or on untrusted `pull_request` events.
+  preflight:
+    name: Pre-flight & Runner Selection
+    if: >-
+      !(github.event_name == 'push'
+        && github.ref == 'refs/heads/main'
+        && startsWith(github.event.head_commit.message, 'release: v'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
       runner: ${{ steps.pick.outputs.runner }}
       mode: ${{ steps.pick.outputs.mode }}
     steps:
+      - name: Check if build should run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # Always build tags (v*), PRs, and manual dispatches
+          if [ "$EVENT_NAME" != "push" ] || [ "$REF" != "refs/heads/main" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 1. Skip `main` build if any `v*` tag already points to this exact commit (lightweight or annotated)
+          tags_json=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$REPO/git/matching-refs/tags/v" || echo "[]")
+
+          matched_tag=""
+          while IFS=$'\t' read -r tref ttype tsha; do
+            [ -z "$tref" ] && continue
+            if [ "$tsha" = "$SHA" ]; then
+              matched_tag="$tref"
+              break
+            fi
+            if [ "$ttype" = "tag" ]; then
+              target_sha=$(curl -fsSL \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/$REPO/git/tags/$tsha" | jq -r '.object.sha // ""' || echo "")
+              if [ "$target_sha" = "$SHA" ]; then
+                matched_tag="$tref"
+                break
+              fi
+            fi
+          done < <(echo "$tags_json" | jq -r '.[] | [.ref, .object.type, .object.sha] | @tsv')
+
+          if [ -n "$matched_tag" ]; then
+            echo "Commit $SHA is already tagged ($matched_tag) -> skipping duplicate main build"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 2. Skip `main` build on docs-only pushes (README / CHANGELOG / LICENSE / banner)
+          if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            changed_files=$(curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$REPO/compare/${BEFORE_SHA}...${SHA}" \
+              | jq -r '(.files // [])[].filename' || echo "")
+            if [ -n "$changed_files" ]; then
+              non_doc=$(echo "$changed_files" | grep -Ev '^(README\.md|CHANGELOG\.md|LICENSE|assets/banner\.(jpg|png))$' || true)
+              if [ -z "$non_doc" ]; then
+                echo "Docs-only push on main ($changed_files) -> skipping build"
+                echo "should_build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
       - name: Select self-hosted or hosted macOS runner
         id: pick
+        if: steps.check.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos')
         env:
           RUNNER_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
           REPO: ${{ github.repository }}
@@ -111,10 +190,10 @@ jobs:
           fi
 
   build-macos:
-    name: Build (macOS-arm64 · ${{ needs.resolve-macos-runner.outputs.mode }})
-    needs: [resolve-macos-runner]
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
-    runs-on: ${{ fromJson(needs.resolve-macos-runner.outputs.runner) }}
+    name: Build (macOS-arm64 · ${{ needs.preflight.outputs.mode }})
+    needs: [preflight]
+    if: needs.preflight.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos')
+    runs-on: ${{ fromJson(needs.preflight.outputs.runner) }}
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -124,7 +203,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry & build (hosted runner only)
-        if: needs.resolve-macos-runner.outputs.mode != 'self-hosted'
+        if: needs.preflight.outputs.mode != 'self-hosted'
         uses: Swatinem/rust-cache@v2
         with:
           key: macOS-arm64
@@ -146,7 +225,8 @@ jobs:
 
   build-windows:
     name: Build (Windows-x64)
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    needs: [preflight]
+    if: needs.preflight.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows')
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
