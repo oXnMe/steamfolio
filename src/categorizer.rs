@@ -1308,12 +1308,11 @@ impl CategorizationEngine {
             if (is_nsfw && self.config.exclude_nsfw_from_general)
                 || (is_non_game && self.config.exclude_tools_from_genres)
             {
-                self.apply_custom_and_manual(
+                self.apply_custom_rules(
                     rec,
                     &mut plans,
                     is_non_game,
                     &compiled_custom,
-                    &manual_add_u64,
                     &assign,
                 );
                 continue;
@@ -1615,13 +1614,12 @@ impl CategorizationEngine {
                 }
             }
 
-            // 10. Custom rules & manual overrides
-            self.apply_custom_and_manual(
+            // 10. Custom rules
+            self.apply_custom_rules(
                 rec,
                 &mut plans,
                 is_non_game,
                 &compiled_custom,
-                &manual_add_u64,
                 &assign,
             );
         }
@@ -1724,6 +1722,191 @@ impl CategorizationEngine {
                 }
                 rec.assigned_categories = next_cats;
                 rec.category_reasons = next_reasons;
+            }
+        }
+
+        // Apply per-game `manual_add` overrides AFTER `final_plans` & `name_remap`:
+        // - If the target matches an EXISTING collection (by display name, collection_id, or
+        //   pre-rename/pre-merge original name), add the game directly into that existing collection
+        //   without creating a duplicate custom-prefixed collection!
+        // - Otherwise, create/join a custom pinned collection using the active naming style
+        //   (2-pass so AppID ordering never causes double-prefixing when Game B with smaller AppID
+        //   picks a formatted custom collection created by Game A with larger AppID).
+        if !manual_add_u64.is_empty() {
+            let cid_to_name: HashMap<String, String> = final_plans
+                .values()
+                .map(|p| (p.collection_id.clone(), p.name.clone()))
+                .collect();
+            let mut add_ids: Vec<u64> = manual_add_u64.keys().copied().collect();
+            add_ids.sort_unstable();
+
+            let resolve_custom_display = |raw: &str| -> (String, String, String) {
+                let slug = format!("manual_{}", raw);
+                let cid = make_collection_id("custom", &slug);
+                let empty_prefix = format_category_name_ordered(
+                    "custom",
+                    &slug,
+                    "",
+                    style,
+                    &dim_order,
+                    use_sub_order,
+                );
+                let formatted = if !empty_prefix.is_empty() && raw.starts_with(&empty_prefix) {
+                    raw.to_string()
+                } else {
+                    format_category_name_ordered(
+                        "custom",
+                        &slug,
+                        raw,
+                        style,
+                        &dim_order,
+                        use_sub_order,
+                    )
+                };
+                let merged = self
+                    .config
+                    .category_merges
+                    .get(&formatted)
+                    .or_else(|| self.config.category_merges.get(&cid))
+                    .cloned()
+                    .unwrap_or_else(|| formatted.clone());
+                let display_name = self
+                    .config
+                    .category_renames
+                    .get(&merged)
+                    .or_else(|| self.config.category_renames.get(&cid))
+                    .cloned()
+                    .unwrap_or(merged);
+                (cid, formatted, display_name)
+            };
+
+            // Pre-collect all formatted display names produced by raw custom labels so Pass 2
+            // recognizes already-formatted custom collection names regardless of AppID order.
+            let mut deferred_existing: Vec<(u64, String)> = Vec::new();
+            let mut formatted_custom_targets: HashSet<String> = HashSet::new();
+            for &aid in &add_ids {
+                if let Some(labels) = manual_add_u64.get(&aid) {
+                    for raw_label in *labels {
+                        let raw = raw_label.trim();
+                        if raw.is_empty()
+                            || final_plans.contains_key(raw)
+                            || cid_to_name.contains_key(raw)
+                            || name_remap.contains_key(raw)
+                        {
+                            continue;
+                        }
+                        let (_, _, disp) = resolve_custom_display(raw);
+                        if disp != raw {
+                            formatted_custom_targets.insert(disp);
+                        }
+                    }
+                }
+            }
+
+            // Pass 1: Process raw custom labels first (ensuring their formatted custom collections
+            // exist in `final_plans`), and defer existing-collection references to Pass 2.
+            for &app_id in &add_ids {
+                let Some(labels) = manual_add_u64.get(&app_id) else {
+                    continue;
+                };
+                let Some(rec) = games.get_mut(&app_id) else {
+                    continue;
+                };
+                let excluded = manual_exclude_u64.get(&app_id);
+
+                for raw_label in *labels {
+                    let raw = raw_label.trim();
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if final_plans.contains_key(raw)
+                        || cid_to_name.contains_key(raw)
+                        || name_remap.contains_key(raw)
+                        || formatted_custom_targets.contains(raw)
+                    {
+                        deferred_existing.push((app_id, raw.to_string()));
+                        continue;
+                    }
+
+                    let (cid, formatted, display_name) = resolve_custom_display(raw);
+                    if ignored_set.contains(display_name.as_str())
+                        || ignored_set.contains(formatted.as_str())
+                        || ignored_set.contains(cid.as_str())
+                    {
+                        continue;
+                    }
+                    if let Some(ex) = excluded {
+                        if ex.iter().any(|e| {
+                            e == raw || e == &formatted || e == &display_name || e == &cid
+                        }) {
+                            continue;
+                        }
+                    }
+
+                    let entry = final_plans
+                        .entry(display_name.clone())
+                        .or_insert_with(|| CollectionPlan {
+                            collection_id: cid,
+                            name: display_name.clone(),
+                            dimension: "custom".to_string(),
+                            app_ids: Vec::new(),
+                            description: "手动指定分类".to_string(),
+                        });
+                    if !entry.app_ids.contains(&app_id) {
+                        entry.app_ids.push(app_id);
+                    }
+                    if !rec.assigned_categories.contains(&display_name) {
+                        rec.assigned_categories.push(display_name.clone());
+                    }
+                    if collect_reasons {
+                        rec.category_reasons
+                            .entry(display_name)
+                            .or_insert_with(|| "手动指定分类".to_string());
+                    }
+                }
+            }
+
+            // Pass 2: Attach games directly into existing collections (auto, renamed, merged, or
+            // custom collections created in Pass 1).
+            for (app_id, raw) in deferred_existing {
+                let Some(rec) = games.get_mut(&app_id) else {
+                    continue;
+                };
+                let excluded = manual_exclude_u64.get(&app_id);
+                let target_name = if final_plans.contains_key(&raw) {
+                    Some(raw.clone())
+                } else if let Some(by_cid) = cid_to_name.get(&raw) {
+                    Some(by_cid.clone())
+                } else if let Some(Some(remapped)) = name_remap.get(&raw) {
+                    final_plans.contains_key(remapped).then(|| remapped.clone())
+                } else {
+                    None
+                };
+
+                if let Some(target_name) = target_name {
+                    let target_cid = final_plans
+                        .get(&target_name)
+                        .map(|p| p.collection_id.clone())
+                        .unwrap_or_default();
+                    if let Some(ex) = excluded {
+                        if ex.iter().any(|e| e == &raw || e == &target_name || e == &target_cid) {
+                            continue;
+                        }
+                    }
+                    if let Some(plan) = final_plans.get_mut(&target_name) {
+                        if !plan.app_ids.contains(&app_id) {
+                            plan.app_ids.push(app_id);
+                        }
+                    }
+                    if !rec.assigned_categories.contains(&target_name) {
+                        rec.assigned_categories.push(target_name.clone());
+                    }
+                    if collect_reasons {
+                        rec.category_reasons
+                            .entry(target_name)
+                            .or_insert_with(|| "手动添加到此分类".to_string());
+                    }
+                }
             }
         }
 
@@ -2217,13 +2400,12 @@ impl CategorizationEngine {
         out
     }
 
-    fn apply_custom_and_manual<F>(
+    fn apply_custom_rules<F>(
         &self,
         rec: &mut GameRecord,
         plans: &mut BTreeMap<String, CollectionPlan>,
         is_non_game: bool,
         compiled_custom: &[CompiledCustomRule<'_>],
-        manual_add_u64: &HashMap<u64, &Vec<String>>,
         assign: &F,
     ) where
         F: Fn(&mut GameRecord, &mut BTreeMap<String, CollectionPlan>, &str, &str, &str, String),
@@ -2248,19 +2430,6 @@ impl CategorizationEngine {
                         format!("命中自定义规则「{}」", crule.rule.name),
                     );
                 }
-            }
-        }
-
-        if let Some(extras) = manual_add_u64.get(&rec.app_id) {
-            for label in *extras {
-                assign(
-                    rec,
-                    plans,
-                    "custom",
-                    &format!("manual_{}", label),
-                    label,
-                    "手动指定分类".to_string(),
-                );
             }
         }
     }

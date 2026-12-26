@@ -2731,3 +2731,108 @@ async fn test_hubless_co_owned_pack_and_retired_ea_play_filtering() {
     let zombie = st.games.get(&942850).expect("942850 must stay in library");
     assert!(zombie.is_family_shared, "942850 must remain family_shared");
 }
+
+#[test]
+fn test_manual_add_joins_existing_collections_without_duplicate_custom_prefix() {
+    let mut games = BTreeMap::new();
+
+    // Game 100: RPG game (auto-classified into RPG genre)
+    let mut g100 = GameRecord::new(100);
+    g100.name = "Classic RPG".into();
+    g100.tags.insert("RPG".into(), 90);
+    g100.tags.insert("Story Rich".into(), 80);
+    games.insert(100, g100);
+
+    // Game 200: FPS game (auto-classified into FPS genre)
+    let mut g200 = GameRecord::new(200);
+    g200.name = "Fast Shooter".into();
+    g200.tags.insert("FPS".into(), 95);
+    g200.tags.insert("First-Person".into(), 80);
+    games.insert(200, g200);
+
+    // Game 50 (smaller AppID than 100!): Puzzle game
+    let mut g50 = GameRecord::new(50);
+    g50.name = "Brain Teaser".into();
+    g50.tags.insert("Puzzle".into(), 90);
+    games.insert(50, g50);
+
+    let mut cfg = AppConfig::default();
+    cfg.min_collection_size = 1;
+    let engine0 = CategorizationEngine::new(cfg.clone());
+    let base_plans = engine0.categorize(&mut games.clone());
+    let rpg_col = base_plans
+        .iter()
+        .find(|p| p.app_ids.contains(&100) && p.dimension == "genre")
+        .expect("expected RPG genre collection")
+        .name
+        .clone();
+    let fps_col = base_plans
+        .iter()
+        .find(|p| p.app_ids.contains(&200) && p.dimension == "genre")
+        .expect("expected FPS genre collection")
+        .name
+        .clone();
+
+    // 1. Manually add Game 100 to a brand-new custom category "年度最爱"
+    // 2. Manually add Game 50 (smaller AppID!) to BOTH existing auto collections (`rpg_col`, `fps_col`)
+    //    AND to Game 100's already-formatted custom collection!
+    cfg.manual_add.insert("100".into(), vec!["年度最爱".into()]);
+    let engine1 = CategorizationEngine::new(cfg.clone());
+    let plans1 = engine1.categorize(&mut games.clone());
+    let custom_fav = plans1
+        .iter()
+        .find(|p| p.dimension == "custom" && p.name.contains("年度最爱"))
+        .expect("expected formatted custom collection")
+        .name
+        .clone();
+
+    cfg.manual_add.insert(
+        "50".into(),
+        vec![rpg_col.clone(), fps_col.clone(), custom_fav.clone()],
+    );
+
+    let engine2 = CategorizationEngine::new(cfg);
+    let plans2 = engine2.categorize(&mut games);
+
+    // Game 50 must be directly inside the EXISTING rpg_col, fps_col, and custom_fav — NO duplicate collections!
+    let rpg_plan = plans2.iter().find(|p| p.name == rpg_col).unwrap();
+    assert!(rpg_plan.app_ids.contains(&100));
+    assert!(rpg_plan.app_ids.contains(&50));
+
+    let fps_plan = plans2.iter().find(|p| p.name == fps_col).unwrap();
+    assert!(fps_plan.app_ids.contains(&200));
+    assert!(fps_plan.app_ids.contains(&50));
+
+    let fav_plans: Vec<_> = plans2
+        .iter()
+        .filter(|p| p.name.contains("年度最爱"))
+        .collect();
+    assert_eq!(fav_plans.len(), 1, "must not duplicate or double-prefix custom collection");
+    assert_eq!(fav_plans[0].name, custom_fav);
+    assert!(fav_plans[0].app_ids.contains(&50));
+    assert!(fav_plans[0].app_ids.contains(&100));
+
+    // Zero duplicate custom collections containing the existing genre name!
+    assert_eq!(
+        plans2.iter().filter(|p| p.name.contains(&rpg_col)).count(),
+        1,
+        "must not create a duplicate custom-prefixed copy of existing collection"
+    );
+    assert!(games[&50].assigned_categories.contains(&rpg_col));
+    assert!(games[&50].assigned_categories.contains(&fps_col));
+    assert!(games[&50].assigned_categories.contains(&custom_fav));
+
+    // Verify `update_config_patch` automatically prunes empty `manual_add` / `manual_exclude` keys
+    let tmp = TempDir::new().unwrap();
+    let svc = SteamCateService::new(Some(tmp.path())).unwrap();
+    let cfg_patched = svc
+        .update_config_patch(&json!({
+            "manual_add": { "50": ["RPG"], "99": [] },
+            "manual_exclude": { "100": [], "200": ["FPS"] }
+        }))
+        .unwrap();
+    assert!(cfg_patched.manual_add.contains_key("50"));
+    assert!(!cfg_patched.manual_add.contains_key("99"));
+    assert!(!cfg_patched.manual_exclude.contains_key("100"));
+    assert!(cfg_patched.manual_exclude.contains_key("200"));
+}

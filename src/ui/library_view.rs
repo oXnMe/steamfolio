@@ -9,8 +9,8 @@ use super::theme::{
     text_color, PillTone, RADIUS_MD, RADIUS_SM,
 };
 use super::{
-    format_last_played_date, naming_style_label, preset_patch, ActiveTab, GameFilter,
-    GameSortField, SteamFolioApp, NAMING_STYLE_KEYS,
+    format_last_played_date, naming_style_label, preset_patch, ActiveTab, GameContextMenuState,
+    GameFilter, GameSortField, SteamFolioApp, NAMING_STYLE_KEYS,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -21,7 +21,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, IconName, Sizable as _, WindowExt as _};
 use gpui_kit::{
     div, img, prelude::*, px, rgb, rgba, uniform_list, Context, FontWeight, IntoElement,
-    ObjectFit, SharedString, Window,
+    MouseButton, ObjectFit, SharedString, Window,
 };
 use serde_json::json;
 
@@ -890,9 +890,15 @@ impl SteamFolioApp {
                                 let extra_cats = g.assigned_categories.len().saturating_sub(3);
                                 let all_cats_tooltip = g.assigned_categories.join("\n");
 
-                                let is_inspected = app.inspected_app_id == Some(aid);
+                                let is_inspected = app.inspected_app_id == Some(aid)
+                                    || app
+                                        .game_context_menu
+                                        .as_ref()
+                                        .map(|m| m.app_id == aid)
+                                        .unwrap_or(false);
                                 let row_grp: SharedString = format!("game-g-{}", idx).into();
                                 let e_inspect = game_entity.clone();
+                                let e_ctx = game_entity.clone();
                                 let e_inspect_btn = game_entity.clone();
                                 rows.push(
                                     h_flex()
@@ -916,6 +922,17 @@ impl SteamFolioApp {
                                             hairline()
                                         })
                                         .hover(|s| s.bg(rgba(0xffffff08)))
+                                        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                                            cx.stop_propagation();
+                                            let pos = ev.position;
+                                            e_ctx.update(cx, |this, cx| {
+                                                this.game_context_menu = Some(GameContextMenuState {
+                                                    app_id: aid,
+                                                    position: pos,
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
                                         .on_click(move |_, window, cx| {
                                             e_inspect.update(cx, |this, cx| {
                                                 this.open_game_inspector_sheet(aid, window, cx);

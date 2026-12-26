@@ -3,8 +3,8 @@
 
 use super::theme::{
     accent_border, accent_color, accent_tint, card, divider, empty_box, hairline, muted_color,
-    pill, recessed_well, section_header, svg_icon, text_bright, text_color, PillTone, RADIUS_MD,
-    RADIUS_SM,
+    pill, recessed_well, section_header, subtle_color, svg_icon, text_bright, text_color,
+    PillTone, RADIUS_MD, RADIUS_SM,
 };
 use super::{
     dim_meta_i18n, naming_style_label, preset_patch, ActiveTab, RulesSubTab, SteamFolioApp,
@@ -28,9 +28,22 @@ impl SteamFolioApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.ui_lang();
-        let edits_total = self.config.category_merges.len()
+        let col_edits_total = self.config.category_merges.len()
             + self.config.category_renames.len()
             + self.config.ignored_collections.len();
+        let game_edits_total: usize = self
+            .config
+            .manual_add
+            .values()
+            .map(|v| v.len())
+            .sum::<usize>()
+            + self
+                .config
+                .manual_exclude
+                .values()
+                .map(|v| v.len())
+                .sum::<usize>();
+        let edits_total = col_edits_total + game_edits_total;
 
         let subtab_btn = |id: &'static str,
                           icon: IconName,
@@ -988,9 +1001,9 @@ impl SteamFolioApp {
 
     fn render_rules_edits(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.ui_lang();
-        let mut rows: Vec<(String, PillTone, String, &'static str, String)> = Vec::new();
+        let mut col_rows: Vec<(String, PillTone, String, &'static str, String)> = Vec::new();
         for (src, target) in &self.config.category_merges {
-            rows.push((
+            col_rows.push((
                 lang.t("合并", "合併", "Merge").into(),
                 PillTone::Accent,
                 format!("{} → {}", src, target),
@@ -999,7 +1012,7 @@ impl SteamFolioApp {
             ));
         }
         for (from, to) in &self.config.category_renames {
-            rows.push((
+            col_rows.push((
                 lang.t("改名", "改名", "Rename").into(),
                 PillTone::Ok,
                 format!("{} → {}", from, to),
@@ -1008,7 +1021,7 @@ impl SteamFolioApp {
             ));
         }
         for name in &self.config.ignored_collections {
-            rows.push((
+            col_rows.push((
                 lang.t("已屏蔽", "已隱藏", "Hidden").into(),
                 PillTone::Danger,
                 name.clone(),
@@ -1016,8 +1029,150 @@ impl SteamFolioApp {
                 name.clone(),
             ));
         }
+        col_rows.sort_by(|a, b| a.2.cmp(&b.2));
 
-        card()
+        // Group per-game manual_add / manual_exclude entries by AppID
+        let game_name_map: HashMap<u64, String> = self
+            .all_games
+            .iter()
+            .map(|g| (g.app_id, g.display_name_for(&self.config.language)))
+            .collect();
+        let mut game_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (k, v) in &self.config.manual_add {
+            if !v.is_empty() {
+                game_keys.insert(k.clone());
+            }
+        }
+        for (k, v) in &self.config.manual_exclude {
+            if !v.is_empty() {
+                game_keys.insert(k.clone());
+            }
+        }
+
+        // (key_str, opt_aid, display_name, adds, excludes)
+        let mut game_groups: Vec<(String, Option<u64>, String, Vec<String>, Vec<String>)> =
+            Vec::with_capacity(game_keys.len());
+        let mut game_edits_total = 0usize;
+        for key in game_keys {
+            let opt_aid = key.parse::<u64>().ok();
+            let title = opt_aid
+                .and_then(|aid| game_name_map.get(&aid).cloned())
+                .unwrap_or_else(|| format!("AppID {}", key));
+            let adds = self
+                .config
+                .manual_add
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            let excludes = self
+                .config
+                .manual_exclude
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            if adds.is_empty() && excludes.is_empty() {
+                continue;
+            }
+            game_edits_total += adds.len() + excludes.len();
+            game_groups.push((key, opt_aid, title, adds, excludes));
+        }
+        game_groups.sort_by(|a, b| a.2.to_lowercase().cmp(&b.2.to_lowercase()).then(a.0.cmp(&b.0)));
+
+        let col_edits_total = col_rows.len();
+        let total_edits = col_edits_total + game_edits_total;
+        let game_count = game_groups.len();
+
+        let summary_bar = card().p(px(12.0)).child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(svg_icon(IconName::Undo2, 15.0, accent_color()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_bright())
+                                .child(match lang {
+                                    crate::i18n::UiLang::ZhCn => format!(
+                                        "共 {} 条手动微调（分类级 {} 条 · 单游戏 {} 条 / {} 款游戏）",
+                                        total_edits, col_edits_total, game_edits_total, game_count
+                                    ),
+                                    crate::i18n::UiLang::ZhTw => format!(
+                                        "共 {} 條手動微調（分類級 {} 條 · 單遊戲 {} 條 / {} 款遊戲）",
+                                        total_edits, col_edits_total, game_edits_total, game_count
+                                    ),
+                                    crate::i18n::UiLang::En => format!(
+                                        "{} total manual edit(s) ({} collection · {} per-game across {} game(s))",
+                                        total_edits, col_edits_total, game_edits_total, game_count
+                                    ),
+                                }),
+                        ),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new("btn-reset-all-edits")
+                            .danger()
+                            .small()
+                            .icon(IconName::RotateCw)
+                            .label(lang.t("全部恢复默认", "全部恢復預設", "Reset All"))
+                            .disabled(total_edits == 0)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let desc = match lang {
+                                    crate::i18n::UiLang::ZhCn => format!(
+                                        "确定撤销全部 {} 条手动微调（含 {} 条分类合并/改名/屏蔽与 {} 条单游戏添加/排除/移动）吗？",
+                                        total_edits, col_edits_total, game_edits_total
+                                    ),
+                                    crate::i18n::UiLang::ZhTw => format!(
+                                        "確定復原全部 {} 條手動微調（含 {} 條分類合併/改名/隱藏與 {} 條單遊戲新增/排除/移動）嗎？",
+                                        total_edits, col_edits_total, game_edits_total
+                                    ),
+                                    crate::i18n::UiLang::En => format!(
+                                        "Reset all {} manual edit(s) ({} collection-level and {} per-game overrides)?",
+                                        total_edits, col_edits_total, game_edits_total
+                                    ),
+                                };
+                                this.open_confirm_dialog(
+                                    lang.t("恢复全部默认分类", "恢復全部預設分類", "Reset All Manual Edits"),
+                                    desc,
+                                    lang.t("确认恢复", "確認恢復", "Reset All"),
+                                    move |app, window, cx| {
+                                        app.inspector_selected_existing.clear();
+                                        app.picker_selected_collections.clear();
+                                        app.apply_config_patch(
+                                            json!({
+                                                "category_merges": {},
+                                                "category_renames": {},
+                                                "ignored_collections": [],
+                                                "manual_add": {},
+                                                "manual_exclude": {}
+                                            }),
+                                            Some(lang.t(
+                                                "已恢复全部默认分类与单游戏微调",
+                                                "已恢復全部預設分類與單遊戲微調",
+                                                "All manual edits cleared",
+                                            )),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                ),
+        );
+
+        // Card 1: Per-Game Manual Overrides (Add / Exclude / Move)
+        let game_edits_card = card()
             .w_full()
             .gap(px(12.0))
             .child(
@@ -1026,44 +1181,58 @@ impl SteamFolioApp {
                     .justify_between()
                     .gap(px(8.0))
                     .child(section_header(
-                        IconName::Undo2,
+                        IconName::Inspector,
                         lang.t(
-                            "已手动合并 / 重命名 / 屏蔽的分类",
-                            "已手動合併 / 重新命名 / 隱藏的分類",
-                            "Merged, Renamed & Hidden Collections",
+                            "单游戏分类微调（手动添加 / 排除 / 移动）",
+                            "單遊戲分類微調（手動新增 / 排除 / 移動）",
+                            "Per-Game Manual Overrides (Add / Exclude / Move)",
                         ),
                         lang.t(
-                            "在「预览与整理」侧边栏执行的改名、屏蔽与批量合并记录均保存在此，可随时撤销",
-                            "在「預覽與整理」側邊欄執行的改名、隱藏與批次合併紀錄均儲存於此，可隨時復原",
-                            "Edits performed in Preview are saved here and can be undone anytime",
+                            "在游戏详情或右键菜单执行的添加、移动与排除记录均保存在此，可单条撤销或按游戏重置",
+                            "在遊戲詳情或右鍵選單執行的新增、移動與排除紀錄均儲存於此，可單條復原或按遊戲重設",
+                            "Per-game additions, moves, and exclusions are tracked here and can be undone individually or per game",
                         ),
                     ))
                     .child(
                         div().flex_shrink_0().child(
-                            Button::new("btn-reset-all-edits")
-                                .danger()
+                            Button::new("btn-reset-game-edits")
+                                .secondary()
                                 .small()
                                 .icon(IconName::RotateCw)
-                                .label(lang.t("全部恢复默认", "全部恢復預設", "Reset All"))
-                                .disabled(rows.is_empty())
+                                .label(lang.t("清空单游戏微调", "清空單遊戲微調", "Clear Game Edits"))
+                                .disabled(game_edits_total == 0)
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    let desc = match lang {
+                                        crate::i18n::UiLang::ZhCn => format!(
+                                            "确定清空全部 {} 款游戏的 {} 条单游戏微调（手动添加与排除）吗？分类级的合并/改名/屏蔽将保留。",
+                                            game_count, game_edits_total
+                                        ),
+                                        crate::i18n::UiLang::ZhTw => format!(
+                                            "確定清空全部 {} 款遊戲的 {} 條單遊戲微調（手動新增與排除）嗎？分類級的合併/改名/隱藏將保留。",
+                                            game_count, game_edits_total
+                                        ),
+                                        crate::i18n::UiLang::En => format!(
+                                            "Clear all {} per-game override(s) across {} game(s)? Collection merges/renames will be kept.",
+                                            game_edits_total, game_count
+                                        ),
+                                    };
                                     this.open_confirm_dialog(
-                                        lang.t("恢复默认分类", "恢復預設分類", "Reset All Edits"),
-                                        lang.t(
-                                            "确定撤销全部手动合并、改名和屏蔽的分类吗？",
-                                            "確定復原全部手動合併、改名與隱藏的分類嗎？",
-                                            "Undo all manual merges, renames, and hidden collections?",
-                                        )
-                                        .into(),
-                                        lang.t("确认恢复", "確認恢復", "Reset All"),
+                                        lang.t("清空单游戏微调", "清空單遊戲微調", "Clear Per-Game Edits"),
+                                        desc,
+                                        lang.t("确认清空", "確認清空", "Clear"),
                                         move |app, window, cx| {
+                                            app.inspector_selected_existing.clear();
+                                            app.picker_selected_collections.clear();
                                             app.apply_config_patch(
                                                 json!({
-                                                    "category_merges": {},
-                                                    "category_renames": {},
-                                                    "ignored_collections": []
+                                                    "manual_add": {},
+                                                    "manual_exclude": {}
                                                 }),
-                                                Some(lang.t("已恢复所有默认分类", "已恢復所有預設分類", "All manual edits cleared")),
+                                                Some(lang.t(
+                                                    "已清空全部单游戏分类微调",
+                                                    "已清空全部單遊戲分類微調",
+                                                    "Cleared all per-game overrides",
+                                                )),
                                                 window,
                                                 cx,
                                             );
@@ -1075,7 +1244,282 @@ impl SteamFolioApp {
                         ),
                     ),
             )
-            .child(if rows.is_empty() {
+            .child(if game_groups.is_empty() {
+                empty_box(lang.t(
+                    "尚未对任何单款游戏执行手动添加、移动或排除分类",
+                    "尚未對任何單款遊戲執行手動新增、移動或排除分類",
+                    "No per-game manual additions, moves, or exclusions yet",
+                ))
+                .into_any_element()
+            } else {
+                v_flex()
+                    .gap(px(8.0))
+                    .children(game_groups.into_iter().enumerate().map(
+                        |(g_idx, (key, opt_aid, title, adds, excludes))| {
+                            let item_cnt = adds.len() + excludes.len();
+                            let key_reset = key.clone();
+                            let title_reset = title.clone();
+                            let sub_rows: Vec<(bool, String)> = adds
+                                .into_iter()
+                                .map(|c| (true, c))
+                                .chain(excludes.into_iter().map(|c| (false, c)))
+                                .collect();
+
+                            v_flex()
+                                .p(px(10.0))
+                                .gap(px(7.0))
+                                .rounded(RADIUS_MD)
+                                .bg(rgba(0x070b13b8))
+                                .border_1()
+                                .border_color(hairline())
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(text_bright())
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(subtle_color())
+                                                        .child(format!("#{}", key)),
+                                                )
+                                                .child(
+                                                    div().flex_shrink_0().child(pill(
+                                                        match lang {
+                                                            crate::i18n::UiLang::ZhCn => format!("{} 项", item_cnt),
+                                                            crate::i18n::UiLang::ZhTw => format!("{} 項", item_cnt),
+                                                            crate::i18n::UiLang::En => format!("{}", item_cnt),
+                                                        },
+                                                        PillTone::Muted,
+                                                    )),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .when_some(opt_aid, |el, aid| {
+                                                    el.child(
+                                                        Button::new(("ge-inspect", g_idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Inspector)
+                                                            .label(lang.t("详情", "詳情", "Inspect"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.switch_tab(ActiveTab::Library, cx);
+                                                                    this.open_game_inspector_sheet(
+                                                                        aid, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(("ge-reset", g_idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::RotateCw)
+                                                        .label(lang.t("重置该游戏", "重設該遊戲", "Reset Game"))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                let mut ma = this.config.manual_add.clone();
+                                                                let mut me = this.config.manual_exclude.clone();
+                                                                ma.remove(&key_reset);
+                                                                me.remove(&key_reset);
+                                                                let msg = match lang {
+                                                                    crate::i18n::UiLang::ZhCn => format!("已重置「{}」的全部微调", title_reset),
+                                                                    crate::i18n::UiLang::ZhTw => format!("已重設「{}」的全部微調", title_reset),
+                                                                    crate::i18n::UiLang::En => format!("Reset overrides for \"{}\"", title_reset),
+                                                                };
+                                                                this.apply_config_patch(
+                                                                    json!({"manual_add": ma, "manual_exclude": me}),
+                                                                    Some(&msg),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap(px(4.0))
+                                        .pl(px(4.0))
+                                        .children(sub_rows.into_iter().enumerate().map(
+                                            |(r_idx, (is_add, cname))| {
+                                                let key_u = key.clone();
+                                                let cat_u = cname.clone();
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(RADIUS_SM)
+                                                    .bg(rgba(0x0b122096))
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(div().flex_shrink_0().child(pill(
+                                                                if is_add {
+                                                                    lang.t("+ 添加", "+ 新增", "+ Add")
+                                                                } else {
+                                                                    lang.t("- 排除", "- 排除", "- Exclude")
+                                                                },
+                                                                if is_add {
+                                                                    PillTone::Ok
+                                                                } else {
+                                                                    PillTone::Warn
+                                                                },
+                                                            )))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(text_color())
+                                                                    .child(cname),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div().flex_shrink_0().child(
+                                                            Button::new((
+                                                                "ge-undo",
+                                                                g_idx * 1000 + r_idx,
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Undo2)
+                                                            .label(lang.t("撤销", "復原", "Undo"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    let patch = if is_add {
+                                                                        let mut ma = this.config.manual_add.clone();
+                                                                        if let Some(list) = ma.get_mut(&key_u) {
+                                                                            list.retain(|x| x != &cat_u);
+                                                                            if list.is_empty() {
+                                                                                ma.remove(&key_u);
+                                                                            }
+                                                                        }
+                                                                        json!({"manual_add": ma})
+                                                                    } else {
+                                                                        let mut me = this.config.manual_exclude.clone();
+                                                                        if let Some(list) = me.get_mut(&key_u) {
+                                                                            list.retain(|x| x != &cat_u);
+                                                                            if list.is_empty() {
+                                                                                me.remove(&key_u);
+                                                                            }
+                                                                        }
+                                                                        json!({"manual_exclude": me})
+                                                                    };
+                                                                    this.apply_config_patch(
+                                                                        patch,
+                                                                        Some(lang.t(
+                                                                            "已撤销该单游戏微调",
+                                                                            "已復原該單遊戲微調",
+                                                                            "Undid per-game override",
+                                                                        )),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                    )
+                                            },
+                                        )),
+                                )
+                        },
+                    ))
+                    .into_any_element()
+            });
+
+        // Card 2: Collection-Level Edits (Merge / Rename / Hide)
+        let col_edits_card = card()
+            .w_full()
+            .gap(px(12.0))
+            .child(
+                h_flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(section_header(
+                        IconName::Replace,
+                        lang.t(
+                            "分类级调整（合并 / 重命名 / 屏蔽）",
+                            "分類級調整（合併 / 重新命名 / 隱藏）",
+                            "Collection-Level Edits (Merge / Rename / Hide)",
+                        ),
+                        lang.t(
+                            "在「预览与整理」侧边栏执行的改名、屏蔽与批量合并记录均保存在此，可随时撤销",
+                            "在「預覽與整理」側邊欄執行的改名、隱藏與批次合併紀錄均儲存於此，可隨時復原",
+                            "Collection merges, renames, and hides performed in Preview are saved here",
+                        ),
+                    ))
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-reset-col-edits")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RotateCw)
+                                .label(lang.t("清空分类级调整", "清空分類級調整", "Clear Collection Edits"))
+                                .disabled(col_rows.is_empty())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_confirm_dialog(
+                                        lang.t("清空分类级调整", "清空分類級調整", "Clear Collection Edits"),
+                                        lang.t(
+                                            "确定撤销全部手动合并、改名和屏蔽的分类吗？单游戏微调将保留。",
+                                            "確定復原全部手動合併、改名與隱藏的分類嗎？單遊戲微調將保留。",
+                                            "Undo all collection merges, renames, and hides? Per-game overrides will be kept.",
+                                        )
+                                        .into(),
+                                        lang.t("确认清空", "確認清空", "Clear"),
+                                        move |app, window, cx| {
+                                            app.apply_config_patch(
+                                                json!({
+                                                    "category_merges": {},
+                                                    "category_renames": {},
+                                                    "ignored_collections": []
+                                                }),
+                                                Some(lang.t(
+                                                    "已撤销全部分类级调整",
+                                                    "已復原全部分類級調整",
+                                                    "Cleared all collection-level edits",
+                                                )),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    ),
+            )
+            .child(if col_rows.is_empty() {
                 empty_box(lang.t(
                     "尚未手动合并、改名或屏蔽任何分类",
                     "尚未手動合併、改名或隱藏任何分類",
@@ -1085,7 +1529,7 @@ impl SteamFolioApp {
             } else {
                 v_flex()
                     .gap(px(7.0))
-                    .children(rows.into_iter().enumerate().map(|(idx, (badge, tone, text, kind, key))| {
+                    .children(col_rows.into_iter().enumerate().map(|(idx, (badge, tone, text, kind, key))| {
                         h_flex()
                             .items_center()
                             .justify_between()
@@ -1139,6 +1583,13 @@ impl SteamFolioApp {
                             )
                     }))
                     .into_any_element()
-            })
+            });
+
+        v_flex()
+            .w_full()
+            .gap(px(14.0))
+            .child(summary_bar)
+            .child(game_edits_card)
+            .child(col_edits_card)
     }
 }

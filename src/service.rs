@@ -287,7 +287,9 @@ impl SteamCateService {
                 base_obj.insert(k.clone(), v.clone());
             }
         }
-        let next_cfg: AppConfig = serde_json::from_value(merged)?;
+        let mut next_cfg: AppConfig = serde_json::from_value(merged)?;
+        next_cfg.manual_add.retain(|_, v| !v.is_empty());
+        next_cfg.manual_exclude.retain(|_, v| !v.is_empty());
         save_config(&next_cfg, &self.config_path)?;
         st.config = next_cfg.clone();
         if !st.games.is_empty() {

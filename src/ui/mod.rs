@@ -27,7 +27,7 @@ use crate::updater::{
     apply_downloaded_update_and_relaunch, check_for_update, download_update_asset, UpdateInfo,
     UpdateInstallProgress, CURRENT_VERSION,
 };
-use gpui::{HighlightStyle, StyledText};
+use gpui::{HighlightStyle, Pixels, Point, StyledText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy, Cut, Input, InputEvent, InputState, Paste, Redo, SelectAll, Undo,
@@ -36,6 +36,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, IconName, Sizable as _, TitleBar, WindowExt as _};
 use gpui_kit::{
@@ -202,10 +203,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use theme::{
-    accent_border, accent_color, accent_tint, canvas_bg, deterministic_cover_gradient,
-    dim_pill_tone, hairline, muted_color, ok_border, ok_color, ok_tint, pill, recessed_well,
-    status_dot, subtle_color, svg_icon, text_bright, text_color, warn_color, PillTone, RADIUS_MD,
-    RADIUS_SM,
+    accent_border, accent_color, accent_hover_tint, accent_tint, canvas_bg, danger_color,
+    danger_hover_tint, deterministic_cover_gradient, dim_pill_tone, elevated_color, hairline,
+    muted_color, ok_border, ok_color, ok_tint, pill, recessed_well, status_dot, subtle_color,
+    svg_icon, text_bright, text_color, warn_color, PillTone, RADIUS_MD, RADIUS_SM,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon-64.png");
@@ -720,6 +721,18 @@ pub struct TaskProgress {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct GameContextMenuState {
+    pub app_id: u64,
+    pub position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectionPickMode {
+    Add,
+    Move { source_collection: Option<String> },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LibraryStats {
     pub total: usize,
@@ -802,6 +815,13 @@ pub struct SteamFolioApp {
     // Docked Game Inspector Drawer (rendered strictly below TitleBar so it NEVER intrudes or blocks App controls!)
     pub inspected_app_id: Option<u64>,
     pub inspector_add_input: Entity<InputState>,
+    pub inspector_existing_search_input: Entity<InputState>,
+    pub inspector_selected_existing: HashSet<String>,
+
+    // Right-click Game Context Menu + Searchable Add/Move Collection Picker state
+    pub game_context_menu: Option<GameContextMenuState>,
+    pub picker_selected_collections: HashSet<String>,
+    pub clear_cache_also_reset_edits: bool,
 
     // Library view state
     pub selected_collection: Option<String>,
@@ -932,8 +952,23 @@ impl SteamFolioApp {
                 "Enter custom category name, e.g. Favorites",
             ))
         });
+        let inspector_existing_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(init_lang.t(
+                "搜索现有分类（点击可多选，点右侧 + 可直接加入）...",
+                "搜尋現有分類（點擊可多選，點右側 + 可直接加入）...",
+                "Filter existing collections (click to multi-select, + to add now)...",
+            ))
+        });
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(
+            &inspector_existing_search_input,
+            |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         subs.push(cx.subscribe(&col_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.rebuild_filtered_collections(cx);
@@ -1002,6 +1037,11 @@ impl SteamFolioApp {
             probing_sources: false,
             inspected_app_id: None,
             inspector_add_input,
+            inspector_existing_search_input,
+            inspector_selected_existing: HashSet::new(),
+            game_context_menu: None,
+            picker_selected_collections: HashSet::new(),
+            clear_cache_also_reset_edits: false,
             selected_collection: None,
             game_filter: GameFilter::All,
             game_sort_field: GameSortField::Playtime,
@@ -1561,15 +1601,32 @@ impl SteamFolioApp {
         .detach();
     }
 
-    /// Clear all SQLite metadata caches + downloaded cover artwork cache, and optionally launch
-    /// a fresh full scan immediately.
+    /// Clear all SQLite metadata caches + downloaded cover artwork cache, optionally also
+    /// resetting all manual edits/overrides, and optionally launching a fresh full scan immediately.
     pub fn clear_caches_and_optionally_rescan(
         &mut self,
         rescan: bool,
+        clear_manual_edits: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lang = self.ui_lang();
+        if clear_manual_edits {
+            self.inspector_selected_existing.clear();
+            self.picker_selected_collections.clear();
+            if let Err(e) = self.service.update_config_patch(&json!({
+                "category_merges": {},
+                "category_renames": {},
+                "ignored_collections": [],
+                "manual_add": {},
+                "manual_exclude": {},
+            })) {
+                window.push_notification(Notification::error(e.to_string()), cx);
+                return;
+            }
+            self.refresh_library(cx);
+        }
+
         match self.service.clear_all_caches() {
             Ok(res) => {
                 let rows = res
@@ -1581,14 +1638,23 @@ impl SteamFolioApp {
                 }
                 self.refresh_env();
                 self.spawn_refresh_image_index(window, cx);
+                let title = if clear_manual_edits {
+                    lang.t(
+                        "已清空缓存与全部手动微调记录",
+                        "已清空快取與全部手動微調紀錄",
+                        "Cleared caches and all manual edits",
+                    )
+                } else {
+                    lang.t(
+                        "已清空元数据与封面缓存",
+                        "已清空所有中繼資料與封面快取",
+                        "Cleared metadata & artwork caches",
+                    )
+                };
                 window.push_notification(
                     Notification::success(format!(
                         "{} ({} {})",
-                        lang.t(
-                            "已清空元数据与封面缓存",
-                            "已清空所有中繼資料與封面快取",
-                            "Cleared metadata & artwork caches",
-                        ),
+                        title,
                         rows,
                         lang.t("条记录", "筆紀錄", "entries"),
                     )),
@@ -1932,32 +1998,115 @@ impl SteamFolioApp {
         });
     }
 
-    pub fn open_clear_cache_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_clear_cache_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_cache_also_reset_edits = false;
         let lang = self.ui_lang();
         let entity = cx.entity().clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let e_toggle = entity.clone();
             let e_only = entity.clone();
             let e_rescan = entity.clone();
+            let app_ref = entity.read(cx);
+            let also_reset = app_ref.clear_cache_also_reset_edits;
+            let col_edits = app_ref.config.category_merges.len()
+                + app_ref.config.category_renames.len()
+                + app_ref.config.ignored_collections.len();
+            let game_edits: usize = app_ref.config.manual_add.values().map(|v| v.len()).sum::<usize>()
+                + app_ref.config.manual_exclude.values().map(|v| v.len()).sum::<usize>();
+            let total_edits = col_edits + game_edits;
+
+            let toggle_hint = if total_edits > 0 {
+                match lang {
+                    UiLang::ZhCn => format!(
+                        "当前共 {} 条微调（分类级 {} · 单游戏 {}），默认关闭以防误删",
+                        total_edits, col_edits, game_edits
+                    ),
+                    UiLang::ZhTw => format!(
+                        "目前共 {} 條微調（分類級 {} · 單遊戲 {}），預設關閉以防誤刪",
+                        total_edits, col_edits, game_edits
+                    ),
+                    UiLang::En => format!(
+                        "{} manual edit(s) currently saved ({} collection · {} per-game); off by default",
+                        total_edits, col_edits, game_edits
+                    ),
+                }
+            } else {
+                lang.t(
+                    "当前暂无手动微调记录（合并 / 改名 / 屏蔽 / 单游戏添加排除）",
+                    "目前暫無手動微調紀錄（合併 / 改名 / 隱藏 / 單遊戲新增排除）",
+                    "No manual edits currently saved",
+                )
+                .to_string()
+            };
+
             dialog
                 .title(lang.t(
                     "清理缓存并重新获取",
                     "清理快取並重新取得",
                     "Clear Cache & Re-Fetch",
                 ))
-                .w(px(480.0))
+                .w(px(500.0))
                 .child(
                     v_flex()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(div().text_sm().text_color(text_color()).child(lang.t(
                             "将清空本地商店元数据、Wiki / IGDB / 评测缓存以及已下载的封面图缓存，以便完全重新拉取最新数据。",
                             "將清空本機商店中繼資料、Wiki / IGDB / 評論快取以及已下載的封面圖快取，以便完全重新拉取最新資料。",
                             "Clears local Store, Wiki, IGDB, Reviews metadata caches and downloaded cover artwork so everything can be fetched fresh.",
                         )))
                         .child(div().text_xs().text_color(muted_color()).child(lang.t(
-                            "您的配置文件、自定义分类规则、手动微调记录以及 Steam 历史备份将 100% 保留。",
-                            "您的設定檔、自訂分類規則、手動微調紀錄以及 Steam 歷史備份將 100% 保留。",
-                            "Your settings, custom rules, manual overrides, and Steam backups are 100% preserved.",
-                        ))),
+                            "您的配置文件、自定义分类规则以及 Steam 历史备份将 100% 保留。",
+                            "您的設定檔、自訂分類規則以及 Steam 歷史備份將 100% 保留。",
+                            "Your settings, custom rules, and Steam backups are 100% preserved.",
+                        )))
+                        .child(
+                            recessed_well()
+                                .p(px(10.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if also_reset {
+                                                    warn_color()
+                                                } else {
+                                                    text_bright()
+                                                })
+                                                .child(lang.t(
+                                                    "同时清空全部手动微调记录",
+                                                    "同時清空全部手動微調紀錄",
+                                                    "Also reset all manual edits & overrides",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_color())
+                                                .child(toggle_hint),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new("dlg-cc-reset-edits")
+                                        .small()
+                                        .checked(also_reset)
+                                        .disabled(total_edits == 0)
+                                        .on_click(move |checked, _, cx| {
+                                            let next = *checked;
+                                            e_toggle.update(cx, |this, cx| {
+                                                this.clear_cache_also_reset_edits = next;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        ),
                 )
                 .footer(
                     h_flex()
@@ -1981,7 +2130,8 @@ impl SteamFolioApp {
                                 .label(lang.t("仅清理缓存", "僅清理快取", "Clear Only"))
                                 .on_click(move |_, window, cx| {
                                     e_only.update(cx, |this, cx| {
-                                        this.clear_caches_and_optionally_rescan(false, window, cx);
+                                        let reset = this.clear_cache_also_reset_edits;
+                                        this.clear_caches_and_optionally_rescan(false, reset, window, cx);
                                     });
                                     window.close_dialog(cx);
                                 }),
@@ -1994,7 +2144,8 @@ impl SteamFolioApp {
                                 .label(lang.t("清理并重新扫描", "清理並重新掃描", "Clear & Re-Scan"))
                                 .on_click(move |_, window, cx| {
                                     e_rescan.update(cx, |this, cx| {
-                                        this.clear_caches_and_optionally_rescan(true, window, cx);
+                                        let reset = this.clear_cache_also_reset_edits;
+                                        this.clear_caches_and_optionally_rescan(true, reset, window, cx);
                                     });
                                     window.close_dialog(cx);
                                 }),
@@ -2102,6 +2253,17 @@ impl SteamFolioApp {
                     "输入自定义分类名，如：年度最爱",
                     "輸入自訂分類名稱，如：年度最愛",
                     "Enter custom category name, e.g. Favorites",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.inspector_existing_search_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "搜索现有分类（点击可多选，点右侧 + 可直接加入）...",
+                    "搜尋現有分類（點擊可多選，點右側 + 可直接加入）...",
+                    "Filter existing collections (click to multi-select, + to add now)...",
                 ),
                 window,
                 cx,
@@ -2632,6 +2794,7 @@ impl SteamFolioApp {
     pub fn switch_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
         self.inspected_app_id = None;
+        self.game_context_menu = None;
         if tab == ActiveTab::Apply {
             self.refresh_env();
             self.refresh_diff();
@@ -3618,7 +3781,9 @@ impl SteamFolioApp {
             return;
         };
         let lang = self.ui_lang();
+        self.game_context_menu = None;
         self.inspected_app_id = Some(app_id);
+        self.inspector_selected_existing.clear();
         self.inspector_add_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
             st.set_placeholder(
@@ -3626,6 +3791,18 @@ impl SteamFolioApp {
                     "输入自定义分类名，如：年度最爱",
                     "輸入自訂分類名稱，如：年度最愛",
                     "Enter custom category name, e.g. Favorites",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.inspector_existing_search_input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+            st.set_placeholder(
+                lang.t(
+                    "搜索现有分类（点击可多选，点右侧 + 可直接加入）...",
+                    "搜尋現有分類（點擊可多選，點右側 + 可直接加入）...",
+                    "Filter existing collections (click to multi-select, + to add now)...",
                 ),
                 window,
                 cx,
@@ -3645,6 +3822,889 @@ impl SteamFolioApp {
             }
         }
         cx.notify();
+    }
+
+    /// Add a game directly to one or more existing (or custom) collections.
+    pub fn add_game_to_collections(
+        &mut self,
+        app_id: u64,
+        targets: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let lang = self.ui_lang();
+        let key = app_id.to_string();
+        let mut ma = self.config.manual_add.clone();
+        let mut me = self.config.manual_exclude.clone();
+        let add_list = ma.entry(key.clone()).or_default();
+        for cname in targets {
+            let c = cname.trim();
+            if c.is_empty() {
+                continue;
+            }
+            if !add_list.iter().any(|x| x == c) {
+                add_list.push(c.to_string());
+            }
+            if let Some(ex) = me.get_mut(&key) {
+                ex.retain(|x| x != c);
+            }
+            self.inspector_selected_existing.remove(c);
+        }
+        let msg = if targets.len() == 1 {
+            match lang {
+                UiLang::ZhCn => format!("已添加到「{}」", targets[0]),
+                UiLang::ZhTw => format!("已新增至「{}」", targets[0]),
+                UiLang::En => format!("Added to \"{}\"", targets[0]),
+            }
+        } else {
+            match lang {
+                UiLang::ZhCn => format!("已添加到 {} 个现有分类", targets.len()),
+                UiLang::ZhTw => format!("已新增至 {} 個現有分類", targets.len()),
+                UiLang::En => format!("Added to {} existing collections", targets.len()),
+            }
+        };
+        self.apply_config_patch(
+            json!({"manual_add": ma, "manual_exclude": me}),
+            Some(&msg),
+            window,
+            cx,
+        );
+    }
+
+    /// Move a game into one or more target collections:
+    /// - If `source_collection == Some(src)`: removes the game from `src` and adds it to `targets`.
+    /// - If `source_collection == None` (from All Games): excludes all previously assigned
+    ///   collections not in `targets` and assigns only `targets`.
+    pub fn move_game_to_collections(
+        &mut self,
+        app_id: u64,
+        source_collection: Option<&str>,
+        targets: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let lang = self.ui_lang();
+        let key = app_id.to_string();
+        let mut ma = self.config.manual_add.clone();
+        let mut me = self.config.manual_exclude.clone();
+        let target_set: HashSet<&str> = targets.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if target_set.is_empty() {
+            return;
+        }
+
+        if let Some(src) = source_collection {
+            if !target_set.contains(src) {
+                let ex_list = me.entry(key.clone()).or_default();
+                if !ex_list.iter().any(|x| x == src) {
+                    ex_list.push(src.to_string());
+                }
+                if let Some(ad) = ma.get_mut(&key) {
+                    ad.retain(|x| x != src);
+                }
+            }
+        } else {
+            let current_assigned: Vec<String> = self
+                .all_games
+                .iter()
+                .find(|g| g.app_id == app_id)
+                .map(|g| g.assigned_categories.clone())
+                .unwrap_or_default();
+            let ex_list = me.entry(key.clone()).or_default();
+            for old_cat in current_assigned {
+                if !target_set.contains(old_cat.as_str()) && !ex_list.contains(&old_cat) {
+                    ex_list.push(old_cat);
+                }
+            }
+            if let Some(ad) = ma.get_mut(&key) {
+                ad.retain(|x| target_set.contains(x.as_str()));
+            }
+        }
+
+        let add_list = ma.entry(key.clone()).or_default();
+        for cname in targets {
+            let c = cname.trim();
+            if c.is_empty() {
+                continue;
+            }
+            if !add_list.iter().any(|x| x == c) {
+                add_list.push(c.to_string());
+            }
+            if let Some(ex) = me.get_mut(&key) {
+                ex.retain(|x| x != c);
+            }
+            self.inspector_selected_existing.remove(c);
+        }
+
+        let msg = if let Some(src) = source_collection {
+            if targets.len() == 1 {
+                match lang {
+                    UiLang::ZhCn => format!("已从「{}」移动到「{}」", src, targets[0]),
+                    UiLang::ZhTw => format!("已從「{}」移動至「{}」", src, targets[0]),
+                    UiLang::En => format!("Moved from \"{}\" to \"{}\"", src, targets[0]),
+                }
+            } else {
+                match lang {
+                    UiLang::ZhCn => format!("已从「{}」移动到 {} 个分类", src, targets.len()),
+                    UiLang::ZhTw => format!("已從「{}」移動至 {} 個分類", src, targets.len()),
+                    UiLang::En => format!("Moved from \"{}\" to {} collections", src, targets.len()),
+                }
+            }
+        } else if targets.len() == 1 {
+            match lang {
+                UiLang::ZhCn => format!("已移动到「{}」", targets[0]),
+                UiLang::ZhTw => format!("已移動至「{}」", targets[0]),
+                UiLang::En => format!("Moved to \"{}\"", targets[0]),
+            }
+        } else {
+            match lang {
+                UiLang::ZhCn => format!("已移动到 {} 个分类", targets.len()),
+                UiLang::ZhTw => format!("已移動至 {} 個分類", targets.len()),
+                UiLang::En => format!("Moved to {} collections", targets.len()),
+            }
+        };
+
+        self.apply_config_patch(
+            json!({"manual_add": ma, "manual_exclude": me}),
+            Some(&msg),
+            window,
+            cx,
+        );
+    }
+
+    /// Remove a game from a single collection (`manual_exclude` + strip from `manual_add`).
+    pub fn remove_game_from_collection(
+        &mut self,
+        app_id: u64,
+        collection: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.ui_lang();
+        let key = app_id.to_string();
+        let mut ma = self.config.manual_add.clone();
+        let mut me = self.config.manual_exclude.clone();
+        let ex_list = me.entry(key.clone()).or_default();
+        if !ex_list.iter().any(|x| x == collection) {
+            ex_list.push(collection.to_string());
+        }
+        if let Some(ad) = ma.get_mut(&key) {
+            ad.retain(|x| x != collection);
+        }
+        self.inspector_selected_existing.remove(collection);
+        let msg = match lang {
+            UiLang::ZhCn => format!("已从「{}」移除该游戏", collection),
+            UiLang::ZhTw => format!("已從「{}」移除該遊戲", collection),
+            UiLang::En => format!("Removed from \"{}\"", collection),
+        };
+        self.apply_config_patch(
+            json!({"manual_add": ma, "manual_exclude": me}),
+            Some(&msg),
+            window,
+            cx,
+        );
+    }
+
+    /// Open a sleek searchable dialog to Add or Move a game into one or more existing collections.
+    pub fn open_game_collection_picker_dialog(
+        &mut self,
+        app_id: u64,
+        mode: CollectionPickMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(game) = self.all_games.iter().find(|g| g.app_id == app_id).cloned() else {
+            return;
+        };
+        self.game_context_menu = None;
+        self.picker_selected_collections.clear();
+
+        let lang = self.ui_lang();
+        let game_title = game.display_name_for(&self.config.language);
+        let query_inp = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(lang.t(
+                "搜索现有分类名...",
+                "搜尋現有分類名稱...",
+                "Search existing collections...",
+            ))
+        });
+        query_inp.focus_handle(cx).focus(window, cx);
+        let entity = cx.entity().clone();
+
+        let dialog_title = match &mode {
+            CollectionPickMode::Add => format!(
+                "{} · {}",
+                lang.t("添加到现有分类", "新增至現有分類", "Add to Existing Collection"),
+                game_title
+            ),
+            CollectionPickMode::Move { .. } => format!(
+                "{} · {}",
+                lang.t("移动到现有分类", "移動至現有分類", "Move to Existing Collection"),
+                game_title
+            ),
+        };
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let entity = entity.clone();
+            let query_inp = query_inp.clone();
+            let mode = mode.clone();
+            let q = query_inp.read(cx).value().trim().to_lowercase();
+
+            let app = entity.read(cx);
+            let live_lang = app.ui_lang();
+            let assigned_set: HashSet<String> = app
+                .all_games
+                .iter()
+                .find(|g| g.app_id == app_id)
+                .map(|g| g.assigned_categories.iter().cloned().collect())
+                .unwrap_or_default();
+            let excluded_set: HashSet<String> = app
+                .config
+                .manual_exclude
+                .get(&app_id.to_string())
+                .map(|v| v.iter().cloned().collect())
+                .unwrap_or_default();
+
+            let is_move = matches!(mode, CollectionPickMode::Move { .. });
+            let source_col = match &mode {
+                CollectionPickMode::Move { source_collection } => source_collection.clone(),
+                CollectionPickMode::Add => None,
+            };
+
+            let candidates: Vec<(String, usize, bool, bool, bool)> = app
+                .all_collections
+                .iter()
+                .filter(|c| match &mode {
+                    CollectionPickMode::Add => !assigned_set.contains(&c.name),
+                    CollectionPickMode::Move {
+                        source_collection: Some(src),
+                    } => c.name != *src,
+                    CollectionPickMode::Move {
+                        source_collection: None,
+                    } => true,
+                })
+                .filter(|c| {
+                    q.is_empty()
+                        || c.name.to_lowercase().contains(&q)
+                        || c.dimension.to_lowercase().contains(&q)
+                })
+                .map(|c| {
+                    let is_sel = app.picker_selected_collections.contains(&c.name);
+                    let is_cur = assigned_set.contains(&c.name);
+                    let was_ex = excluded_set.contains(&c.name);
+                    (c.name.clone(), c.app_ids.len(), is_sel, is_cur, was_ex)
+                })
+                .collect();
+
+            let selected_valid: Vec<String> = app
+                .all_collections
+                .iter()
+                .filter(|c| app.picker_selected_collections.contains(&c.name))
+                .filter(|c| match &mode {
+                    CollectionPickMode::Add => !assigned_set.contains(&c.name),
+                    CollectionPickMode::Move {
+                        source_collection: Some(src),
+                    } => c.name != *src,
+                    CollectionPickMode::Move {
+                        source_collection: None,
+                    } => true,
+                })
+                .map(|c| c.name.clone())
+                .collect();
+            let selected_cnt = selected_valid.len();
+            let has_any_cols = !app.all_collections.is_empty();
+
+            let subtitle = match &mode {
+                CollectionPickMode::Add => live_lang
+                    .t(
+                        "勾选 1 个或多个目标分类后点确认，或直接点右侧 + 立即加入",
+                        "勾選 1 個或多個目標分類後點確認，或直接點右側 + 立即加入",
+                        "Select one or more collections and confirm, or click + to add immediately",
+                    )
+                    .to_string(),
+                CollectionPickMode::Move {
+                    source_collection: Some(src),
+                } => match live_lang {
+                    UiLang::ZhCn => format!("将从「{}」移出，并加入所选目标分类（点右侧 → 可直接移动）", src),
+                    UiLang::ZhTw => format!("將從「{}」移出，並加入所選目標分類（點右側 → 可直接移動）", src),
+                    UiLang::En => format!("Removes from \"{}\" and moves into selected target(s) (or click → directly)", src),
+                },
+                CollectionPickMode::Move {
+                    source_collection: None,
+                } => match live_lang {
+                    UiLang::ZhCn => format!(
+                        "将移出当前已分配的其他分类（共 {} 项），仅归入所选目标分类",
+                        assigned_set.len()
+                    ),
+                    UiLang::ZhTw => format!(
+                        "將移出目前已分配的其他分類（共 {} 項），僅歸入所選目標分類",
+                        assigned_set.len()
+                    ),
+                    UiLang::En => format!(
+                        "Replaces current {} assigned collection(s) with selected target(s)",
+                        assigned_set.len()
+                    ),
+                },
+            };
+
+            let e_confirm = entity.clone();
+            let mode_confirm = mode.clone();
+            let targets_confirm = selected_valid.clone();
+
+            dialog
+                .title(dialog_title.clone())
+                .w(px(500.0))
+                .child(
+                    v_flex()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_color())
+                                .child(subtitle),
+                        )
+                        .child(Input::new(&query_inp).small().cleanable(true))
+                        .child(
+                            recessed_well()
+                                .p(px(6.0))
+                                .max_h(px(300.0))
+                                .overflow_y_scrollbar()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(if candidates.is_empty() {
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(16.0))
+                                        .text_xs()
+                                        .text_color(subtle_color())
+                                        .child(if !has_any_cols {
+                                            live_lang.t(
+                                                "暂无现有分类，请先执行扫描",
+                                                "暫無現有分類，請先執行掃描",
+                                                "No existing collections yet",
+                                            )
+                                        } else {
+                                            live_lang.t(
+                                                "没有可选的匹配分类",
+                                                "沒有可選的符合分類",
+                                                "No matching collections available",
+                                            )
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    v_flex()
+                                        .gap(px(3.0))
+                                        .children(candidates.into_iter().enumerate().map(
+                                            |(idx, (cname, cnt, is_sel, is_cur, was_ex))| {
+                                                let e_tog = entity.clone();
+                                                let e_quick = entity.clone();
+                                                let name_tog = cname.clone();
+                                                let name_quick = cname.clone();
+                                                let src_quick = source_col.clone();
+                                                h_flex()
+                                                    .id(("pick-col-row", idx))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .px(px(8.0))
+                                                    .py(px(6.0))
+                                                    .rounded(RADIUS_SM)
+                                                    .cursor_pointer()
+                                                    .border_1()
+                                                    .border_color(if is_sel {
+                                                        accent_border()
+                                                    } else {
+                                                        rgba(0x00000000).into()
+                                                    })
+                                                    .bg(if is_sel {
+                                                        accent_tint()
+                                                    } else {
+                                                        rgba(0x070b1378).into()
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(if is_sel {
+                                                            accent_tint()
+                                                        } else {
+                                                            rgba(0x162238a8).into()
+                                                        })
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        e_tog.update(cx, |this, cx| {
+                                                            if !this
+                                                                .picker_selected_collections
+                                                                .remove(&name_tog)
+                                                            {
+                                                                this.picker_selected_collections
+                                                                    .insert(name_tog.clone());
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(if is_sel {
+                                                                svg_icon(
+                                                                    IconName::CircleCheck,
+                                                                    14.0,
+                                                                    accent_color(),
+                                                                )
+                                                                .into_any_element()
+                                                            } else {
+                                                                div()
+                                                                    .w(px(13.0))
+                                                                    .h(px(13.0))
+                                                                    .flex_shrink_0()
+                                                                    .rounded(px(3.0))
+                                                                    .border_1()
+                                                                    .border_color(subtle_color())
+                                                                    .into_any_element()
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .font_weight(if is_sel {
+                                                                        FontWeight::MEDIUM
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    })
+                                                                    .text_color(if is_sel {
+                                                                        text_bright()
+                                                                    } else {
+                                                                        text_color()
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(cname),
+                                                            )
+                                                            .when(is_cur, |el| {
+                                                                el.child(pill(
+                                                                    live_lang.t("当前", "目前", "Current"),
+                                                                    PillTone::Accent,
+                                                                ))
+                                                            })
+                                                            .when(was_ex && !is_cur, |el| {
+                                                                el.child(pill(
+                                                                    live_lang.t("曾排除", "曾排除", "Excluded"),
+                                                                    PillTone::Warn,
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(subtle_color())
+                                                                    .child(cnt.to_string()),
+                                                            )
+                                                            .child(
+                                                                Button::new(("pick-col-q", idx))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(if is_move {
+                                                                        IconName::ArrowRight
+                                                                    } else {
+                                                                        IconName::Plus
+                                                                    })
+                                                                    .on_click(move |_, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let target = vec![name_quick.clone()];
+                                                                        e_quick.update(cx, |this, cx| {
+                                                                            this.picker_selected_collections.clear();
+                                                                            if is_move {
+                                                                                this.move_game_to_collections(
+                                                                                    app_id,
+                                                                                    src_quick.as_deref(),
+                                                                                    &target,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            } else {
+                                                                                this.add_game_to_collections(
+                                                                                    app_id,
+                                                                                    &target,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                        window.close_dialog(cx);
+                                                                    }),
+                                                            ),
+                                                    )
+                                            },
+                                        ))
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(4.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted_color())
+                                        .child(match live_lang {
+                                            UiLang::ZhCn => format!("已选 {} 个分类", selected_cnt),
+                                            UiLang::ZhTw => format!("已選 {} 個分類", selected_cnt),
+                                            UiLang::En => format!("{} selected", selected_cnt),
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Button::new("pick-col-cancel")
+                                                .ghost()
+                                                .small()
+                                                .label(live_lang.t("取消", "取消", "Cancel"))
+                                                .on_click(|_, window, cx| {
+                                                    window.close_dialog(cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("pick-col-ok")
+                                                .primary()
+                                                .small()
+                                                .disabled(selected_cnt == 0)
+                                                .icon(if is_move {
+                                                    IconName::ArrowRight
+                                                } else {
+                                                    IconName::Plus
+                                                })
+                                                .label(if is_move {
+                                                    match live_lang {
+                                                        UiLang::ZhCn => format!("确认移动 ({})", selected_cnt),
+                                                        UiLang::ZhTw => format!("確認移動 ({})", selected_cnt),
+                                                        UiLang::En => format!("Move ({})", selected_cnt),
+                                                    }
+                                                } else {
+                                                    match live_lang {
+                                                        UiLang::ZhCn => format!("确认添加 ({})", selected_cnt),
+                                                        UiLang::ZhTw => format!("確認新增 ({})", selected_cnt),
+                                                        UiLang::En => format!("Add ({})", selected_cnt),
+                                                    }
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    if targets_confirm.is_empty() {
+                                                        return;
+                                                    }
+                                                    let targets = targets_confirm.clone();
+                                                    let m = mode_confirm.clone();
+                                                    e_confirm.update(cx, |this, cx| {
+                                                        this.picker_selected_collections.clear();
+                                                        match m {
+                                                            CollectionPickMode::Add => {
+                                                                this.add_game_to_collections(
+                                                                    app_id, &targets, window, cx,
+                                                                );
+                                                            }
+                                                            CollectionPickMode::Move {
+                                                                source_collection,
+                                                            } => {
+                                                                this.move_game_to_collections(
+                                                                    app_id,
+                                                                    source_collection.as_deref(),
+                                                                    &targets,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    /// Floating Obsidian Right-Click Context Menu for game rows in the Library list.
+    fn render_game_context_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let menu = self.game_context_menu.as_ref()?;
+        let app_id = menu.app_id;
+        let game = self.all_games.iter().find(|g| g.app_id == app_id)?;
+        let lang = self.ui_lang();
+        let display_name = game.display_name_for(&self.config.language);
+        let is_steam_game = !game.is_non_steam && app_id < 0x8000_0000;
+
+        let current_col = self.selected_collection.clone();
+        let in_current_col = current_col
+            .as_ref()
+            .map(|c| game.assigned_categories.iter().any(|x| x == c))
+            .unwrap_or(false);
+
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 256.0f32;
+        let menu_h = if in_current_col { 268.0f32 } else { 236.0f32 };
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let x = raw_x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let y = raw_y.clamp(48.0, (vp_h - menu_h - 8.0).max(48.0));
+
+        let move_label: SharedString = if let Some(src) = &current_col {
+            if in_current_col {
+                match lang {
+                    UiLang::ZhCn => "从当前分类移动到...".into(),
+                    UiLang::ZhTw => "從目前分類移動至...".into(),
+                    UiLang::En => "Move from Current Collection...".into(),
+                }
+            } else {
+                let _ = src;
+                lang.t("移动到现有分类...", "移動至現有分類...", "Move to Existing Collection...")
+                    .into()
+            }
+        } else {
+            lang.t("移动到现有分类...", "移動至現有分類...", "Move to Existing Collection...")
+                .into()
+        };
+
+        let move_source = if in_current_col {
+            current_col.clone()
+        } else {
+            None
+        };
+        let remove_source = current_col.clone();
+
+        let menu_row = |id: &'static str, icon: IconName, label: SharedString, danger: bool| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .items_center()
+                .gap(px(9.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if danger { danger_color() } else { text_color() })
+                .hover(move |s| {
+                    if danger {
+                        s.bg(danger_hover_tint()).text_color(danger_color())
+                    } else {
+                        s.bg(accent_hover_tint()).text_color(text_bright())
+                    }
+                })
+                .child(svg_icon(
+                    icon,
+                    14.0,
+                    if danger { danger_color() } else { muted_color() },
+                ))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+        };
+
+        Some(
+            div()
+                .id("game-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.game_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.game_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("game-ctx-card")
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(menu_w))
+                        .p(px(6.0))
+                        .gap(px(2.0))
+                        .rounded(RADIUS_MD)
+                        .bg(elevated_color())
+                        .border_1()
+                        .border_color(accent_border())
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        // Compact Game Header
+                        .child(
+                            v_flex()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .mb(px(2.0))
+                                .border_b_1()
+                                .border_color(hairline())
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(text_bright())
+                                        .truncate()
+                                        .child(display_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(subtle_color())
+                                        .child(format!("AppID {}", app_id)),
+                                ),
+                        )
+                        // Add to Existing Collection...
+                        .child(
+                            menu_row(
+                                "ctx-add-existing",
+                                IconName::Plus,
+                                lang.t(
+                                    "添加到现有分类...",
+                                    "新增至現有分類...",
+                                    "Add to Existing Collection...",
+                                )
+                                .into(),
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_game_collection_picker_dialog(
+                                    app_id,
+                                    CollectionPickMode::Add,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        )
+                        // Move to Existing Collection...
+                        .child(
+                            menu_row(
+                                "ctx-move-existing",
+                                IconName::ArrowRight,
+                                move_label,
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_game_collection_picker_dialog(
+                                    app_id,
+                                    CollectionPickMode::Move {
+                                        source_collection: move_source.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        )
+                        // Remove from current collection (when viewing a specific collection)
+                        .when(in_current_col, |el| {
+                            let src = remove_source.unwrap_or_default();
+                            el.child(
+                                menu_row(
+                                    "ctx-remove-current",
+                                    IconName::Minus,
+                                    lang.t(
+                                        "从当前分类移除",
+                                        "從目前分類移除",
+                                        "Remove from Current Collection",
+                                    )
+                                    .into(),
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.game_context_menu = None;
+                                    this.remove_game_from_collection(app_id, &src, window, cx);
+                                })),
+                            )
+                        })
+                        .child(div().h(px(1.0)).my(px(3.0)).bg(hairline()))
+                        // Inspect Details
+                        .child(
+                            menu_row(
+                                "ctx-inspect",
+                                IconName::Inspector,
+                                lang.t(
+                                    "查看详情与归类依据",
+                                    "檢視詳情與歸類依據",
+                                    "Inspect Details",
+                                )
+                                .into(),
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.game_context_menu = None;
+                                this.open_game_inspector_sheet(app_id, window, cx);
+                            })),
+                        )
+                        // Copy AppID
+                        .child(
+                            menu_row(
+                                "ctx-copy-appid",
+                                IconName::Copy,
+                                lang.t("复制 AppID", "複製 AppID", "Copy AppID").into(),
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.game_context_menu = None;
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    app_id.to_string(),
+                                ));
+                                window.push_notification(
+                                    Notification::success(match lang {
+                                        UiLang::ZhCn => format!("已复制 AppID {}", app_id),
+                                        UiLang::ZhTw => format!("已複製 AppID {}", app_id),
+                                        UiLang::En => format!("Copied AppID {}", app_id),
+                                    }),
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                        )
+                        // View in Steam
+                        .when(is_steam_game, |el| {
+                            el.child(
+                                menu_row(
+                                    "ctx-open-steam",
+                                    IconName::Play,
+                                    lang.t("在 Steam 查看", "在 Steam 檢視", "View in Steam")
+                                        .into(),
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.game_context_menu = None;
+                                    let _ = open::that(format!(
+                                        "steam://nav/games/details/{}",
+                                        app_id
+                                    ));
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                ),
+        )
     }
 
     /// Docked Slide-Over Game Inspector Drawer mounted inside the main content area
@@ -3823,8 +4883,61 @@ impl SteamFolioApp {
 
         let entity = cx.entity().clone();
         let e_add = entity.clone();
+        let e_batch_add = entity.clone();
+        let e_clear_sel = entity.clone();
         let inp_add = self.inspector_add_input.clone();
         let e_reset = entity.clone();
+
+        // Compute available existing collections (excluding ones already assigned to this game)
+        let app_key = app_id.to_string();
+        let assigned_set: HashSet<&str> = live_game
+            .assigned_categories
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        let excluded_set: HashSet<&str> = self
+            .config
+            .manual_exclude
+            .get(&app_key)
+            .map(|v| v.iter().map(|s| s.as_str()).collect())
+            .unwrap_or_default();
+        let existing_query = self
+            .inspector_existing_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let total_unassigned_existing = self
+            .all_collections
+            .iter()
+            .filter(|c| !assigned_set.contains(c.name.as_str()))
+            .count();
+        let available_existing: Vec<(String, usize, bool, bool)> = self
+            .all_collections
+            .iter()
+            .filter(|c| !assigned_set.contains(c.name.as_str()))
+            .filter(|c| {
+                existing_query.is_empty()
+                    || c.name.to_lowercase().contains(&existing_query)
+                    || c.dimension.to_lowercase().contains(&existing_query)
+            })
+            .map(|c| {
+                let is_sel = self.inspector_selected_existing.contains(&c.name);
+                let was_ex = excluded_set.contains(c.name.as_str());
+                (c.name.clone(), c.app_ids.len(), is_sel, was_ex)
+            })
+            .collect();
+        let selected_existing_valid: Vec<String> = self
+            .all_collections
+            .iter()
+            .filter(|c| {
+                !assigned_set.contains(c.name.as_str())
+                    && self.inspector_selected_existing.contains(&c.name)
+            })
+            .map(|c| c.name.clone())
+            .collect();
+        let selected_existing_count = selected_existing_valid.len();
+        let has_any_collections = !self.all_collections.is_empty();
 
         Some(
             h_flex()
@@ -4096,9 +5209,15 @@ impl SteamFolioApp {
                                                                                 if let Some(ad) = ma.get_mut(&key) {
                                                                                     ad.retain(|x| x != &cat_c);
                                                                                 }
+                                                                                this.inspector_selected_existing.remove(&cat_c);
+                                                                                let msg = match live_lang {
+                                                                                    UiLang::ZhCn => format!("已从该游戏排除「{}」", cat_c),
+                                                                                    UiLang::ZhTw => format!("已從該遊戲排除「{}」", cat_c),
+                                                                                    UiLang::En => format!("Excluded from \"{}\"", cat_c),
+                                                                                };
                                                                                 this.apply_config_patch(
                                                                                     json!({"manual_add": ma, "manual_exclude": me}),
-                                                                                    Some(&format!("已从该游戏排除「{}」", cat_c)),
+                                                                                    Some(&msg),
                                                                                     window,
                                                                                     cx,
                                                                                 );
@@ -4109,7 +5228,298 @@ impl SteamFolioApp {
                                                 ),
                                         ),
                                 )
-                                // Manual Pin Input
+                                // Add to Existing Collections (Multi-Select + Quick 1-Click Add)
+                                .child(
+                                    v_flex()
+                                        .gap(px(6.0))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(text_bright())
+                                                                .child(live_lang.t(
+                                                                    "添加到现有分类",
+                                                                    "新增至現有分類",
+                                                                    "Add to Existing Collections",
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(subtle_color())
+                                                                .child(match live_lang {
+                                                                    UiLang::ZhCn => format!("可选 {} 项", total_unassigned_existing),
+                                                                    UiLang::ZhTw => format!("可選 {} 項", total_unassigned_existing),
+                                                                    UiLang::En => format!("{} available", total_unassigned_existing),
+                                                                }),
+                                                        ),
+                                                )
+                                                .when(selected_existing_count > 0, |el| {
+                                                    let batch_targets = selected_existing_valid.clone();
+                                                    el.child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(
+                                                                Button::new("ins-ex-clear")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label(live_lang.t("清空", "清除", "Clear"))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        e_clear_sel.update(cx, |this, cx| {
+                                                                            this.inspector_selected_existing.clear();
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                Button::new("ins-ex-batch-add")
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .icon(IconName::Plus)
+                                                                    .label(match live_lang {
+                                                                        UiLang::ZhCn => format!("加入所选 ({})", selected_existing_count),
+                                                                        UiLang::ZhTw => format!("加入所選 ({})", selected_existing_count),
+                                                                        UiLang::En => format!("Add Selected ({})", selected_existing_count),
+                                                                    })
+                                                                    .on_click(move |_, window, cx| {
+                                                                        let targets = batch_targets.clone();
+                                                                        e_batch_add.update(cx, |this, cx| {
+                                                                            let key = app_id.to_string();
+                                                                            let mut ma = this.config.manual_add.clone();
+                                                                            let mut me = this.config.manual_exclude.clone();
+                                                                            let add_list = ma.entry(key.clone()).or_default();
+                                                                            let mut added_n = 0usize;
+                                                                            for cname in &targets {
+                                                                                if !add_list.contains(cname) {
+                                                                                    add_list.push(cname.clone());
+                                                                                }
+                                                                                if let Some(ex) = me.get_mut(&key) {
+                                                                                    ex.retain(|x| x != cname);
+                                                                                }
+                                                                                added_n += 1;
+                                                                            }
+                                                                            this.inspector_selected_existing.clear();
+                                                                            let msg = match live_lang {
+                                                                                UiLang::ZhCn => format!("已添加到 {} 个现有分类", added_n),
+                                                                                UiLang::ZhTw => format!("已新增至 {} 個現有分類", added_n),
+                                                                                UiLang::En => format!("Added to {} existing collection(s)", added_n),
+                                                                            };
+                                                                            this.apply_config_patch(
+                                                                                json!({"manual_add": ma, "manual_exclude": me}),
+                                                                                Some(&msg),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            Input::new(&self.inspector_existing_search_input)
+                                                .small()
+                                                .cleanable(true),
+                                        )
+                                        .child(
+                                            recessed_well()
+                                                .p(px(6.0))
+                                                .max_h(px(184.0))
+                                                .overflow_y_scrollbar()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .child(if available_existing.is_empty() {
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(12.0))
+                                                        .text_xs()
+                                                        .text_color(subtle_color())
+                                                        .child(if !has_any_collections {
+                                                            live_lang.t(
+                                                                "暂无现有分类，请先执行扫描",
+                                                                "暫無現有分類，請先執行掃描",
+                                                                "No collections yet — run a scan first",
+                                                            )
+                                                        } else if total_unassigned_existing == 0 {
+                                                            live_lang.t(
+                                                                "该游戏已包含在全部现有分类中",
+                                                                "該遊戲已包含在全部現有分類中",
+                                                                "Already assigned to all existing collections",
+                                                            )
+                                                        } else {
+                                                            live_lang.t(
+                                                                "没有匹配的现有分类",
+                                                                "沒有符合的現有分類",
+                                                                "No matching existing collections",
+                                                            )
+                                                        })
+                                                        .into_any_element()
+                                                } else {
+                                                    v_flex()
+                                                        .gap(px(3.0))
+                                                        .children(
+                                                            available_existing.into_iter().enumerate().map(
+                                                                |(idx, (cname, cnt, is_sel, was_ex))| {
+                                                                    let e_tog = entity.clone();
+                                                                    let e_qadd = entity.clone();
+                                                                    let name_tog = cname.clone();
+                                                                    let name_qadd = cname.clone();
+                                                                    h_flex()
+                                                                        .id(("ins-ex-col", idx))
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap(px(6.0))
+                                                                        .px(px(8.0))
+                                                                        .py(px(5.0))
+                                                                        .rounded(RADIUS_SM)
+                                                                        .cursor_pointer()
+                                                                        .border_1()
+                                                                        .border_color(if is_sel {
+                                                                            accent_border()
+                                                                        } else {
+                                                                            rgba(0x00000000).into()
+                                                                        })
+                                                                        .bg(if is_sel {
+                                                                            accent_tint()
+                                                                        } else {
+                                                                            rgba(0x070b1378).into()
+                                                                        })
+                                                                        .hover(|s| {
+                                                                            s.bg(if is_sel {
+                                                                                accent_tint()
+                                                                            } else {
+                                                                                rgba(0x162238a8).into()
+                                                                            })
+                                                                        })
+                                                                        .on_click(move |_, _, cx| {
+                                                                            e_tog.update(cx, |this, cx| {
+                                                                                if !this
+                                                                                    .inspector_selected_existing
+                                                                                    .remove(&name_tog)
+                                                                                {
+                                                                                    this.inspector_selected_existing
+                                                                                        .insert(name_tog.clone());
+                                                                                }
+                                                                                cx.notify();
+                                                                            });
+                                                                        })
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .items_center()
+                                                                                .gap(px(7.0))
+                                                                                .child(if is_sel {
+                                                                                    svg_icon(
+                                                                                        IconName::CircleCheck,
+                                                                                        14.0,
+                                                                                        accent_color(),
+                                                                                    )
+                                                                                    .into_any_element()
+                                                                                } else {
+                                                                                    div()
+                                                                                        .w(px(13.0))
+                                                                                        .h(px(13.0))
+                                                                                        .flex_shrink_0()
+                                                                                        .rounded(px(3.0))
+                                                                                        .border_1()
+                                                                                        .border_color(subtle_color())
+                                                                                        .into_any_element()
+                                                                                })
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_1()
+                                                                                        .min_w_0()
+                                                                                        .text_xs()
+                                                                                        .font_weight(if is_sel {
+                                                                                            FontWeight::MEDIUM
+                                                                                        } else {
+                                                                                            FontWeight::NORMAL
+                                                                                        })
+                                                                                        .text_color(if is_sel {
+                                                                                            text_bright()
+                                                                                        } else {
+                                                                                            text_color()
+                                                                                        })
+                                                                                        .truncate()
+                                                                                        .child(cname),
+                                                                                )
+                                                                                .when(was_ex, |el| {
+                                                                                    el.child(pill(
+                                                                                        live_lang.t(
+                                                                                            "曾排除",
+                                                                                            "曾排除",
+                                                                                            "Excluded",
+                                                                                        ),
+                                                                                        PillTone::Warn,
+                                                                                    ))
+                                                                                }),
+                                                                        )
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .flex_shrink_0()
+                                                                                .items_center()
+                                                                                .gap(px(4.0))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_xs()
+                                                                                        .text_color(subtle_color())
+                                                                                        .child(cnt.to_string()),
+                                                                                )
+                                                                                .child(
+                                                                                    Button::new(("ins-qadd", idx))
+                                                                                        .ghost()
+                                                                                        .xsmall()
+                                                                                        .icon(IconName::Plus)
+                                                                                        .on_click(move |_, window, cx| {
+                                                                                            cx.stop_propagation();
+                                                                                            let target = name_qadd.clone();
+                                                                                            e_qadd.update(cx, |this, cx| {
+                                                                                                let key = app_id.to_string();
+                                                                                                let mut ma = this.config.manual_add.clone();
+                                                                                                let mut me = this.config.manual_exclude.clone();
+                                                                                                let add_list = ma.entry(key.clone()).or_default();
+                                                                                                if !add_list.contains(&target) {
+                                                                                                    add_list.push(target.clone());
+                                                                                                }
+                                                                                                if let Some(ex) = me.get_mut(&key) {
+                                                                                                    ex.retain(|x| x != &target);
+                                                                                                }
+                                                                                                this.inspector_selected_existing.remove(&target);
+                                                                                                let msg = match live_lang {
+                                                                                                    UiLang::ZhCn => format!("已添加到「{}」", target),
+                                                                                                    UiLang::ZhTw => format!("已新增至「{}」", target),
+                                                                                                    UiLang::En => format!("Added to \"{}\"", target),
+                                                                                                };
+                                                                                                this.apply_config_patch(
+                                                                                                    json!({"manual_add": ma, "manual_exclude": me}),
+                                                                                                    Some(&msg),
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            });
+                                                                                        }),
+                                                                                ),
+                                                                        )
+                                                                },
+                                                            ),
+                                                        )
+                                                        .into_any_element()
+                                                }),
+                                        ),
+                                )
+                                // Manual Pin Input (Create New Custom Category)
                                 .child(
                                     v_flex()
                                         .gap(px(6.0))
@@ -4118,7 +5528,11 @@ impl SteamFolioApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(text_bright())
-                                                .child(live_lang.t("手动追加置顶分类", "手動追加置頂分類", "Pin Custom Category")),
+                                                .child(live_lang.t(
+                                                    "新建自定义置顶分类",
+                                                    "新建自訂置頂分類",
+                                                    "New Custom Pinned Category",
+                                                )),
                                         )
                                         .child(
                                             h_flex()
@@ -4147,9 +5561,14 @@ impl SteamFolioApp {
                                                                 if let Some(ex) = me.get_mut(&key) {
                                                                     ex.retain(|x| x != &cat);
                                                                 }
+                                                                let msg = match live_lang {
+                                                                    UiLang::ZhCn => format!("已追加「{}」", cat),
+                                                                    UiLang::ZhTw => format!("已追加「{}」", cat),
+                                                                    UiLang::En => format!("Added \"{}\"", cat),
+                                                                };
                                                                 this.apply_config_patch(
                                                                     json!({"manual_add": ma, "manual_exclude": me}),
-                                                                    Some(&format!("已追加「{}」", cat)),
+                                                                    Some(&msg),
                                                                     window,
                                                                     cx,
                                                                 );
@@ -4217,6 +5636,7 @@ impl SteamFolioApp {
                                                     let mut me = this.config.manual_exclude.clone();
                                                     ma.remove(&key);
                                                     me.remove(&key);
+                                                    this.inspector_selected_existing.clear();
                                                     this.apply_config_patch(
                                                         json!({"manual_add": ma, "manual_exclude": me}),
                                                         Some(live_lang.t(
@@ -5747,7 +7167,10 @@ impl Render for SteamFolioApp {
                 this.reload_from_disk(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CancelAction, _, cx| {
-                if this.inspected_app_id.is_some() {
+                if this.game_context_menu.is_some() {
+                    this.game_context_menu = None;
+                    cx.notify();
+                } else if this.inspected_app_id.is_some() {
                     this.inspected_app_id = None;
                     cx.notify();
                 } else if this.merge_mode {
@@ -5756,6 +7179,7 @@ impl Render for SteamFolioApp {
                     cx.notify();
                 }
             }))
+            .relative()
             .size_full()
             .bg(canvas_bg())
             .text_color(text_color())
@@ -5772,6 +7196,7 @@ impl Render for SteamFolioApp {
                     .children(self.render_inspector_drawer(cx)),
             )
             .child(self.render_statusbar(cx))
+            .children(self.render_game_context_menu(window, cx))
     }
 }
 
