@@ -404,29 +404,187 @@ impl SteamCateService {
             .unwrap_or(0)
             > 0;
 
-        // Post-enrichment Family Sharing accuracy pass (runs AFTER `is_free` & `app_type` are populated!):
-        // Never misclassify uninstalled historical free-weekend/demo/F2P entries as Family Shared.
+        // Persist Web API owned AppIDs per account so subsequent Fast Offline Scans can still
+        // accurately distinguish personally owned games vs. Steam Family shared licenses in `packageinfo.vdf`.
+        let owned_kv_key = format!("owned_app_ids_{}", account.steam_id64);
+        let has_ownership_truth = if web_api_used {
+            let owned_list: Vec<u64> = games
+                .values()
+                .filter(|r| r.is_owned)
+                .map(|r| r.app_id)
+                .collect();
+            if !owned_list.is_empty() {
+                if let Ok(raw) = serde_json::to_string(&owned_list) {
+                    let _ = self.cache.set_kv_raw(&owned_kv_key, &raw);
+                }
+            }
+            true
+        } else if let Some(raw) = self.cache.get_kv_raw(&owned_kv_key) {
+            if let Ok(cached_owned) = serde_json::from_str::<Vec<u64>>(&raw) {
+                let owned_set: HashSet<u64> = cached_owned.into_iter().collect();
+                if !owned_set.is_empty() {
+                    for (&aid, rec) in games.iter_mut() {
+                        if owned_set.contains(&aid) {
+                            rec.is_owned = true;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Co-ownership promotion for multi-app paid packages (e.g. YOU DON'T KNOW JACK Classic Pack):
+        // Valve's `GetOwnedGames` omits unplayed games lacking `common.community_hub_visible == 1`
+        // (such as #260080). If another sibling inside the SAME paid permanent package is confirmed
+        // `is_owned`, promote the hubless sibling to `is_owned = true`.
+        if has_ownership_truth {
+            if let Some(groups) = local_diag
+                .get("paid_package_groups")
+                .and_then(|v| v.as_array())
+            {
+                let mut promote_ids: Vec<u64> = Vec::new();
+                for grp in groups {
+                    let Some(arr) = grp.as_array() else {
+                        continue;
+                    };
+                    let ids: Vec<u64> = arr.iter().filter_map(|v| v.as_u64()).collect();
+                    let any_owned = ids
+                        .iter()
+                        .any(|aid| games.get(aid).map(|r| r.is_owned).unwrap_or(false));
+                    if any_owned {
+                        for &aid in &ids {
+                            if let Some(rec) = games.get(&aid) {
+                                if !rec.is_owned && !rec.has_community_hub {
+                                    promote_ids.push(aid);
+                                }
+                            }
+                        }
+                    }
+                }
+                for aid in promote_ids {
+                    if let Some(rec) = games.get_mut(&aid) {
+                        rec.is_owned = true;
+                    }
+                }
+            }
+        }
+
+        // Collect any master subscription AppIDs (e.g. EA Play `1289670`) detected either directly in
+        // `packageinfo.vdf` OR via unowned `exfgls == 1` subscription titles (which Steam Families can
+        // never share, proving the subscription existed locally even if its parent sub was purged).
+        let mut detected_master_sub_apps: HashSet<u64> = local_diag
+            .get("detected_master_sub_apps")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+            .unwrap_or_default();
+        if has_ownership_truth {
+            for rec in games.values() {
+                if !rec.is_owned && rec.exclude_from_family_sharing {
+                    if let Some(ms) = rec.master_sub_app_id {
+                        detected_master_sub_apps.insert(ms);
+                    }
+                }
+            }
+        }
+
+        // Post-enrichment Family Sharing accuracy pass (runs AFTER `is_free`, `app_type`, `is_delisted`,
+        // `exfgls`, `master_sub_app_id`, `has_community_hub`, and `packageinfo.vdf` billing/license types):
+        // 1. Non-games (Tools, Dedicated Servers, Editors, Modkits, Demos, Soundtracks), free items,
+        //    owned games, and `common.exfgls == 1` games CANNOT be Steam Families shared games.
+        // 2. Games belonging to a detected Master Subscription (e.g. expired EA Play vault `1289670`,
+        //    including shut-down/retired EA titles whose `mastersubs_granting_app` was removed on shutdown
+        //    like Rocket Arena #1233550) that are NOT owned are subscription remnants, NOT Family Shared.
+        // 3. Games that ONLY came from FreeOnDemand / NoCost / AutoGrant / FreePromotion / `exfgls`
+        //    packages (`has_paid_package == false`) are NOT Family Shared.
+        // 4. Installed games with `appmanifest.LastOwner != current steam_id64` are explicitly confirmed shared.
+        // 5. Uninstalled Steam Families games hold an active PAID permanent license (`has_paid_package == true`),
+        //    have `has_community_hub == true` (so GetOwnedGames would have returned them if owned),
+        //    are eligible (`!exclude_from_family_sharing && !is_free && !is_delisted && !is_hidden && real game`),
+        //    and are absent from the current account's authoritative Web API owned set.
+        let has_ea_play_detected = detected_master_sub_apps.contains(&1289670);
+        let matches_detected_master_sub = |rec: &GameRecord| -> bool {
+            if !has_ownership_truth || rec.is_owned {
+                return false;
+            }
+            if rec
+                .master_sub_app_id
+                .map(|ms| detected_master_sub_apps.contains(&ms))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            // Shut-down EA Play titles (e.g. Rocket Arena #1233550) have `mastersubs_granting_app`
+            // stripped upon retirement, leaving `app_retired_publisher_request=1` + EA publisher.
+            if has_ea_play_detected && rec.is_retired_by_publisher {
+                let is_ea = rec
+                    .publishers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case("Electronic Arts"))
+                    || rec.steam_franchises.iter().any(|f| {
+                        f.eq_ignore_ascii_case("EA Originals") || f.eq_ignore_ascii_case("EA Play")
+                    });
+                if is_ea {
+                    return true;
+                }
+            }
+            false
+        };
+        let is_unowned_master_sub_remnant = |rec: &GameRecord| -> bool {
+            matches_detected_master_sub(rec) && !rec.is_installed && !rec.is_hidden
+        };
+
         for rec in games.values_mut() {
-            if rec.is_non_steam || rec.is_free || rec.app_type != "game" || rec.is_owned {
+            if rec.is_non_steam
+                || rec.is_free
+                || rec.app_type != "game"
+                || rec.is_owned
+                || rec.exclude_from_family_sharing
+                || crate::categorizer::detect_non_game_kind(rec).is_some()
+            {
                 rec.is_family_shared = false;
                 continue;
             }
-            if !rec.is_installed {
-                rec.is_family_shared = false;
-                continue;
-            }
-            if web_api_used && !rec.sources.iter().any(|s| s == "packageinfo.vdf") {
+            let confirmed_last_owner = rec.is_installed
+                && !rec.last_owner.is_empty()
+                && !account.steam_id64.is_empty()
+                && rec.last_owner != account.steam_id64;
+            if confirmed_last_owner {
                 rec.is_family_shared = true;
+                continue;
+            }
+            if matches_detected_master_sub(rec) {
+                rec.is_family_shared = false;
+                continue;
+            }
+            if has_ownership_truth
+                && rec.has_paid_package
+                && rec.has_community_hub
+                && !rec.is_delisted
+                && !rec.is_hidden
+            {
+                rec.is_family_shared = true;
+            } else {
+                rec.is_family_shared = false;
             }
         }
 
         // Option A (enabled by default via `exclude_unowned_history`): prune unowned historical
-        // localconfig-only entries (expired free weekends, removed demos, refunded titles) when
-        // authoritative ownership/license sources (`steam_web_api` or `packageinfo.vdf`) are available.
+        // localconfig-only entries (expired free weekends, removed demos, refunded titles, and
+        // expired EA Play / Master Subscription vault leftovers) when authoritative ownership/license
+        // sources (`steam_web_api` or `packageinfo.vdf`) are available.
         let mut unowned_history_filtered = 0usize;
-        if cfg.exclude_unowned_history && (web_api_used || has_pkg_licenses) {
+        if cfg.exclude_unowned_history && (has_ownership_truth || has_pkg_licenses) {
             let before_hist = games.len();
             games.retain(|_, rec| {
+                if is_unowned_master_sub_remnant(rec) {
+                    return false;
+                }
                 rec.is_owned
                     || rec.is_installed
                     || rec.is_non_steam

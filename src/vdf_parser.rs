@@ -838,9 +838,58 @@ pub fn parse_appinfo_from_steam_dir(
     parse_appinfo_vdf(&mono_path, target_app_ids)
 }
 
+/// Metadata for a single package entry in Steam's `appcache/packageinfo.vdf`.
+#[derive(Debug, Clone)]
+pub struct PackageEntryInfo {
+    pub app_ids: Vec<u64>,
+    pub billing_type: i64,
+    pub license_type: i64,
+    pub status: i64,
+    pub expiry_time: i64,
+    pub is_free_weekend: bool,
+    pub is_free_promotion: bool,
+    pub is_beta: bool,
+    pub is_master_subscription: bool,
+    pub is_timed_trial: bool,
+    pub is_exfgls: bool,
+    pub master_sub_app_id: Option<u64>,
+}
+
+impl PackageEntryInfo {
+    /// True for expired trials/free weekends, open betas, rentals, guest passes, commercial/cafe,
+    /// limited-use licenses, or master/recurring subscriptions (e.g. EA Play `1289670`).
+    pub fn is_temporary_or_subscription(&self, now_ts: i64) -> bool {
+        (self.expiry_time > 0 && self.expiry_time < now_ts)
+            || self.is_free_weekend
+            || self.is_beta
+            || self.is_master_subscription
+            || self.is_timed_trial
+            || self.status == 3
+            || matches!(self.billing_type, 2 | 4 | 9 | 13 | 14 | 15)
+            || self.billing_type >= 16
+            || matches!(self.license_type, 2 | 3 | 4 | 5 | 6 | 7)
+    }
+
+    /// True for zero-cost, free-on-demand, auto-granted, or free-to-keep promotional packages
+    /// (which Steam Families never shares, and `GetOwnedGames` often omits when unplayed).
+    pub fn is_free_or_promo(&self) -> bool {
+        matches!(self.billing_type, 0 | 7 | 12 | 15) || self.is_free_promotion
+    }
+
+    /// True strictly for active, permanent, family-shareable paid packages
+    /// (`SinglePurchase` license with `BillOnceOnly`, CD Key, Gift, Store/CDKey, etc., without `exfgls`).
+    pub fn is_paid_permanent(&self, now_ts: i64) -> bool {
+        !self.is_temporary_or_subscription(now_ts)
+            && !self.is_free_or_promo()
+            && !self.is_exfgls
+            && self.license_type == 1
+            && matches!(self.billing_type, 1 | 3 | 5 | 6 | 8 | 10 | 11)
+    }
+}
+
 /// Parse Steam `appcache/packageinfo.vdf` (supports v27 `0x06565527` and v28 `0x06565528`).
-/// Returns a map of `package_id -> list of app_ids` (skipping package_id 0 global free bucket).
-pub fn parse_packageinfo_vdf(path: &Path) -> Result<BTreeMap<u32, Vec<u64>>> {
+/// Returns a map of `package_id -> PackageEntryInfo` (skipping package_id 0 global free bucket).
+pub fn parse_packageinfo_vdf_detailed(path: &Path) -> Result<BTreeMap<u32, PackageEntryInfo>> {
     let mut packages = BTreeMap::new();
     if !path.exists() {
         return Ok(packages);
@@ -862,6 +911,11 @@ pub fn parse_packageinfo_vdf(path: &Path) -> Result<BTreeMap<u32, Vec<u64>>> {
     let mut pos = 8usize; // magic(4) + universe(4)
     // Per entry header after package_id(4): sha1(20) + change_number(4) + [v28: pics_token(8)]
     let meta_len = if version >= 28 { 32usize } else { 24usize };
+
+    let flag_is_true = |root: &VdfValue, path: &[&str]| -> bool {
+        ci_get_i64(root, path).map(|v| v != 0).unwrap_or(false)
+            || matches!(ci_get_str(root, path).trim().to_lowercase().as_str(), "1" | "true")
+    };
 
     while pos + 4 <= n {
         let pkg_id = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
@@ -899,10 +953,96 @@ pub fn parse_packageinfo_vdf(path: &Path) -> Result<BTreeMap<u32, Vec<u64>>> {
                 }
             }
             if !app_ids.is_empty() {
-                packages.insert(pkg_id, app_ids);
+                let billing_type = ci_get_i64(pkg_obj, &["billingtype"]).unwrap_or(1);
+                let license_type = ci_get_i64(pkg_obj, &["licensetype"]).unwrap_or(1);
+                let status = ci_get_i64(pkg_obj, &["status"]).unwrap_or(0);
+                let expiry_time = ci_get_i64(pkg_obj, &["extended", "expirytime"]).unwrap_or(0);
+                let is_free_weekend = flag_is_true(pkg_obj, &["extended", "freeweekend"]);
+                let is_free_promotion = flag_is_true(pkg_obj, &["extended", "freepromotion"]);
+                let is_beta = flag_is_true(pkg_obj, &["extended", "beta"]);
+                let is_exfgls = flag_is_true(pkg_obj, &["extended", "exfgls"]);
+
+                let mut is_master_subscription =
+                    app_ids.contains(&1289670) || matches!(pkg_id, 540237 | 474129);
+                let mut is_timed_trial = false;
+                let mut master_sub_app_id = if is_master_subscription {
+                    Some(1289670)
+                } else {
+                    None
+                };
+
+                let mut inspect_sub_fields = |obj: &BTreeMap<String, VdfValue>| {
+                    for (k, v) in obj {
+                        let kl = k.to_lowercase();
+                        let val_u64 = v.as_u64().filter(|&n| n > 0);
+                        let nonzero = val_u64.is_some()
+                            || v.as_i64().map(|n| n != 0).unwrap_or(false)
+                            || v.as_str()
+                                .map(|s| {
+                                    let t = s.trim().to_lowercase();
+                                    !t.is_empty() && t != "0" && t != "false"
+                                })
+                                .unwrap_or(false);
+                        if !nonzero {
+                            continue;
+                        }
+                        if kl.contains("mastersub") || kl.contains("master_sub") {
+                            is_master_subscription = true;
+                            if let Some(ms) = val_u64.filter(|&n| n > 1) {
+                                if master_sub_app_id.is_none() || kl.contains("appid") {
+                                    master_sub_app_id = Some(ms);
+                                }
+                            }
+                        } else if kl == "is_recurring_subscription"
+                            || kl == "subscription"
+                            || kl == "guestpass"
+                            || kl == "isguestpass"
+                        {
+                            is_master_subscription = true;
+                        } else if kl.contains("timedtrial") || kl == "trial" || kl == "istrial" {
+                            is_timed_trial = true;
+                        } else if kl == "mustownapptopurchase" && val_u64 == Some(1289670) {
+                            is_master_subscription = true;
+                            master_sub_app_id = Some(1289670);
+                        }
+                    }
+                };
+                if let Some(root_obj) = pkg_obj.as_obj() {
+                    inspect_sub_fields(root_obj);
+                }
+                if let Some(ext_obj) = ci_get(pkg_obj, &["extended"]).and_then(|v| v.as_obj()) {
+                    inspect_sub_fields(ext_obj);
+                }
+
+                packages.insert(
+                    pkg_id,
+                    PackageEntryInfo {
+                        app_ids,
+                        billing_type,
+                        license_type,
+                        status,
+                        expiry_time,
+                        is_free_weekend,
+                        is_free_promotion,
+                        is_beta,
+                        is_master_subscription,
+                        is_timed_trial,
+                        is_exfgls,
+                        master_sub_app_id,
+                    },
+                );
             }
         }
     }
 
     Ok(packages)
+}
+
+/// Parse Steam `appcache/packageinfo.vdf` (supports v27 `0x06565527` and v28 `0x06565528`).
+/// Returns a map of `package_id -> list of app_ids` (skipping package_id 0 global free bucket).
+pub fn parse_packageinfo_vdf(path: &Path) -> Result<BTreeMap<u32, Vec<u64>>> {
+    Ok(parse_packageinfo_vdf_detailed(path)?
+        .into_iter()
+        .map(|(k, v)| (k, v.app_ids))
+        .collect())
 }

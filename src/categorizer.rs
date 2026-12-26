@@ -972,7 +972,7 @@ pub fn detect_non_game_kind(rec: &GameRecord) -> Option<&'static str> {
         Regex::new(r"(?i)\b(soundtrack|original\s*score|ost|artbook|art\s*book|digital\s*art)\b|原声带|原声集|美术集").unwrap()
     });
     let server_re = SERVER_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(dedicated\s*server|server\s*tool|modding\s*tool|editor|sdk)\b").unwrap()
+        Regex::new(r"(?i)\b(dedicated\s*server|server\s*tool|modding\s*tool|modkit|development\s+kit|dev\s*kit|editor|sdk)\b|\btools$").unwrap()
     });
 
     let name_all = format!("{} {}", rec.name, rec.localized_name);
@@ -991,7 +991,8 @@ pub fn detect_non_game_kind(rec: &GameRecord) -> Option<&'static str> {
     }
     if matches!(rec.app_type.as_str(), "tool" | "application")
         || rec.ai_is_utility
-        || server_re.is_match(&name_all)
+        || server_re.is_match(rec.name.trim())
+        || server_re.is_match(rec.localized_name.trim())
     {
         return Some("tool_software");
     }

@@ -724,6 +724,7 @@ pub struct TaskProgress {
 pub struct LibraryStats {
     pub total: usize,
     pub visible_games: usize,
+    pub family_shared: usize,
     pub hidden: usize,
     pub soundtracks: usize,
     pub software_tools: usize,
@@ -2423,6 +2424,7 @@ impl SteamFolioApp {
                 .iter()
                 .filter(|g| g.app_type == "game" && !g.is_hidden && !g.is_non_steam)
                 .count(),
+            family_shared: games.iter().filter(|g| g.is_family_shared).count(),
             hidden: games.iter().filter(|g| g.is_hidden).count(),
             soundtracks: games.iter().filter(|g| g.app_type == "music").count(),
             software_tools: games

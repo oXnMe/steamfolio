@@ -2021,7 +2021,15 @@ pub fn apply_store_browse_item(rec: &mut GameRecord, item: &Value) {
             _ => "",
         };
         if !mapped.is_empty() {
-            rec.app_type = mapped.to_string();
+            // Valve's IStoreBrowseService returns `type: 0` (generic EStoreItemType_App)
+            // for Tools, Dedicated Servers, Editors, and Modkits as well as Games.
+            // Never downgrade an already-specific non-game `app_type` (e.g. "tool" from appinfo.vdf)
+            // back to "game"!
+            let is_specific_non_game = !rec.app_type.is_empty()
+                && !matches!(rec.app_type.as_str(), "game" | "unknown");
+            if !(mapped == "game" && is_specific_non_game) {
+                rec.app_type = mapped.to_string();
+            }
         }
     }
 
@@ -2293,7 +2301,11 @@ pub fn apply_store_payload(rec: &mut GameRecord, data: &Value) {
     if let Some(stype) = obj.get("type").and_then(|v| v.as_str()) {
         let s = stype.trim().to_lowercase();
         if !s.is_empty() {
-            rec.app_type = s;
+            let is_specific_non_game = !rec.app_type.is_empty()
+                && !matches!(rec.app_type.as_str(), "game" | "unknown");
+            if !(s == "game" && is_specific_non_game) {
+                rec.app_type = s;
+            }
         }
     }
 
@@ -2511,12 +2523,61 @@ pub fn apply_steamcmd_payload(
         }
     }
 
-    if rec.app_type == "unknown" || rec.app_type.is_empty() {
-        if let Some(t) = common.get("type").and_then(|v| v.as_str()) {
-            let low = t.trim().to_lowercase();
-            if !low.is_empty() {
-                rec.app_type = low;
-            }
+    if let Some(t) = common.get("type").and_then(|v| v.as_str()) {
+        let low = t.trim().to_lowercase();
+        if !low.is_empty()
+            && (rec.app_type == "unknown"
+                || rec.app_type.is_empty()
+                || (rec.app_type == "game" && low != "game"))
+        {
+            rec.app_type = low;
+        }
+    }
+
+    if common.get("exfgls").and_then(|v| v.as_i64()).map(|n| n != 0).unwrap_or(false)
+        || common.get("exfgls").and_then(|v| v.as_str()).map(|s| s.trim() == "1").unwrap_or(false)
+    {
+        rec.exclude_from_family_sharing = true;
+    }
+
+    rec.has_community_hub = common
+        .get("community_hub_visible")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+        .map(|n| n != 0)
+        .unwrap_or(false);
+
+    if common
+        .get("app_retired_publisher_request")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+        .map(|n| n != 0)
+        .unwrap_or(false)
+    {
+        rec.is_retired_by_publisher = true;
+    }
+
+    if let Some(ms_val) = common.get("mastersubs_granting_app") {
+        let parsed_ms = ms_val
+            .as_u64()
+            .filter(|&n| n > 1)
+            .or_else(|| {
+                ms_val.as_str().and_then(|s| {
+                    s.split(|c: char| !c.is_ascii_digit())
+                        .filter_map(|p| p.parse::<u64>().ok())
+                        .find(|&n| n > 1)
+                })
+            })
+            .or_else(|| {
+                ms_val.as_object().and_then(|m| {
+                    m.values()
+                        .filter_map(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        })
+                        .find(|&n| n > 1)
+                })
+            });
+        if let Some(ms) = parsed_ms {
+            rec.master_sub_app_id = Some(ms);
         }
     }
 

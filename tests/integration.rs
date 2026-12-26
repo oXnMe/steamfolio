@@ -279,6 +279,7 @@ fn create_mock_steam_dir(root: &Path) -> (String, u64) {
                         ("name", MockVal::Str("The Witcher 3: Wild Hunt")),
                         ("name_localized", MockVal::Obj(vec![("schinese", MockVal::Str("巫师 3：狂猎"))])),
                         ("type", MockVal::Str("Game")),
+                        ("community_hub_visible", MockVal::Str("1")),
                         ("oslist", MockVal::Str("windows")),
                         (
                             "supported_languages",
@@ -2233,7 +2234,8 @@ async fn test_exclude_unowned_history_and_family_share_accuracy() {
     let data_dir = tmp.path().join("data");
     let (sid64, acc_id) = create_mock_steam_dir(&steam_root);
 
-    // Add a v28 packageinfo.vdf licensing ONLY AppID 1145360 (Hades), NOT 555000 (which is only in localconfig with playtime)
+    // Add a v28 packageinfo.vdf licensing AppID 1145360 (owned Hades) AND AppID 292030 (uninstalled Steam Family shared Witcher 3),
+    // NOT 223670 (which is only in localconfig with playtime)
     let appcache = steam_root.join("appcache");
     fs::create_dir_all(&appcache).unwrap();
     let mut pkg_blob = Vec::new();
@@ -2246,12 +2248,23 @@ async fn test_exclude_unowned_history_and_family_share_accuracy() {
     pkg_blob.extend_from_slice(&encode_bvdf(
         &[(
             "42",
-            MockVal::Obj(vec![("appids", MockVal::Obj(vec![("0", MockVal::Int(1145360))]))]),
+            MockVal::Obj(vec![(
+                "appids",
+                MockVal::Obj(vec![("0", MockVal::Int(1145360)), ("1", MockVal::Int(292030))]),
+            )]),
         )],
         None,
     ));
     pkg_blob.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     fs::write(appcache.join("packageinfo.vdf"), pkg_blob).unwrap();
+
+    // Seed cached Web API ownership for this account: owns ONLY 1145360 (NOT 292030!)
+    // so 292030 is an uninstalled Steam Family shared license in packageinfo.vdf!
+    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    service
+        .cache
+        .set_kv_raw(&format!("owned_app_ids_{}", sid64), "[1145360]")
+        .unwrap();
 
     // Add an uninstalled free-weekend entry in localconfig (AppID 223670, playtime=1380)
     let lc_path = steam_root
@@ -2267,7 +2280,6 @@ async fn test_exclude_unowned_history_and_family_share_accuracy() {
     assert!(patched_lc.contains("223670"));
     fs::write(&lc_path, patched_lc).unwrap();
 
-    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
     assert!(service.get_config().exclude_unowned_history);
     service
         .update_config_patch(&json!({
@@ -2276,13 +2288,20 @@ async fn test_exclude_unowned_history_and_family_share_accuracy() {
         }))
         .unwrap();
 
-    // Default (`exclude_unowned_history = true`): 223670 is pruned and NOT misclassified as family_shared!
+    // Default (`exclude_unowned_history = true`):
+    // - 223670 (localconfig-only free weekend) is pruned
+    // - 1145360 (owned) is NOT family_shared
+    // - 292030 (uninstalled Steam Family license in packageinfo.vdf, not in owned set) IS marked family_shared!
     let diag1 = service.scan_and_enrich(true, None, None).await.unwrap();
     assert!(diag1["unowned_history_filtered"].as_u64().unwrap_or(0) >= 1);
     {
         let st = service.state.read().unwrap();
         assert!(!st.games.contains_key(&223670));
-        assert!(st.games.contains_key(&1145360));
+        assert!(!st.games[&1145360].is_family_shared);
+        assert!(
+            st.games[&292030].is_family_shared,
+            "uninstalled Steam Family game in packageinfo.vdf must be marked family_shared"
+        );
     }
 
     // Opt-out (`exclude_unowned_history = false`): 223670 is retained, and STILL NOT falsely marked family_shared!
@@ -2296,4 +2315,419 @@ async fn test_exclude_unowned_history_and_family_share_accuracy() {
         let g = st.games.get(&223670).expect("223670 should be kept when option is disabled");
         assert!(!g.is_family_shared, "uninstalled localconfig trial must never be marked family_shared");
     }
+
+    // 3. Verify `packageinfo.vdf` detailed classifier skips EA Play (`billingtype=9`/`licensetype=3`),
+    //    expired Free Weekend (`expirytime` in past), and flags `FreeOnDemand` (`billingtype=12`) as non-paid!
+    use steamfolio::vdf_parser::parse_packageinfo_vdf_detailed;
+    let pkg2_path = tmp.path().join("pkg_detailed.vdf");
+    let mut b2 = Vec::new();
+    b2.extend_from_slice(&0x06565528u32.to_le_bytes());
+    b2.extend_from_slice(&1u32.to_le_bytes());
+    // Sub 100: EA Play recurring subscription (billingtype=9, licensetype=3)
+    b2.extend_from_slice(&100u32.to_le_bytes());
+    b2.extend_from_slice(&[0u8; 32]);
+    b2.extend_from_slice(&encode_bvdf(
+        &[(
+            "100",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(9)),
+                ("licensetype", MockVal::Int(3)),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(1517290))])),
+            ]),
+        )],
+        None,
+    ));
+    // Sub 101: Expired Free Weekend (Diablo IV, expirytime = 1700000000)
+    b2.extend_from_slice(&101u32.to_le_bytes());
+    b2.extend_from_slice(&[0u8; 32]);
+    b2.extend_from_slice(&encode_bvdf(
+        &[(
+            "101",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(7)),
+                ("licensetype", MockVal::Int(1)),
+                ("extended", MockVal::Obj(vec![("expirytime", MockVal::Int(1700000000))])),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(2344520))])),
+            ]),
+        )],
+        None,
+    ));
+    // Sub 102: Free-on-Demand (+1 giveaway, billingtype=12)
+    b2.extend_from_slice(&102u32.to_le_bytes());
+    b2.extend_from_slice(&[0u8; 32]);
+    b2.extend_from_slice(&encode_bvdf(
+        &[(
+            "102",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(12)),
+                ("licensetype", MockVal::Int(1)),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(555111))])),
+            ]),
+        )],
+        None,
+    ));
+    // Sub 103: Standard paid permanent purchase (billingtype=10 BillOnceOrCDKey)
+    b2.extend_from_slice(&103u32.to_le_bytes());
+    b2.extend_from_slice(&[0u8; 32]);
+    b2.extend_from_slice(&encode_bvdf(
+        &[(
+            "103",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(10)),
+                ("licensetype", MockVal::Int(1)),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(292030))])),
+            ]),
+        )],
+        None,
+    ));
+    b2.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    fs::write(&pkg2_path, b2).unwrap();
+
+    let detailed = parse_packageinfo_vdf_detailed(&pkg2_path).unwrap();
+    let now = 1800000000i64;
+    assert!(detailed[&100].is_temporary_or_subscription(now));
+    assert!(detailed[&101].is_temporary_or_subscription(now));
+    assert!(!detailed[&102].is_temporary_or_subscription(now));
+    assert!(detailed[&102].is_free_or_promo());
+    assert!(!detailed[&102].is_paid_permanent(now));
+    assert!(detailed[&103].is_paid_permanent(now));
+
+    // Sub 104: EA Play vault sub with BOTH boolean `mastersub=1` AND `mastersubscriptionappid=1289670`
+    // Sub 105: RecurringOption license (licensetype = 6)
+    // Sub 106: Timed trial (extended.timedtrialminutes = 600)
+    // Sub 107: Paid permanent package with package-level extended.exfgls = 1
+    // Sub 108: Normal paid game that grants a bonus guest pass (`onpurchasegrantguestpass1`) — MUST stay paid!
+    let pkg3_path = tmp.path().join("packageinfo_mastersub.vdf");
+    let mut b3 = Vec::new();
+    b3.extend_from_slice(&0x0656_5528u32.to_le_bytes());
+    b3.extend_from_slice(&1u32.to_le_bytes());
+    b3.extend_from_slice(&104u32.to_le_bytes());
+    b3.extend_from_slice(&[0u8; 32]);
+    b3.extend_from_slice(&encode_bvdf(
+        &[(
+            "104",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(1)),
+                ("licensetype", MockVal::Int(1)),
+                (
+                    "extended",
+                    MockVal::Obj(vec![
+                        ("mastersub", MockVal::Int(1)),
+                        ("mastersubscriptionappid", MockVal::Int(1289670)),
+                    ]),
+                ),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(17460))])),
+            ]),
+        )],
+        None,
+    ));
+    b3.extend_from_slice(&105u32.to_le_bytes());
+    b3.extend_from_slice(&[0u8; 32]);
+    b3.extend_from_slice(&encode_bvdf(
+        &[(
+            "105",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(1)),
+                ("licensetype", MockVal::Int(6)),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(1233550))])),
+            ]),
+        )],
+        None,
+    ));
+    b3.extend_from_slice(&106u32.to_le_bytes());
+    b3.extend_from_slice(&[0u8; 32]);
+    b3.extend_from_slice(&encode_bvdf(
+        &[(
+            "106",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(1)),
+                ("licensetype", MockVal::Int(1)),
+                (
+                    "extended",
+                    MockVal::Obj(vec![("timedtrialminutes", MockVal::Int(600))]),
+                ),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(17390))])),
+            ]),
+        )],
+        None,
+    ));
+    b3.extend_from_slice(&107u32.to_le_bytes());
+    b3.extend_from_slice(&[0u8; 32]);
+    b3.extend_from_slice(&encode_bvdf(
+        &[(
+            "107",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(10)),
+                ("licensetype", MockVal::Int(1)),
+                ("extended", MockVal::Obj(vec![("exfgls", MockVal::Int(1))])),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(47890))])),
+            ]),
+        )],
+        None,
+    ));
+    b3.extend_from_slice(&108u32.to_le_bytes());
+    b3.extend_from_slice(&[0u8; 32]);
+    b3.extend_from_slice(&encode_bvdf(
+        &[(
+            "108",
+            MockVal::Obj(vec![
+                ("billingtype", MockVal::Int(10)),
+                ("licensetype", MockVal::Int(1)),
+                (
+                    "extended",
+                    MockVal::Obj(vec![("onpurchasegrantguestpass1", MockVal::Int(9999))]),
+                ),
+                ("appids", MockVal::Obj(vec![("0", MockVal::Int(240))])),
+            ]),
+        )],
+        None,
+    ));
+    b3.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    fs::write(&pkg3_path, b3).unwrap();
+
+    let det3 = parse_packageinfo_vdf_detailed(&pkg3_path).unwrap();
+    assert!(det3[&104].is_temporary_or_subscription(now));
+    assert_eq!(det3[&104].master_sub_app_id, Some(1289670));
+    assert!(!det3[&104].is_paid_permanent(now));
+    assert!(det3[&105].is_temporary_or_subscription(now));
+    assert!(det3[&106].is_temporary_or_subscription(now));
+    assert!(!det3[&107].is_temporary_or_subscription(now));
+    assert!(det3[&107].is_exfgls);
+    assert!(!det3[&107].is_paid_permanent(now));
+    assert!(!det3[&108].is_temporary_or_subscription(now));
+    assert!(det3[&108].is_paid_permanent(now));
+}
+
+#[test]
+fn test_store_browse_preserves_tool_type_and_non_game_detection() {
+    use steamfolio::categorizer::detect_non_game_kind;
+    use steamfolio::enricher::{apply_steamcmd_payload, apply_store_browse_item, apply_store_payload};
+
+    let mut rec = GameRecord::new(222860);
+    rec.name = "Left 4 Dead 2 Dedicated Server".to_string();
+    rec.app_type = "tool".to_string();
+
+    // Valve's IStoreBrowseService returns type=0 (generic App) for Tools/Dedicated Servers
+    let browse_item = serde_json::json!({
+        "success": 1,
+        "visible": true,
+        "appid": 222860,
+        "type": 0,
+        "name": "Left 4 Dead 2 Dedicated Server"
+    });
+    apply_store_browse_item(&mut rec, &browse_item);
+    assert_eq!(rec.app_type, "tool", "StoreBrowse type=0 must not overwrite tool app_type");
+
+    let store_item = serde_json::json!({
+        "type": "game",
+        "name": "Left 4 Dead 2 Dedicated Server"
+    });
+    apply_store_payload(&mut rec, &store_item);
+    assert_eq!(rec.app_type, "tool", "Store appdetails must not overwrite tool app_type");
+
+    // SteamCMD PICS should extract mastersubs_granting_app and upgrade game->tool
+    let mut ea_rec = GameRecord::new(17460);
+    ea_rec.app_type = "game".to_string();
+    let pics_ea = serde_json::json!({
+        "common": {
+            "name": "Mass Effect (2007)",
+            "type": "game",
+            "mastersubs_granting_app": "1289670"
+        }
+    });
+    apply_steamcmd_payload(&mut ea_rec, &pics_ea, None);
+    assert_eq!(ea_rec.master_sub_app_id, Some(1289670));
+
+    let mut tool_rec = GameRecord::new(830640);
+    tool_rec.app_type = "game".to_string();
+    apply_steamcmd_payload(
+        &mut tool_rec,
+        &serde_json::json!({"common": {"name": "DayZ Tools", "type": "Tool"}}),
+        None,
+    );
+    assert_eq!(tool_rec.app_type, "tool");
+
+    // Non-game title patterns catch editors, modkits, development kits, tools, dedicated servers
+    for title in [
+        "DayZ Tools",
+        "112 Operator - Call Editor",
+        "POSTed: POSTAL 2 Development Kit",
+        "Starsandisland Modkit",
+        "Left 4 Dead 2 Dedicated Server",
+    ] {
+        let mut r = GameRecord::new(1);
+        r.name = title.to_string();
+        assert_eq!(
+            detect_non_game_kind(&r),
+            Some("tool_software"),
+            "expected tool_software for {}",
+            title
+        );
+    }
+
+    // Real games should NOT be falsely matched
+    for title in ["Tools Up!", "Hello Kitty Island Adventure", "Mass Effect (2007)"] {
+        let mut r = GameRecord::new(2);
+        r.name = title.to_string();
+        assert_eq!(detect_non_game_kind(&r), None, "false positive on {}", title);
+    }
+}
+
+#[tokio::test]
+async fn test_hubless_co_owned_pack_and_retired_ea_play_filtering() {
+    let tmp = TempDir::new().unwrap();
+    let steam_root = tmp.path().join("steam");
+    let data_dir = tmp.path().join("data");
+    let (sid64, _) = create_mock_steam_dir(&steam_root);
+
+    // Replace appinfo.vdf with realistic entries:
+    // - 252730 (YDKJ Vol. 1 XL): owned, community_hub_visible=1
+    // - 260080 (YDKJ Vol. 6): co-packaged in same paid sub 33692, NO community_hub_visible -> omitted by GetOwnedGames
+    // - 1233550 (Rocket Arena): retired EA game (app_retired_publisher_request=1, publisher=Electronic Arts)
+    // - 942850 (I Walk Among Zombies Adult): retired non-EA real Family Shared game (community_hub_visible=1, Sekai Project)
+    // - 1238840 (Battlefield 1): unowned exfgls=1 + mastersubs_granting_app=1289670 -> proves EA Play locally
+    let appcache = steam_root.join("appcache");
+    fs::create_dir_all(&appcache).unwrap();
+    write_mock_appinfo_v29(&appcache.join("appinfo.vdf"), vec![
+        (
+            252730,
+            vec![(
+                "common",
+                MockVal::Obj(vec![
+                    ("name", MockVal::Str("YOU DON'T KNOW JACK Vol. 1 XL")),
+                    ("type", MockVal::Str("Game")),
+                    ("community_hub_visible", MockVal::Str("1")),
+                ]),
+            )],
+        ),
+        (
+            260080,
+            vec![(
+                "common",
+                MockVal::Obj(vec![
+                    ("name", MockVal::Str("YOU DON'T KNOW JACK Vol. 6 The Lost Gold")),
+                    ("type", MockVal::Str("Game")),
+                ]),
+            )],
+        ),
+        (
+            1233550,
+            vec![(
+                "common",
+                MockVal::Obj(vec![
+                    ("name", MockVal::Str("Rocket Arena")),
+                    ("type", MockVal::Str("Game")),
+                    ("community_hub_visible", MockVal::Str("1")),
+                    ("app_retired_publisher_request", MockVal::Str("1")),
+                    (
+                        "associations",
+                        MockVal::Obj(vec![(
+                            "0",
+                            MockVal::Obj(vec![
+                                ("type", MockVal::Str("publisher")),
+                                ("name", MockVal::Str("Electronic Arts")),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            )],
+        ),
+        (
+            942850,
+            vec![(
+                "common",
+                MockVal::Obj(vec![
+                    ("name", MockVal::Str("I Walk Among Zombies Vol. 1 (Adult Version)")),
+                    ("type", MockVal::Str("Game")),
+                    ("community_hub_visible", MockVal::Str("1")),
+                    ("app_retired_publisher_request", MockVal::Str("1")),
+                    (
+                        "associations",
+                        MockVal::Obj(vec![(
+                            "0",
+                            MockVal::Obj(vec![
+                                ("type", MockVal::Str("publisher")),
+                                ("name", MockVal::Str("Sekai Project")),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            )],
+        ),
+        (
+            1238840,
+            vec![(
+                "common",
+                MockVal::Obj(vec![
+                    ("name", MockVal::Str("Battlefield 1")),
+                    ("type", MockVal::Str("Game")),
+                    ("community_hub_visible", MockVal::Str("1")),
+                    ("exfgls", MockVal::Str("1")),
+                    ("mastersubs_granting_app", MockVal::Str("1289670")),
+                ]),
+            )],
+        ),
+    ]);
+
+    // Build packageinfo.vdf v28 with:
+    // - Sub 33692: YDKJ Classic Pack (252730 + 260080)
+    // - Sub 981963: Rocket Arena (1233550)
+    // - Sub 306101: I Walk Among Zombies Adult (942850)
+    // - Sub 436120: Battlefield 1 (1238840)
+    let mut pkg_blob = Vec::new();
+    pkg_blob.extend_from_slice(&0x0656_5528u32.to_le_bytes());
+    pkg_blob.extend_from_slice(&1u32.to_le_bytes());
+    for (sub_id, sub_key, app_refs) in [
+        (33692u32, "33692", vec![("0", MockVal::Int(252730)), ("1", MockVal::Int(260080))]),
+        (981963u32, "981963", vec![("0", MockVal::Int(1233550))]),
+        (306101u32, "306101", vec![("0", MockVal::Int(942850))]),
+        (436120u32, "436120", vec![("0", MockVal::Int(1238840))]),
+    ] {
+        pkg_blob.extend_from_slice(&sub_id.to_le_bytes());
+        pkg_blob.extend_from_slice(&[0u8; 32]);
+        pkg_blob.extend_from_slice(&encode_bvdf(
+            &[(
+                sub_key,
+                MockVal::Obj(vec![
+                    ("billingtype", MockVal::Int(10)),
+                    ("licensetype", MockVal::Int(1)),
+                    ("appids", MockVal::Obj(app_refs)),
+                ]),
+            )],
+            None,
+        ));
+    }
+    pkg_blob.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    fs::write(appcache.join("packageinfo.vdf"), pkg_blob).unwrap();
+
+    // Seed GetOwnedGames cache: owns 1145360 and 252730 (GetOwnedGames omits hubless 260080)
+    let service = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    service
+        .cache
+        .set_kv_raw(&format!("owned_app_ids_{}", sid64), "[1145360, 252730]")
+        .unwrap();
+    service
+        .update_config_patch(&json!({
+            "steam_path": steam_root.to_string_lossy(),
+            "steam_id64": sid64,
+        }))
+        .unwrap();
+
+    let _ = service.scan_and_enrich(true, None, None).await.unwrap();
+    let st = service.state.read().unwrap();
+
+    // 260080: promoted to owned via co-packaged 252730 + missing community_hub_visible, NOT family_shared!
+    let ydkj6 = st.games.get(&260080).expect("260080 must stay in user's own library");
+    assert!(ydkj6.is_owned, "260080 should be promoted to owned");
+    assert!(!ydkj6.is_family_shared, "260080 must NOT be marked family_shared");
+
+    // 1233550 (Rocket Arena): retired EA game with EA Play detected -> pruned from library & NOT family_shared!
+    assert!(
+        !st.games.contains_key(&1233550),
+        "retired unowned EA Play game Rocket Arena must be pruned"
+    );
+
+    // 942850 (I Walk Among Zombies Adult): retired non-EA real Family Shared game -> preserved as family_shared!
+    let zombie = st.games.get(&942850).expect("942850 must stay in library");
+    assert!(zombie.is_family_shared, "942850 must remain family_shared");
 }

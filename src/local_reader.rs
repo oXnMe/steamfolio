@@ -4,7 +4,7 @@ use crate::models::{ExistingCollection, GameRecord, SteamAccount};
 use crate::steam_tags::resolve_tag_id;
 use crate::vdf_parser::{
     ci_get, ci_get_i64, ci_get_str, ci_get_u64, parse_appinfo_from_steam_dir,
-    parse_packageinfo_vdf, parse_shortcuts_vdf, parse_text_vdf_file, VdfValue,
+    parse_packageinfo_vdf_detailed, parse_shortcuts_vdf, parse_text_vdf_file, VdfValue,
 };
 use anyhow::Result;
 use chrono::{DateTime, Datelike};
@@ -946,13 +946,16 @@ impl LocalSteamReader {
         let (existing_cols, cloud_count) = self.read_cloud_collections(&mut games, &mut warnings);
         let shared_count = self.read_sharedconfig(&mut games);
         let shortcut_count = self.read_shortcuts(&mut games, &mut warnings);
-        let pkg_count = self.read_packageinfo_licenses(&mut games, &mut warnings);
+        let (pkg_count, detected_master_sub_apps, paid_package_groups) =
+            self.read_packageinfo_licenses(&mut games, &mut warnings);
         let appinfo_count = self.enrich_from_appinfo(&mut games, &mut warnings);
 
         let diag = json!({
             "steam_path": self.steam_path.to_string_lossy(),
             "userdata_path": self.userdata_dir.to_string_lossy(),
             "library_folders": library_folders,
+            "detected_master_sub_apps": detected_master_sub_apps,
+            "paid_package_groups": paid_package_groups,
             "source_counts": {
                 "installed_manifests": installed_count,
                 "localconfig": localcfg_count,
@@ -1290,26 +1293,52 @@ impl LocalSteamReader {
         &self,
         games: &mut BTreeMap<u64, GameRecord>,
         warnings: &mut Vec<String>,
-    ) -> usize {
+    ) -> (usize, Vec<u64>, Vec<Vec<u64>>) {
         let pkg_path = self.steam_path.join("appcache").join("packageinfo.vdf");
         if !pkg_path.exists() {
-            return 0;
+            return (0, Vec::new(), Vec::new());
         }
-        let pkgs = match parse_packageinfo_vdf(&pkg_path) {
+        let pkgs = match parse_packageinfo_vdf_detailed(&pkg_path) {
             Ok(p) => p,
             Err(e) => {
                 warnings.push(format!("解析 packageinfo.vdf 失败: {}", e));
-                return 0;
+                return (0, Vec::new(), Vec::new());
             }
         };
+        let now_ts = chrono::Utc::now().timestamp();
         let mut licensed_ids: HashSet<u64> = HashSet::new();
-        for app_ids in pkgs.values() {
-            for &aid in app_ids {
+        let mut paid_app_ids: HashSet<u64> = HashSet::new();
+        let mut master_sub_apps: HashSet<u64> = HashSet::new();
+        let mut raw_paid_groups: Vec<Vec<u64>> = Vec::new();
+        for pkg in pkgs.values() {
+            // Record any master subscription AppIDs (e.g. EA Play 1289670) present in packageinfo.vdf
+            // BEFORE skipping subscription packages so we can also recognize leftover vault items.
+            if let Some(ms) = pkg.master_sub_app_id {
+                master_sub_apps.insert(ms);
+            }
+            if pkg.app_ids.contains(&1289670) {
+                master_sub_apps.insert(1289670);
+            }
+            // Skip expired free weekends (e.g. Diablo IV trial), open betas, rentals, guest passes,
+            // timed trials, and master/recurring subscriptions (e.g. EA Play) cached in packageinfo.vdf.
+            if pkg.is_temporary_or_subscription(now_ts) {
+                continue;
+            }
+            let is_paid = pkg.is_paid_permanent(now_ts);
+            if is_paid && pkg.app_ids.len() >= 2 && pkg.app_ids.len() <= 50 {
+                raw_paid_groups.push(pkg.app_ids.clone());
+            }
+            for &aid in &pkg.app_ids {
                 licensed_ids.insert(aid);
+                if is_paid {
+                    paid_app_ids.insert(aid);
+                }
             }
         }
+        let mut detected_master_subs: Vec<u64> = master_sub_apps.into_iter().collect();
+        detected_master_subs.sort_unstable();
         if licensed_ids.is_empty() {
-            return 0;
+            return (0, detected_master_subs, Vec::new());
         }
 
         // Cross-check against appinfo (supports BOTH late-2026 v42 shards & legacy appinfo.vdf)
@@ -1319,11 +1348,12 @@ impl LocalSteamReader {
             Ok(m) => m,
             Err(e) => {
                 warnings.push(format!("解析 appinfo 失败: {}", e));
-                return 0;
+                return (0, detected_master_subs, Vec::new());
             }
         };
 
         let mut added = 0usize;
+        let mut valid_game_ids: HashSet<u64> = HashSet::new();
         for (aid, info) in appinfo_map {
             let Some(common) = ci_get(&info, &["common"]) else {
                 continue;
@@ -1336,12 +1366,29 @@ impl LocalSteamReader {
             ) {
                 continue;
             }
+            if app_type == "game" {
+                valid_game_ids.insert(aid);
+            }
             let rec = games.entry(aid).or_insert_with(|| GameRecord::new(aid));
             rec.add_source("packageinfo.vdf");
+            if paid_app_ids.contains(&aid) {
+                rec.has_paid_package = true;
+            } else {
+                rec.add_source("packageinfo_free");
+            }
             apply_appinfo_to_record(rec, &info);
             added += 1;
         }
-        added
+        let paid_package_groups: Vec<Vec<u64>> = raw_paid_groups
+            .into_iter()
+            .map(|g| {
+                g.into_iter()
+                    .filter(|aid| valid_game_ids.contains(aid))
+                    .collect::<Vec<u64>>()
+            })
+            .filter(|g| g.len() >= 2)
+            .collect();
+        (added, detected_master_subs, paid_package_groups)
     }
 
     pub fn enrich_from_appinfo(
@@ -1430,6 +1477,55 @@ pub fn apply_appinfo_to_record(rec: &mut GameRecord, info: &VdfValue) {
     let atype = ci_get_str(common, &["type"]).trim().to_lowercase();
     if !atype.is_empty() {
         rec.app_type = atype;
+    }
+
+    // Valve's official "EXcluded From Game Library Sharing" flag (`common.exfgls == 1`):
+    // blocks Family Sharing for 3rd-party launcher / subscription / trial / beta titles (EA, Blizzard, Ubisoft, etc.)
+    if ci_get_i64(common, &["exfgls"]).map(|v| v != 0).unwrap_or(false)
+        || ci_get_str(common, &["exfgls"]).trim() == "1"
+    {
+        rec.exclude_from_family_sharing = true;
+    }
+
+    // Valve's `GetOwnedGames` Web API omits unplayed apps that lack `common.community_hub_visible == 1`
+    // (e.g. YOU DON'T KNOW JACK Vol. 6 #260080). Record it so we don't misclassify owned apps as Family Shared.
+    rec.has_community_hub = ci_get_i64(common, &["community_hub_visible"])
+        .map(|v| v != 0)
+        .unwrap_or(false)
+        || ci_get_str(common, &["community_hub_visible"]).trim() == "1";
+
+    // Publisher-requested retirement flag (e.g. shut-down online titles like Rocket Arena #1233550)
+    if ci_get_i64(common, &["app_retired_publisher_request"])
+        .map(|v| v != 0)
+        .unwrap_or(false)
+        || ci_get_str(common, &["app_retired_publisher_request"]).trim() == "1"
+    {
+        rec.is_retired_by_publisher = true;
+    }
+
+    // Master subscription parent AppID (e.g. `1289670` for EA Play vault games; handles int,
+    // comma-separated string, or nested VDF map).
+    if let Some(ms_val) = ci_get(common, &["mastersubs_granting_app"]) {
+        let parsed_ms = ms_val
+            .as_u64()
+            .filter(|&n| n > 1)
+            .or_else(|| {
+                ms_val.as_str().and_then(|s| {
+                    s.split(|c: char| !c.is_ascii_digit())
+                        .filter_map(|p| p.parse::<u64>().ok())
+                        .find(|&n| n > 1)
+                })
+            })
+            .or_else(|| {
+                ms_val.as_obj().and_then(|m| {
+                    m.values()
+                        .filter_map(|v| v.as_u64())
+                        .find(|&n| n > 1)
+                })
+            });
+        if let Some(ms) = parsed_ms {
+            rec.master_sub_app_id = Some(ms);
+        }
     }
 
     if let Some(parent) = ci_get_u64(common, &["parent"]) {

@@ -628,16 +628,16 @@ impl SteamFolioApp {
                     .child({
                         let comp_segments = [
                             (lang.t("可见游戏", "可見遊戲", "Games"), self.stats.visible_games, ok_color()),
+                            (lang.t("家庭共享", "家庭共享", "Family"), self.stats.family_shared, rgb(0xfb923c).into()),
                             (lang.t("已隐藏", "已隱藏", "Hidden"), self.stats.hidden, subtle_color()),
                             (lang.t("原声音轨", "原聲音軌", "OST"), self.stats.soundtracks, purple_color()),
                             (lang.t("软件/工具", "軟體/工具", "Tools"), self.stats.software_tools, rgb(0xe879a8).into()),
                             (lang.t("已下架", "已下架", "Delisted"), self.stats.delisted, warn_color()),
                         ];
-                        let seg_total: usize = comp_segments.iter().map(|(_, n, _)| *n).sum();
                         let total_str = match lang {
-                            crate::i18n::UiLang::ZhCn => format!("共 {} 项", seg_total),
-                            crate::i18n::UiLang::ZhTw => format!("共 {} 項", seg_total),
-                            crate::i18n::UiLang::En => format!("{} total", seg_total),
+                            crate::i18n::UiLang::ZhCn => format!("共 {} 项", self.stats.total),
+                            crate::i18n::UiLang::ZhTw => format!("共 {} 項", self.stats.total),
+                            crate::i18n::UiLang::En => format!("{} total", self.stats.total),
                         };
                         composition_bar(
                             lang.t("库结构构成分布", "庫結構組成分布", "Library Composition"),

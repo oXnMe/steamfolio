@@ -47,7 +47,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "filter": {
                         "type": "string",
-                        "enum": ["all", "visible_games", "newly_added", "uncategorized", "delisted", "non_steam", "hidden", "installed", "unplayed"],
+                        "enum": ["all", "visible_games", "newly_added", "family", "uncategorized", "delisted", "non_steam", "hidden", "installed", "unplayed"],
                         "description": "筛选类型，默认 all"
                     },
                     "collection": {
@@ -374,6 +374,7 @@ async fn execute_tool(
                     "visible_games": visible_games,
                     "hidden": st.games.values().filter(|g| g.is_hidden).count(),
                     "installed": st.games.values().filter(|g| g.is_installed).count(),
+                    "family_shared": st.games.values().filter(|g| g.is_family_shared).count(),
                     "delisted": st.games.values().filter(|g| g.is_delisted).count(),
                     "non_steam": st.games.values().filter(|g| g.is_non_steam).count(),
                     "newly_added": st.newly_added_app_ids.len(),
@@ -436,6 +437,7 @@ async fn execute_tool(
                 let pass_filter = match filter {
                     "visible_games" => g.app_type == "game" && !g.is_hidden && !g.is_non_steam,
                     "newly_added" => st.newly_added_app_ids.contains(&g.app_id),
+                    "family" => g.is_family_shared,
                     "uncategorized" => g.assigned_categories.iter().any(|c| c.contains("待分类")),
                     "delisted" => g.is_delisted,
                     "non_steam" => g.is_non_steam,
@@ -481,8 +483,11 @@ async fn execute_tool(
                         "top_tags": tags_short,
                         "wiki_series": g.wiki_series,
                         "assigned_categories": g.assigned_categories,
+                        "is_owned": g.is_owned,
+                        "is_family_shared": g.is_family_shared,
                         "is_delisted": g.is_delisted,
                         "is_hidden": g.is_hidden,
+                        "sources": g.sources,
                     }));
                 }
                 total_matched += 1;
