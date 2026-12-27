@@ -17,16 +17,6 @@ on:
           - all
           - macos
           - windows
-      macos_runner:
-        description: "macOS Runner 选择（auto = 优先在线 self-hosted，离线自动回退 macos-latest）"
-        required: false
-        default: auto
-        type: choice
-        options:
-          - auto
-          - self-hosted
-          - macos-latest
-          - macos-15
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -38,12 +28,10 @@ env:
 jobs:
   # Fast (~3s) pre-flight check:
   # 1. Skip duplicate `main` build when pushing a release commit or a commit already tagged `v*`
-  #    (so pushing `main` + `v*` together only builds once on the tag run and never contends on runners).
+  #    (so pushing `main` + `v*` together only builds once on the tag run).
   # 2. Skip builds on docs-only pushes to `main` (README / LICENSE / CHANGELOG / banner).
-  # 3. Prefer an online local self-hosted macOS ARM64 runner on trusted events, and fall back
-  #    to `macos-latest` when offline, unconfigured, or on untrusted `pull_request` events.
   preflight:
-    name: Pre-flight & Runner Selection
+    name: Pre-flight Check
     if: >-
       !(github.event_name == 'push'
         && github.ref == 'refs/heads/main'
@@ -53,8 +41,6 @@ jobs:
       contents: read
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
-      runner: ${{ steps.pick.outputs.runner }}
-      mode: ${{ steps.pick.outputs.mode }}
     steps:
       - name: Check if build should run
         id: check
@@ -125,103 +111,292 @@ jobs:
 
           echo "should_build=true" >> "$GITHUB_OUTPUT"
 
-      - name: Select self-hosted or hosted macOS runner
-        id: pick
-        if: steps.check.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos')
-        env:
-          RUNNER_TOKEN: ${{ secrets.RUNNERS_READ_TOKEN }}
-          REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          MANUAL_CHOICE: ${{ inputs.macos_runner || 'auto' }}
-        run: |
-          # Security guard for public repo: pull_request MUST NEVER run on self-hosted runners
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            echo 'runner="macos-latest"' >> "$GITHUB_OUTPUT"
-            echo 'mode=hosted' >> "$GITHUB_OUTPUT"
-            echo "PR event -> using hosted macos-latest"
-            exit 0
-          fi
-
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$MANUAL_CHOICE" != "auto" ]; then
-            if [ "$MANUAL_CHOICE" = "self-hosted" ]; then
-              echo 'runner=["self-hosted", "macOS", "ARM64"]' >> "$GITHUB_OUTPUT"
-              echo 'mode=self-hosted' >> "$GITHUB_OUTPUT"
-            else
-              echo "runner=\"$MANUAL_CHOICE\"" >> "$GITHUB_OUTPUT"
-              echo 'mode=hosted' >> "$GITHUB_OUTPUT"
-            fi
-            echo "Manual override -> $MANUAL_CHOICE"
-            exit 0
-          fi
-
-          if [ -z "$RUNNER_TOKEN" ]; then
-            echo "RUNNERS_READ_TOKEN secret not configured -> falling back to macos-latest"
-            echo 'runner="macos-latest"' >> "$GITHUB_OUTPUT"
-            echo 'mode=hosted' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          resp=$(curl -fsSL \
-            -H "Authorization: Bearer $RUNNER_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/$REPO/actions/runners?per_page=100" || echo "{}")
-
-          online_mac=$(echo "$resp" | jq '
-            [(.runners // [])[]
-              | select(.status == "online")
-              | select(
-                  ([.labels[].name | ascii_downcase] | index("self-hosted")) != null
-                  and ([.labels[].name | ascii_downcase] | index("macos")) != null
-                  and ([.labels[].name | ascii_downcase] | index("arm64")) != null
-                )
-            ] | length
-          ')
-
-          echo "Online self-hosted macOS ARM64 runners: $online_mac"
-          if [ "${online_mac:-0}" -gt 0 ]; then
-            echo 'runner=["self-hosted", "macOS", "ARM64"]' >> "$GITHUB_OUTPUT"
-            echo 'mode=self-hosted' >> "$GITHUB_OUTPUT"
-            echo "Using online self-hosted macOS ARM64 runner"
-          else
-            echo 'runner="macos-latest"' >> "$GITHUB_OUTPUT"
-            echo 'mode=hosted' >> "$GITHUB_OUTPUT"
-            echo "No online self-hosted macOS runner -> falling back to macos-latest"
-          fi
-
   build-macos:
-    name: Build (macOS-arm64 · ${{ needs.preflight.outputs.mode }})
+    name: Build (macOS-arm64 · iDroid)
     needs: [preflight]
     if: needs.preflight.outputs.should_build == 'true' && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos')
-    runs-on: ${{ fromJson(needs.preflight.outputs.runner) }}
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      IDROID_ROOT: /tmp/idroid-work/root
+      APPLE_CODESIGN_VERSION: "0.29.0"
+      APPLE_CODESIGN_SHA256: "4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry & build (hosted runner only)
-        if: needs.preflight.outputs.mode != 'self-hosted'
-        uses: Swatinem/rust-cache@v2
         with:
-          key: macOS-arm64
+          persist-credentials: false
 
-      - name: Run release tests
-        run: cargo test --release
+      - name: Provision Apple Xcode on ARM64 Linux (iDroid)
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          work-dir: /tmp/idroid-work
+          enable-network: "true"
+          mount-workspace: "true"
+          prepare-swiftpm: "false"
 
-      - name: Build macOS .app bundle & .dmg image
+      - name: Resolve latest stable Rust toolchain for aarch64-apple-darwin
+        id: rust-meta
+        shell: bash
         run: |
-          bash scripts/bundle_macos.sh --online
-          mkdir -p artifacts
-          bash scripts/package_dmg.sh artifacts/SteamFolio-macOS-arm64.dmg
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib, urllib.request
+
+          url = "https://static.rust-lang.org/dist/channel-rust-stable.toml"
+          with urllib.request.urlopen(url, timeout=30) as resp:
+              data = tomllib.loads(resp.read().decode("utf-8"))
+
+          pkg = data["pkg"]["rust"]
+          target = pkg["target"]["aarch64-apple-darwin"]
+          assert target.get("available"), "aarch64-apple-darwin stable Rust is not available"
+          version = pkg["version"].split()[0]
+          print(f"version={version}")
+          print(f"xz_url={target['xz_url']}")
+          print(f"xz_hash={target['xz_hash']}")
+          PY
+
+      - name: Restore Rust toolchain and rcodesign
+        id: rust-tools
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /tmp/idroid-work/root/opt/rust
+            ${{ runner.temp }}/rcodesign
+          key: macos-idroid-rust-v1-${{ steps.rust-meta.outputs.version }}-rcodesign-${{ env.APPLE_CODESIGN_VERSION }}
+
+      - name: Install macOS arm64 Rust toolchain and rcodesign
+        if: steps.rust-tools.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          RUST_XZ_URL: ${{ steps.rust-meta.outputs.xz_url }}
+          RUST_XZ_HASH: ${{ steps.rust-meta.outputs.xz_hash }}
+        run: |
+          set -euo pipefail
+          TMP_TOOLS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_TOOLS"' EXIT
+
+          ARCHIVE="$TMP_TOOLS/rust-macos-arm64.tar.xz"
+          curl -fsSL "$RUST_XZ_URL" -o "$ARCHIVE"
+          echo "${RUST_XZ_HASH}  ${ARCHIVE}" | sha256sum --check -
+          tar -xJf "$ARCHIVE" -C "$TMP_TOOLS"
+          INSTALLER_DIR="$(find "$TMP_TOOLS" -mindepth 1 -maxdepth 1 -type d -name 'rust-*' | head -n1)"
+          INSTALL_ARGS=(--prefix="${IDROID_ROOT}/opt/rust" --disable-ldconfig)
+          if [ -f "$INSTALLER_DIR/components" ] && grep -qx 'rust-docs' "$INSTALLER_DIR/components"; then
+            INSTALL_ARGS+=(--without=rust-docs)
+          fi
+          "$INSTALLER_DIR/install.sh" "${INSTALL_ARGS[@]}"
+
+          mkdir -p "$RUNNER_TEMP/rcodesign"
+          RCODESIGN_ARCHIVE="$TMP_TOOLS/apple-codesign.tar.gz"
+          RCODESIGN_URL="https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/${APPLE_CODESIGN_VERSION}/apple-codesign-${APPLE_CODESIGN_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+          curl -fsSL "$RCODESIGN_URL" -o "$RCODESIGN_ARCHIVE"
+          echo "${APPLE_CODESIGN_SHA256}  ${RCODESIGN_ARCHIVE}" | sha256sum --check -
+          tar -xzf "$RCODESIGN_ARCHIVE" -C "$TMP_TOOLS"
+          RCODESIGN_SRC="$(find "$TMP_TOOLS" -type f -name rcodesign | head -n1)"
+          install -m 0755 "$RCODESIGN_SRC" "$RUNNER_TEMP/rcodesign/rcodesign"
+
+      - name: Save Rust toolchain and rcodesign
+        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch') && steps.rust-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /tmp/idroid-work/root/opt/rust
+            ${{ runner.temp }}/rcodesign
+          key: ${{ steps.rust-tools.outputs.cache-primary-key }}
+
+      - name: Restore Cargo downloads
+        id: cargo-downloads
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /tmp/idroid-work/root/work/cargo-home/registry/index
+            /tmp/idroid-work/root/work/cargo-home/registry/cache
+            /tmp/idroid-work/root/work/cargo-home/registry/src
+            /tmp/idroid-work/root/work/cargo-home/git/db
+          key: macos-idroid-cargo-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            macos-idroid-cargo-v1-
+
+      - name: Pre-fetch Cargo dependencies on Linux host
+        if: steps.cargo-downloads.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          CARGO_HOME: /tmp/idroid-work/root/work/cargo-home
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_HOME"
+          if command -v cargo >/dev/null 2>&1; then
+            cargo --version
+            cargo fetch --locked --target aarch64-apple-darwin || \
+              echo "Host cargo pre-fetch failed; guest will fetch via idroid-dns."
+          else
+            echo "Host cargo not found; guest will fetch via idroid-dns."
+          fi
+
+      - name: Restore compiled artifacts
+        id: cargo-target
+        uses: actions/cache/restore@v6
+        with:
+          path: target-macos
+          key: macos-idroid-target-v1-release-${{ steps.rust-meta.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            macos-idroid-target-v1-release-${{ steps.rust-meta.outputs.version }}-
+
+      - name: Build and test SteamFolio inside macOS guest (ikernel)
+        shell: bash
+        env:
+          PRUNE_TARGET: ${{ (((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch') && steps.cargo-target.outputs.cache-hit != 'true') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          {
+            echo '#!/bin/bash'
+            echo 'set -euo pipefail'
+            printf 'PRUNE_TARGET=%q\n' "$PRUNE_TARGET"
+            cat <<'EOF'
+          export PATH="/opt/rust/bin:${PATH}"
+          export TMPDIR="/tmp"
+          export CARGO_HOME="/work/cargo-home"
+          export CARGO_TARGET_DIR="/work/workspace/target-macos"
+          export CARGO_INCREMENTAL=0
+          export SOURCE_DATE_EPOCH=1
+          export MACOSX_DEPLOYMENT_TARGET="12.0"
+          export SDKROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+
+          /usr/bin/sw_vers
+          rustc --version --verbose
+
+          cd /work/workspace
+          cargo build --release --locked
+
+          mkdir -p /work/workspace/dist-bin
+          BIN="/work/workspace/dist-bin/steamfolio"
+          cp /work/workspace/target-macos/release/steamfolio "$BIN"
+          ls -lh "$BIN"
+          /usr/bin/file "$BIN"
+          otool -l "$BIN" | grep -A 6 LC_BUILD_VERSION || true
+
+          cargo test --release --locked
+
+          if [ "$PRUNE_TARGET" = "1" ]; then
+            cargo clean --frozen --release \
+              --target-dir /work/workspace/target-macos \
+              -p steamfolio
+          fi
+          EOF
+          } > "$IDROID_ROOT/work/build-macos.sh"
+          chmod +x "$IDROID_ROOT/work/build-macos.sh"
+
+          "${{ steps.xcode.outputs.runner }}" \
+            --root "${{ steps.xcode.outputs.root }}" \
+            --ikernel "${{ steps.xcode.outputs.ikernel }}" \
+            --timeout 2400 \
+            -- /bin/bash /work/build-macos.sh
+
+      - name: Stage macOS app bundle
+        id: stage-macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="dist-bin/steamfolio"
+          test -f "$BIN"
+
+          APP_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          APP_DIR="dist/SteamFolio.app"
+          rm -rf "$APP_DIR" dist-macos artifacts
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" artifacts
+
+          cp "$BIN" "${APP_DIR}/Contents/MacOS/steamfolio"
+          chmod +x "${APP_DIR}/Contents/MacOS/steamfolio"
+          cp "assets/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleName</key>
+              <string>SteamFolio</string>
+              <key>CFBundleDisplayName</key>
+              <string>SteamFolio</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.steamfolio.desktop</string>
+              <key>CFBundleVersion</key>
+              <string>${APP_VER}</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${APP_VER}</string>
+              <key>CFBundleExecutable</key>
+              <string>steamfolio</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>12.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSAppTransportSecurity</key>
+              <dict>
+                  <key>NSAllowsLocalNetworking</key>
+                  <true/>
+              </dict>
+          </dict>
+          </plist>
+          EOF
+
+          python3 -c 'import plistlib; plistlib.load(open("dist/SteamFolio.app/Contents/Info.plist", "rb"))'
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Package, sign, and verify macOS DMG
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/package@v1
+        env:
+          MACOS_CROSS_RCODESIGN: ${{ runner.temp }}/rcodesign/rcodesign
+        with:
+          app-name: SteamFolio
+          bundle-id: com.steamfolio.desktop
+          version: ${{ steps.stage-macos.outputs.app_ver }}
+          min-macos-version: "12.0"
+          app-bundle: dist/SteamFolio.app
+          icon-path: assets/AppIcon.icns
+          out-dir: dist-macos
+          strip-symbols: "false"
+          build-dmg: "true"
+          dmg-out: artifacts/SteamFolio-macOS-arm64.dmg
+          codesign-identity: adhoc
+          verify: "true"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7
         with:
           name: SteamFolio-macOS-arm64
           path: artifacts/SteamFolio-macOS-arm64.dmg
+          if-no-files-found: error
+
+      - name: Save Cargo downloads
+        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch') && steps.cargo-downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /tmp/idroid-work/root/work/cargo-home/registry/index
+            /tmp/idroid-work/root/work/cargo-home/registry/cache
+            /tmp/idroid-work/root/work/cargo-home/registry/src
+            /tmp/idroid-work/root/work/cargo-home/git/db
+          key: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
+
+      - name: Save compiled artifacts
+        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch') && steps.cargo-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: target-macos
+          key: ${{ steps.cargo-target.outputs.cache-primary-key }}
+
+      - name: Cleanup iDroid workspace mount
+        if: always() && steps.xcode.outputs.cleanup != ''
+        shell: bash
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
 
   build-windows:
     name: Build (Windows-x64)
