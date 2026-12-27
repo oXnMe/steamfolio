@@ -22,6 +22,9 @@ pub struct GameRecord {
     pub app_id: u64,
     pub name: String,
     pub localized_name: String,
+    pub name_schinese: String,
+    pub name_tchinese: String,
+    pub steam_sort_as: String,
     pub app_type: String,
 
     // Discovery & ownership provenance
@@ -116,6 +119,9 @@ impl Default for GameRecord {
             app_id: 0,
             name: String::new(),
             localized_name: String::new(),
+            name_schinese: String::new(),
+            name_tchinese: String::new(),
+            steam_sort_as: String::new(),
             app_type: "game".to_string(),
             sources: Vec::new(),
             is_owned: false,
@@ -331,6 +337,64 @@ impl Default for CustomRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SortNameConfig {
+    /// Target language mode for automatic Steam Custom Sort Name (`sa`):
+    /// `"english"` (default), `"schinese"`, or `"tchinese"`.
+    pub mode: String,
+    /// Strip trademark/copyright symbols (`™`, `®`, `©`, `(TM)`, `(R)`) and normalize whitespace.
+    pub clean_symbols: bool,
+    /// Strip leading English articles (`The `, `A `, `An `). Off by default so titles look natural
+    /// when paired with display plugins like `steam-sort-as-display`.
+    pub strip_leading_articles: bool,
+    /// Only write `sa` when the target sort name differs from Steam's default title (or cleans symbols).
+    pub only_when_different: bool,
+    /// Restrict automatic sort names to visible real Steam games (skip tools, OSTs, non-Steam, hidden).
+    pub games_only: bool,
+    /// Never overwrite custom sort names already set manually in Steam outside SteamFolio.
+    pub preserve_manual_sort_names: bool,
+    /// Single-game AppIDs skipped by automatic sort-name generation (whitelist).
+    pub whitelist_app_ids: Vec<u64>,
+    /// Series/franchise keywords skipped by automatic sort-name generation (e.g. "Tomb Raider", "古墓丽影").
+    pub whitelist_series: Vec<String>,
+    /// Per-game explicit custom sort name overrides (`"203160" -> "Tomb Raider 01"`), highest priority.
+    pub custom_overrides: HashMap<String, String>,
+    /// AppIDs written & managed by SteamFolio in `cloud-storage-namespace-3.json` (for safe rollback/clear).
+    pub managed_app_ids: Vec<u64>,
+}
+
+impl Default for SortNameConfig {
+    fn default() -> Self {
+        Self {
+            mode: "english".to_string(),
+            clean_symbols: true,
+            strip_leading_articles: false,
+            only_when_different: true,
+            games_only: true,
+            preserve_manual_sort_names: true,
+            whitelist_app_ids: Vec::new(),
+            whitelist_series: Vec::new(),
+            custom_overrides: HashMap::new(),
+            managed_app_ids: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SortNameDiffItem {
+    pub app_id: u64,
+    pub display_name: String,
+    pub english_name: String,
+    pub old_sort_as: String,
+    pub new_sort_as: String,
+    /// `"create"` | `"update"` | `"delete"` | `"unchanged"` | `"preserve_manual"` | `"whitelisted"`
+    pub action: String,
+    pub reason: String,
+    pub is_custom_override: bool,
+    pub is_managed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AIConfig {
     pub enabled: bool,
     pub base_url: String,
@@ -475,6 +539,7 @@ pub struct AppConfig {
     pub category_merges: HashMap<String, String>,
     pub ignored_collections: Vec<String>,
     pub custom_rules: Vec<CustomRule>,
+    pub sort_names: SortNameConfig,
     pub mcp: McpConfig,
     pub open_wiki: OpenWikiConfig,
     pub igdb: IgdbConfig,
@@ -530,6 +595,7 @@ impl Default for AppConfig {
             category_merges: HashMap::new(),
             ignored_collections: Vec::new(),
             custom_rules: Vec::new(),
+            sort_names: SortNameConfig::default(),
             mcp: McpConfig::default(),
             open_wiki: OpenWikiConfig::default(),
             igdb: IgdbConfig::default(),

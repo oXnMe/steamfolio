@@ -2,9 +2,9 @@
 //! instant auto-save, and Steam sidebar dimension ordering.
 
 use super::theme::{
-    accent_border, accent_color, accent_tint, card, divider, empty_box, hairline, muted_color,
-    pill, recessed_well, section_header, subtle_color, svg_icon, text_bright, text_color,
-    PillTone, RADIUS_MD, RADIUS_SM,
+    accent_border, accent_color, accent_tint, card, divider, elevated_color, empty_box, hairline,
+    muted_color, ok_color, pill, recessed_well, section_header, status_dot, subtle_color,
+    svg_icon, text_bright, text_color, warn_color, PillTone, RADIUS_MD, RADIUS_SM,
 };
 use super::{
     dim_meta_i18n, naming_style_label, preset_patch, ActiveTab, RulesSubTab, SteamFolioApp,
@@ -12,11 +12,13 @@ use super::{
 };
 use crate::models::default_dimension_order;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
-    div, prelude::*, px, rgb, rgba, Context, FontWeight, IntoElement, SharedString, Window,
+    div, prelude::*, px, rgb, rgba, uniform_list, Context, FontWeight, IntoElement, SharedString,
+    Window,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -74,6 +76,10 @@ impl SteamFolioApp {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.rules_sub_tab = tab;
+                    if tab == RulesSubTab::SortNames {
+                        this.refresh_env();
+                        this.refresh_sort_diff();
+                    }
                     cx.notify();
                 }))
         };
@@ -113,6 +119,13 @@ impl SteamFolioApp {
                                 format!("{} ({})", lang.t("已微调记录", "已微調紀錄", "Manual Edits"), edits_total),
                                 RulesSubTab::Edits,
                                 cx,
+                            ))
+                            .child(subtab_btn(
+                                "rst-sortnames",
+                                IconName::SortAscending,
+                                lang.t("排序名统一", "排序名稱統一", "Sort Names").into(),
+                                RulesSubTab::SortNames,
+                                cx,
                             )),
                     )
                     .child(
@@ -138,6 +151,7 @@ impl SteamFolioApp {
             RulesSubTab::Dims => self.render_rules_dims(cx).into_any_element(),
             RulesSubTab::Custom => self.render_rules_custom(cx).into_any_element(),
             RulesSubTab::Edits => self.render_rules_edits(cx).into_any_element(),
+            RulesSubTab::SortNames => self.render_rules_sort_names(cx).into_any_element(),
         };
 
         v_flex()
@@ -1591,5 +1605,802 @@ impl SteamFolioApp {
             .child(summary_bar)
             .child(game_edits_card)
             .child(col_edits_card)
+    }
+
+    fn render_rules_sort_names(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.ui_lang();
+        let sc = &self.config.sort_names;
+        let entity = cx.entity().clone();
+        let inp_series = self.sort_series_input.clone();
+
+        let game_name_map: HashMap<u64, String> = self
+            .all_games
+            .iter()
+            .map(|g| (g.app_id, g.display_name_for(&self.config.language)))
+            .collect();
+
+        // Top Config Card: Mode Selector + Clean/Protection Switches
+        let mode_options = [
+            ("english", lang.t("英文原名（推荐解决中英混排）", "英文原名（推薦解決中英混排）", "English Title (Recommended)")),
+            ("schinese", lang.t("简体中文（无译名回退英文）", "簡體中文（無譯名回退英文）", "Simplified Chinese")),
+            ("tchinese", lang.t("繁體中文（无译名回退简/英）", "繁體中文（無譯名回退簡/英）", "Traditional Chinese")),
+        ];
+
+        let cfg_card = card()
+            .w_full()
+            .gap(px(11.0))
+            .child(
+                h_flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(section_header(
+                        IconName::SortAscending,
+                        lang.t(
+                            "Steam 原生自定义排序名（云同步 · 兼容 steam-sort-as-display）",
+                            "Steam 原生自訂排序名稱（雲端同步 · 相容 steam-sort-as-display）",
+                            "Steam Native Custom Sort Names (Cloud-Synced · steam-sort-as-display ready)",
+                        ),
+                        lang.t(
+                            "写入 Steam 官方 cloud-storage-namespace-3.json：中文界面下也可按英文/简中/繁中统一排序，支持白名单与三部曲自定义覆写",
+                            "寫入 Steam 官方 cloud-storage-namespace-3.json：中文介面下也可按英文/簡中/繁中統一排序，支援白名單與三部曲自訂覆寫",
+                            "Writes Valve's native cloud-storage-namespace-3.json (`sa`): unify library sorting with symbol cleanup, whitelists & per-game overrides",
+                        ),
+                    ))
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("sn-refresh")
+                                .ghost()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label(lang.t("重新计算", "重新計算", "Recalculate"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_env();
+                                    this.refresh_sort_diff();
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_color())
+                            .child(lang.t("目标排序名语言：", "目標排序名稱語言：", "Target Language:")),
+                    )
+                    .child(
+                        recessed_well()
+                            .p(px(3.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .children(mode_options.into_iter().map(|(key, label)| {
+                                let is_on = sc.mode == key;
+                                div()
+                                    .id(SharedString::from(format!("sn-mode-{}", key)))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(RADIUS_SM)
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(if is_on {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .bg(if is_on {
+                                        accent_tint()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_on {
+                                        accent_border()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .text_color(if is_on { text_bright() } else { muted_color() })
+                                    .hover(|s| s.text_color(text_bright()))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_config_patch(
+                                            json!({"sort_names": {"mode": key}}),
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(18.0))
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.0))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().text_xs().text_color(text_color()).child(lang.t(
+                                        "智能清洗干扰符号（移除 ™ ® © (TM) 与多余空格）",
+                                        "智慧清洗干擾符號（移除 ™ ® © (TM) 與多餘空格）",
+                                        "Strip trademark symbols (™ ® © (TM)) & extra spaces",
+                                    )))
+                                    .child(
+                                        Switch::new("sn-sw-clean")
+                                            .small()
+                                            .checked(sc.clean_symbols)
+                                            .on_click(cx.listener(|this, checked, window, cx| {
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"clean_symbols": *checked}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().text_xs().text_color(text_color()).child(lang.t(
+                                        "仅写入有语言差异或含干扰符号的游戏（推荐）",
+                                        "僅寫入有語言差異或含干擾符號的遊戲（推薦）",
+                                        "Only write games differing from default title or containing symbols",
+                                    )))
+                                    .child(
+                                        Switch::new("sn-sw-diff")
+                                            .small()
+                                            .checked(sc.only_when_different)
+                                            .on_click(cx.listener(|this, checked, window, cx| {
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"only_when_different": *checked}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().text_xs().text_color(text_color()).child(lang.t(
+                                        "仅包含可见游戏（跳过工具 / 原声带 / 已隐藏）",
+                                        "僅包含可見遊戲（跳過工具 / 原聲帶 / 已隱藏）",
+                                        "Visible real games only (skip tools / OSTs / hidden)",
+                                    )))
+                                    .child(
+                                        Switch::new("sn-sw-games")
+                                            .small()
+                                            .checked(sc.games_only)
+                                            .on_click(cx.listener(|this, checked, window, cx| {
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"games_only": *checked}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.0))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().text_xs().text_color(text_color()).child(lang.t(
+                                        "保护 Steam 中已手动填写的排序名（默认开启）",
+                                        "保護 Steam 中已手動填寫的排序名稱（預設開啟）",
+                                        "Protect existing manual sort names set in Steam",
+                                    )))
+                                    .child(
+                                        Switch::new("sn-sw-preserve")
+                                            .small()
+                                            .checked(sc.preserve_manual_sort_names)
+                                            .on_click(cx.listener(|this, checked, window, cx| {
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"preserve_manual_sort_names": *checked}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().text_xs().text_color(text_color()).child(lang.t(
+                                        "移除英文前置冠词（The / A / An，联动显示插件建议关闭）",
+                                        "移除英文前置冠詞（The / A / An，聯動顯示外掛建議關閉）",
+                                        "Strip leading English articles (The / A / An; keep off for display plugins)",
+                                    )))
+                                    .child(
+                                        Switch::new("sn-sw-articles")
+                                            .small()
+                                            .checked(sc.strip_leading_articles)
+                                            .on_click(cx.listener(|this, checked, window, cx| {
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"strip_leading_articles": *checked}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    ),
+            );
+
+        // Left Column: Whitelist (Series + Single Games) & Custom Overrides
+        let wl_series = sc.whitelist_series.clone();
+        let wl_ids = sc.whitelist_app_ids.clone();
+        let mut ov_list: Vec<(String, String)> = sc
+            .custom_overrides
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        ov_list.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let left_col = card()
+            .w(px(390.0))
+            .flex_shrink_0()
+            .gap(px(12.0))
+            .child(section_header(
+                IconName::Star,
+                lang.t("白名单与自定义覆写", "白名單與自訂覆寫", "Whitelists & Custom Overrides"),
+                lang.t(
+                    "白名单内的系列/游戏将保持原排序；也可给古墓三部曲等特例指定精确排序名（支持从游戏详情或右侧预览一键设置）",
+                    "白名單內的系列/遊戲將保持原排序；也可給古墓三部曲等特例指定精確排序名稱（支援從遊戲詳情或右側預覽一鍵設定）",
+                    "Whitelisted series/games stay untouched; custom overrides let you order trilogies like Tomb Raider 01/02/03",
+                ),
+            ))
+            // Series Whitelist
+            .child(
+                v_flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_bright())
+                            .child(format!(
+                                "{} ({})",
+                                lang.t("系列关键词白名单", "系列關鍵字白名單", "Series Keyword Whitelist"),
+                                wl_series.len()
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.0))
+                            .child(div().flex_1().child(Input::new(&self.sort_series_input).small()))
+                            .child(
+                                Button::new("sn-add-series")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(lang.t("添加", "新增", "Add"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let kw = inp_series.read(cx).value().trim().to_string();
+                                        if kw.is_empty() {
+                                            return;
+                                        }
+                                        inp_series.update(cx, |s, cx| s.set_value("", window, cx));
+                                        let mut next = this.config.sort_names.whitelist_series.clone();
+                                        if !next.iter().any(|x| x.eq_ignore_ascii_case(&kw)) {
+                                            next.push(kw.clone());
+                                        }
+                                        this.apply_config_patch(
+                                            json!({"sort_names": {"whitelist_series": next}}),
+                                            Some(lang.t("已加入系列白名单", "已加入系列白名單", "Added series to whitelist")),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .when(!wl_series.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(wl_series.into_iter().enumerate().map(|(i, kw)| {
+                                    let kw_del = kw.clone();
+                                    Button::new(("sn-del-ser", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(format!("{} ×", kw))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let mut next = this.config.sort_names.whitelist_series.clone();
+                                            next.retain(|x| x != &kw_del);
+                                            this.apply_config_patch(
+                                                json!({"sort_names": {"whitelist_series": next}}),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                })),
+                        )
+                    }),
+            )
+            .child(divider())
+            // Single-Game Whitelist
+            .child(
+                v_flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_bright())
+                            .child(format!(
+                                "{} ({})",
+                                lang.t("单游戏白名单", "單遊戲白名單", "Whitelisted Games"),
+                                wl_ids.len()
+                            )),
+                    )
+                    .child(if wl_ids.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(subtle_color())
+                            .child(lang.t(
+                                "可在右侧预览列表或游戏详情抽屉中一键加入白名单",
+                                "可在右側預覽清單或遊戲詳情抽屜中一鍵加入白名單",
+                                "Click the whitelist action in the preview table or Game Inspector",
+                            ))
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .gap(px(4.0))
+                            .max_h(px(120.0))
+                            .overflow_y_scrollbar()
+                            .children(wl_ids.into_iter().enumerate().map(|(i, aid)| {
+                                let title = game_name_map
+                                    .get(&aid)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("AppID {}", aid));
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(RADIUS_SM)
+                                    .bg(rgba(0x070b13b8))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(text_color())
+                                            .child(format!("{} (#{})", title, aid)),
+                                    )
+                                    .child(
+                                        Button::new(("sn-del-wl", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let mut next = this.config.sort_names.whitelist_app_ids.clone();
+                                                next.retain(|&x| x != aid);
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"whitelist_app_ids": next}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            .child(divider())
+            // Custom Overrides
+            .child(
+                v_flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_bright())
+                            .child(format!(
+                                "{} ({})",
+                                lang.t("自定义排序名覆写", "自訂排序名稱覆寫", "Custom Sort Name Overrides"),
+                                ov_list.len()
+                            )),
+                    )
+                    .child(if ov_list.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(subtle_color())
+                            .child(lang.t(
+                                "在游戏详情抽屉底部或点击右侧预览项「详情」，即可为单款游戏指定精确排序名（如 Tomb Raider 01）",
+                                "在遊戲詳情抽屜底部或點擊右側預覽項「詳情」，即可為單款遊戲指定精確排序名稱（如 Tomb Raider 01）",
+                                "Open any game in Inspector to set an explicit sort name (e.g. Tomb Raider 01)",
+                            ))
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .gap(px(4.0))
+                            .max_h(px(140.0))
+                            .overflow_y_scrollbar()
+                            .children(ov_list.into_iter().enumerate().map(|(i, (k, val))| {
+                                let title = k
+                                    .parse::<u64>()
+                                    .ok()
+                                    .and_then(|aid| game_name_map.get(&aid).cloned())
+                                    .unwrap_or_else(|| format!("AppID {}", k));
+                                let k_del = k.clone();
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(RADIUS_SM)
+                                    .bg(rgba(0x070b13b8))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_color())
+                                                    .truncate()
+                                                    .child(format!("{} (#{})", title, k)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ok_color())
+                                                    .truncate()
+                                                    .child(format!("→ {}", val)),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(("sn-del-ov", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let mut next = this.config.sort_names.custom_overrides.clone();
+                                                next.remove(&k_del);
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"custom_overrides": next}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
+            );
+
+        // Right Column: Live Dry-Run Diff Preview + Safe Apply / Clear Managed
+        let q = self
+            .sort_diff_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let filtered_indices: Vec<usize> = self
+            .sort_diff
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                q.is_empty()
+                    || it.display_name.to_lowercase().contains(&q)
+                    || it.english_name.to_lowercase().contains(&q)
+                    || it.new_sort_as.to_lowercase().contains(&q)
+                    || it.old_sort_as.to_lowercase().contains(&q)
+                    || it.app_id.to_string().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let filtered_count = filtered_indices.len();
+        let managed_count = sc.managed_app_ids.len();
+        let pending_changes = self.sort_diff.create + self.sort_diff.update + self.sort_diff.delete;
+        let has_steam_path = !self.active_steam_path.trim().is_empty();
+
+        let preview_list = if let Some(ref err) = self.sort_diff.error {
+            empty_box(err.clone()).into_any_element()
+        } else if filtered_indices.is_empty() {
+            empty_box(lang.t(
+                "当前规则下暂无匹配的排序名变更项（请先在「扫描库」扫描游戏库）",
+                "目前規則下暫無符合的排序名稱變更項（請先在「掃描遊戲庫」掃描遊戲庫）",
+                "No matching sort-name items (scan your library first)",
+            ))
+            .into_any_element()
+        } else {
+            let e_list = entity.clone();
+            let idxs = std::sync::Arc::new(filtered_indices);
+            div()
+                .relative()
+                .h(px(340.0))
+                .w_full()
+                .child(
+                    uniform_list("sort-diff-vlist", filtered_count, move |range, _, cx| {
+                        let app = e_list.read(cx);
+                        let row_lang = app.ui_lang();
+                        let mut out = Vec::with_capacity(range.len());
+                        for r_idx in range {
+                            let Some(&item_idx) = idxs.get(r_idx) else {
+                                continue;
+                            };
+                            let Some(item) = app.sort_diff.items.get(item_idx) else {
+                                continue;
+                            };
+                            let aid = item.app_id;
+                            let (badge_txt, tone) = match item.action.as_str() {
+                                "create" => (row_lang.t("新增", "新增", "Create"), PillTone::Ok),
+                                "update" => (row_lang.t("更新", "更新", "Update"), PillTone::Accent),
+                                "delete" => (row_lang.t("移除", "移除", "Remove"), PillTone::Danger),
+                                "preserve_manual" => (row_lang.t("保留手动", "保留手動", "Manual"), PillTone::Warn),
+                                "whitelisted" => (row_lang.t("白名单", "白名單", "Whitelist"), PillTone::Muted),
+                                _ => (row_lang.t("无变化", "無變化", "Same"), PillTone::Muted),
+                            };
+                            let arrow_text = match item.action.as_str() {
+                                "create" => format!("→ {}", item.new_sort_as),
+                                "update" => format!("{} → {}", item.old_sort_as, item.new_sort_as),
+                                "delete" => format!("{} → (清除)", item.old_sort_as),
+                                "preserve_manual" => item.old_sort_as.clone(),
+                                "whitelisted" => item.reason.clone(),
+                                _ => item.new_sort_as.clone(),
+                            };
+                            let is_wl = app.config.sort_names.whitelist_app_ids.contains(&aid);
+                            let e_wl = e_list.clone();
+                            let e_ins = e_list.clone();
+
+                            out.push(
+                                h_flex()
+                                    .h(px(40.0))
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px(px(10.0))
+                                    .border_b_1()
+                                    .border_color(hairline())
+                                    .hover(|s| s.bg(rgba(0xffffff05)))
+                                    .child(div().w(px(74.0)).flex_shrink_0().child(pill(badge_txt, tone)))
+                                    .child(
+                                        div()
+                                            .w(px(185.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(text_bright())
+                                            .child(item.display_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(if matches!(item.action.as_str(), "create" | "update") {
+                                                ok_color()
+                                            } else {
+                                                muted_color()
+                                            })
+                                            .child(arrow_text),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                Button::new(("sn-row-wl", r_idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(if is_wl { IconName::Check } else { IconName::EyeOff })
+                                                    .on_click(move |_, window, cx| {
+                                                        e_wl.update(cx, |this, cx| {
+                                                            let mut wl = this.config.sort_names.whitelist_app_ids.clone();
+                                                            if wl.contains(&aid) {
+                                                                wl.retain(|&x| x != aid);
+                                                            } else {
+                                                                wl.push(aid);
+                                                                wl.sort_unstable();
+                                                            }
+                                                            this.apply_config_patch(
+                                                                json!({"sort_names": {"whitelist_app_ids": wl}}),
+                                                                None,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new(("sn-row-ins", r_idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Inspector)
+                                                    .on_click(move |_, window, cx| {
+                                                        e_ins.update(cx, |this, cx| {
+                                                            this.switch_tab(ActiveTab::Library, cx);
+                                                            this.open_game_inspector_sheet(aid, window, cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        out
+                    })
+                    .size_full()
+                    .track_scroll(&self.sort_diff_scroll),
+                )
+                .child(Scrollbar::vertical(&self.sort_diff_scroll))
+                .into_any_element()
+        };
+
+        let right_col = card()
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.0))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(pill(format!("{} {}", lang.t("新增", "新增", "Create"), self.sort_diff.create), PillTone::Ok))
+                    .child(pill(format!("{} {}", lang.t("更新", "更新", "Update"), self.sort_diff.update), PillTone::Accent))
+                    .child(pill(format!("{} {}", lang.t("移除", "移除", "Remove"), self.sort_diff.delete), PillTone::Danger))
+                    .child(pill(format!("{} {}", lang.t("保留手动", "保留手動", "Manual"), self.sort_diff.preserve_manual), PillTone::Warn))
+                    .child(pill(format!("{} {}", lang.t("白名单", "白名單", "Whitelist"), self.sort_diff.whitelisted), PillTone::Muted)),
+            )
+            .child(Input::new(&self.sort_diff_search_input).small().cleanable(true))
+            .child(
+                v_flex()
+                    .w_full()
+                    .border_1()
+                    .border_color(hairline())
+                    .rounded(RADIUS_MD)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .bg(elevated_color())
+                            .border_b_1()
+                            .border_color(hairline())
+                            .gap(px(8.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted_color())
+                            .child(div().w(px(74.0)).flex_shrink_0().child(lang.t("动作", "動作", "Action")))
+                            .child(div().w(px(185.0)).flex_shrink_0().child(lang.t("游戏", "遊戲", "Game")))
+                            .child(div().flex_1().min_w_0().child(lang.t("目标排序名 (sa)", "目標排序名稱 (sa)", "Target Sort Name (sa)")))
+                            .child(div().w(px(58.0)).flex_shrink_0().child(lang.t("操作", "操作", "Ops"))),
+                    )
+                    .child(preview_list),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .flex_wrap()
+                    .pt(px(2.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(status_dot(if !has_steam_path || self.steam_running {
+                                warn_color()
+                            } else {
+                                ok_color()
+                            }))
+                            .child(div().text_xs().text_color(muted_color()).child(if !has_steam_path {
+                                lang.t("未检测到 Steam", "未偵測到 Steam", "Steam not found")
+                            } else if self.steam_running {
+                                lang.t("Steam 运行中（请先退出）", "Steam 執行中（請先結束）", "Steam running (exit first)")
+                            } else {
+                                lang.t("可安全写入 namespace-3", "可安全寫入 namespace-3", "Safe to write namespace-3")
+                            }))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .pl(px(6.0))
+                                    .child(div().text_xs().text_color(subtle_color()).child(lang.t("强制写入", "強制寫入", "Force")))
+                                    .child(
+                                        Switch::new("sn-force-write")
+                                            .small()
+                                            .checked(self.force_write)
+                                            .on_click(cx.listener(|this, checked, _, cx| {
+                                                this.force_write = *checked;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("sn-clear-managed")
+                                    .danger()
+                                    .small()
+                                    .icon(IconName::Undo2)
+                                    .disabled(managed_count == 0)
+                                    .label(match lang {
+                                        crate::i18n::UiLang::ZhCn => format!("清除托管 ({})", managed_count),
+                                        crate::i18n::UiLang::ZhTw => format!("清除託管 ({})", managed_count),
+                                        crate::i18n::UiLang::En => format!("Clear Managed ({})", managed_count),
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.execute_apply_sort_names(true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("sn-apply-steam")
+                                    .primary()
+                                    .small()
+                                    .icon(gpui_kit::assets::IconName::HardDriveUpload)
+                                    .disabled(pending_changes == 0)
+                                    .label(lang.t(
+                                        "自动备份并写入排序名",
+                                        "自動備份並寫入排序名稱",
+                                        "Backup & Write Sort Names",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.execute_apply_sort_names(false, window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+
+        v_flex()
+            .w_full()
+            .gap(px(14.0))
+            .child(cfg_card)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(14.0))
+                    .items_start()
+                    .child(left_col)
+                    .child(right_col),
+            )
     }
 }

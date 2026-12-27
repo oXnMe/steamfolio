@@ -1155,7 +1155,11 @@ async fn test_mcp_jsonrpc_and_http_endpoint_workflow() {
     )
     .await
     .unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 10);
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11);
+    assert!(tools
+        .iter()
+        .any(|t| t["name"].as_str() == Some("manage_sort_names")));
 
     // Notification returns None
     assert!(steamfolio::mcp::handle_mcp_jsonrpc(
@@ -3001,4 +3005,207 @@ async fn test_mcp_v105_sort_tiered_search_move_and_manual_edits() {
     assert_eq!(v_single, "1.0.6");
     assert!(!notes_single.contains("## [v1.0.6]"));
     assert!(notes_single.contains("MCP 能力对齐"));
+}
+
+#[tokio::test]
+async fn test_steam_native_sort_names_ns3_cleaning_whitelist_overrides_and_mcp() {
+    use steamfolio::local_reader::parse_cloud_sort_names;
+    use steamfolio::mcp::handle_mcp_jsonrpc;
+    use steamfolio::models::SortNameConfig;
+    use steamfolio::steam_writer::{clean_sort_name, compute_desired_sort_name, SteamCollectionWriter};
+
+    // 1. Symbol & article cleaning
+    assert_eq!(clean_sort_name("The Sims™ 3 (TM)", true, false), "The Sims 3");
+    assert_eq!(clean_sort_name("The Witcher® 3: Wild Hunt", true, true), "Witcher 3: Wild Hunt");
+    assert_eq!(clean_sort_name("黑神话：悟空™", true, false), "黑神话：悟空");
+    assert_eq!(clean_sort_name("Medal of Honor(TM)  Airborne", true, false), "Medal of Honor Airborne");
+
+    // 2. Multi-language sort name computation + series whitelist + custom override (Tomb Raider trilogy)
+    let mut cfg = SortNameConfig::default();
+    cfg.whitelist_series = vec!["Tomb Raider".into(), "古墓丽影".into()];
+    cfg.custom_overrides.insert("203160".into(), "Tomb Raider 01".into());
+
+    let mut wukong = GameRecord::new(2358720);
+    wukong.name = "Black Myth: Wukong".into();
+    wukong.name_schinese = "黑神话：悟空".into();
+    wukong.name_tchinese = "黑神話：悟空".into();
+    wukong.localized_name = "黑神话：悟空".into();
+
+    let mut tr1 = GameRecord::new(203160);
+    tr1.name = "Tomb Raider".into();
+    tr1.localized_name = "古墓丽影".into();
+
+    let mut tr2 = GameRecord::new(391220);
+    tr2.name = "Rise of the Tomb Raider™".into();
+    tr2.localized_name = "古墓丽影：崛起".into();
+
+    let mut sims3 = GameRecord::new(47890);
+    sims3.name = "The Sims™ 3".into();
+
+    let mut hades = GameRecord::new(1145360);
+    hades.name = "Hades".into();
+
+    // English mode: wukong -> Black Myth: Wukong, sims3 -> The Sims 3 (symbol cleaned), hades -> None (already clean English)
+    assert_eq!(
+        compute_desired_sort_name(&wukong, &cfg).map(|x| x.0),
+        Some("Black Myth: Wukong".to_string())
+    );
+    assert_eq!(
+        compute_desired_sort_name(&sims3, &cfg).map(|x| x.0),
+        Some("The Sims 3".to_string())
+    );
+    assert_eq!(compute_desired_sort_name(&hades, &cfg), None);
+    // tr1 has explicit custom override -> wins over series whitelist!
+    assert_eq!(
+        compute_desired_sort_name(&tr1, &cfg).map(|x| x.0),
+        Some("Tomb Raider 01".to_string())
+    );
+    // tr2 is in whitelisted series without override -> skipped!
+    assert_eq!(compute_desired_sort_name(&tr2, &cfg), None);
+
+    // Simplified & Traditional Chinese modes
+    let mut cfg_sc = SortNameConfig::default();
+    cfg_sc.mode = "schinese".into();
+    assert_eq!(
+        compute_desired_sort_name(&wukong, &cfg_sc).map(|x| x.0),
+        Some("黑神话：悟空".to_string())
+    );
+    let mut cfg_tc = SortNameConfig::default();
+    cfg_tc.mode = "tchinese".into();
+    assert_eq!(
+        compute_desired_sort_name(&wukong, &cfg_tc).map(|x| x.0),
+        Some("黑神話：悟空".to_string())
+    );
+
+    // 3. End-to-end namespace-3.json & cloud-storage-namespaces.json write, manual protection, tombstone delete & rollback
+    let tmp = TempDir::new().unwrap();
+    let userdata = tmp.path().join("userdata/12345");
+    let cs_dir = userdata.join("config/cloudstorage");
+    let backup_root = tmp.path().join("backups");
+    fs::create_dir_all(&cs_dir).unwrap();
+
+    // Seed existing Steam cloud-storage-namespaces.json and an existing user-manual sort name for 999000
+    fs::write(
+        cs_dir.join("cloud-storage-namespaces.json"),
+        r#"[[1,"9772"],[3,"1"],[4,"0"]]"#,
+    )
+    .unwrap();
+    fs::write(
+        cs_dir.join("cloud-storage-namespace-3.json"),
+        r#"[["999000",{"key":"999000","timestamp":1700000000,"value":"{\"sa\":\"My Manual Sort\"}","version":"1"}]]"#,
+    )
+    .unwrap();
+
+    let mut manual_game = GameRecord::new(999000);
+    manual_game.name = "Manual Game".into();
+    manual_game.localized_name = "手动排序游戏".into();
+
+    let mut games = BTreeMap::new();
+    games.insert(2358720, wukong);
+    games.insert(203160, tr1);
+    games.insert(391220, tr2);
+    games.insert(47890, sims3);
+    games.insert(999000, manual_game);
+
+    let writer = SteamCollectionWriter::new(&userdata, &backup_root, 12345);
+    let preview = writer.preview_sort_names_diff(&games, &cfg, false).unwrap();
+    assert_eq!(preview["summary"]["create"], 3); // 2358720, 203160, 47890
+    assert_eq!(preview["summary"]["preserve_manual"], 1); // 999000 preserved!
+    assert_eq!(preview["summary"]["whitelisted"], 1); // 391220 whitelisted!
+
+    let (res, managed_ids) = writer.apply_sort_names(&games, &cfg, true, false).unwrap();
+    assert_eq!(res["success"], true);
+    assert_eq!(res["mutated_count"], 3);
+    assert_eq!(managed_ids, vec![47890, 203160, 2358720]);
+
+    // Verify exact namespace-3.json entries & namespaces.json bumped [3, "4"] while preserving [1, "9772"]
+    let (parsed_sa, _) = parse_cloud_sort_names(&writer.cloud_ns3_path).unwrap();
+    assert_eq!(parsed_sa.get(&2358720).map(String::as_str), Some("Black Myth: Wukong"));
+    assert_eq!(parsed_sa.get(&203160).map(String::as_str), Some("Tomb Raider 01"));
+    assert_eq!(parsed_sa.get(&47890).map(String::as_str), Some("The Sims 3"));
+    assert_eq!(parsed_sa.get(&999000).map(String::as_str), Some("My Manual Sort"));
+    assert!(!parsed_sa.contains_key(&391220));
+
+    let ns_idx: Value =
+        serde_json::from_str(&fs::read_to_string(&writer.namespaces_path).unwrap()).unwrap();
+    assert_eq!(ns_idx[0], json!([1, "9772"]));
+    assert_eq!(ns_idx[1], json!([3, "4"]));
+    assert_eq!(ns_idx[2], json!([4, "0"]));
+
+    // Clear ONLY SteamFolio-managed sort names -> tombstones written, manual 999000 untouched, ns3 version bumped to "7"!
+    cfg.managed_app_ids = managed_ids;
+    let (clr_res, managed_after_clr) = writer.apply_sort_names(&games, &cfg, true, true).unwrap();
+    assert_eq!(clr_res["mutated_count"], 3);
+    assert!(managed_after_clr.is_empty());
+
+    let (parsed_after_clr, raw_after_clr) = parse_cloud_sort_names(&writer.cloud_ns3_path).unwrap();
+    assert_eq!(parsed_after_clr.len(), 1);
+    assert_eq!(parsed_after_clr.get(&999000).map(String::as_str), Some("My Manual Sort"));
+    // Verify exact Valve tombstone `is_deleted: true`
+    let tomb = raw_after_clr
+        .iter()
+        .find(|e| e[0].as_str() == Some("2358720"))
+        .expect("tombstone entry for 2358720 must exist");
+    assert_eq!(tomb[1]["is_deleted"], true);
+
+    let ns_idx2: Value =
+        serde_json::from_str(&fs::read_to_string(&writer.namespaces_path).unwrap()).unwrap();
+    assert_eq!(ns_idx2[1], json!([3, "7"]));
+
+    // Rollback to pre-clear backup restores all 3 sort names!
+    let bak_id = clr_res["backup"]["backup_id"].as_str().unwrap();
+    writer.rollback(bak_id, true).unwrap();
+    let (parsed_restored, _) = parse_cloud_sort_names(&writer.cloud_ns3_path).unwrap();
+    assert_eq!(parsed_restored.get(&2358720).map(String::as_str), Some("Black Myth: Wukong"));
+
+    // 4. MCP `manage_sort_names` end-to-end test
+    let steam_root = tmp.path().join("steam_mcp");
+    let data_dir = tmp.path().join("data_mcp");
+    let (sid64, _) = create_mock_steam_dir(&steam_root);
+    let svc = Arc::new(SteamCateService::new(Some(&data_dir)).unwrap());
+    svc.update_config_patch(&json!({
+        "steam_path": steam_root.to_string_lossy(),
+        "steam_id64": sid64,
+    }))
+    .unwrap();
+    svc.scan_and_enrich(true, None, None).await.unwrap();
+
+    let r_ov = handle_mcp_jsonrpc(
+        &svc,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_sort_names",
+                "arguments": {
+                    "action": "set_override",
+                    "overrides": { "292030": "Witcher 03" }
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_ov["result"]["isError"], false);
+
+    let r_apply = handle_mcp_jsonrpc(
+        &svc,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_sort_names",
+                "arguments": { "action": "apply", "force": true }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_apply["result"]["isError"], false);
+    assert_eq!(
+        svc.state.read().unwrap().games[&292030].steam_sort_as,
+        "Witcher 03"
+    );
 }

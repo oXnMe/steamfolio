@@ -274,7 +274,12 @@ impl SteamCateService {
         let mut merged = serde_json::to_value(&st.config)?;
         if let (Some(base_obj), Some(patch_obj)) = (merged.as_object_mut(), patch.as_object()) {
             for (k, v) in patch_obj {
-                if (k == "dimensions" || k == "ai" || k == "igdb" || k == "open_wiki" || k == "mcp")
+                if (k == "dimensions"
+                    || k == "ai"
+                    || k == "igdb"
+                    || k == "open_wiki"
+                    || k == "mcp"
+                    || k == "sort_names")
                     && v.is_object()
                 {
                     if let Some(sub_base) = base_obj.get_mut(k).and_then(|x| x.as_object_mut()) {
@@ -290,6 +295,10 @@ impl SteamCateService {
         let mut next_cfg: AppConfig = serde_json::from_value(merged)?;
         next_cfg.manual_add.retain(|_, v| !v.is_empty());
         next_cfg.manual_exclude.retain(|_, v| !v.is_empty());
+        next_cfg
+            .sort_names
+            .custom_overrides
+            .retain(|_, v| !v.trim().is_empty());
         save_config(&next_cfg, &self.config_path)?;
         st.config = next_cfg.clone();
         if !st.games.is_empty() {
@@ -872,6 +881,40 @@ impl SteamCateService {
             &self.backup_root,
             account.account_id,
         ))
+    }
+
+    pub fn preview_sort_names(&self, clear_managed_only: bool) -> Result<Value> {
+        let writer = self.get_writer()?;
+        let (games, sort_cfg) = {
+            let st = self.state.read().unwrap();
+            (st.games.clone(), st.config.sort_names.clone())
+        };
+        writer.preview_sort_names_diff(&games, &sort_cfg, clear_managed_only)
+    }
+
+    pub fn apply_sort_names(&self, force: bool, clear_managed_only: bool) -> Result<Value> {
+        let writer = self.get_writer()?;
+        let (games, sort_cfg) = {
+            let st = self.state.read().unwrap();
+            (st.games.clone(), st.config.sort_names.clone())
+        };
+        let (result, next_managed) =
+            writer.apply_sort_names(&games, &sort_cfg, force, clear_managed_only)?;
+
+        // Persist updated managed_app_ids and refresh in-memory `steam_sort_as`
+        let fresh_sa = crate::local_reader::parse_cloud_sort_names(&writer.cloud_ns3_path)
+            .map(|(m, _)| m)
+            .unwrap_or_default();
+        {
+            let mut st = self.state.write().unwrap();
+            st.config.sort_names.managed_app_ids = next_managed;
+            let _ = save_config(&st.config, &self.config_path);
+            for rec in st.games.values_mut() {
+                rec.steam_sort_as = fresh_sa.get(&rec.app_id).cloned().unwrap_or_default();
+            }
+        }
+        self.save_snapshot();
+        Ok(result)
     }
 
     pub fn preview_diff(&self, replace_manual: bool) -> Result<Value> {

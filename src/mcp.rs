@@ -241,6 +241,38 @@ pub fn mcp_tool_definitions() -> Value {
                     }
                 }
             }
+        },
+        {
+            "name": "manage_sort_names",
+            "description": "管理 Steam 原生自定义排序名（cloud-storage-namespace-3.json，云同步且天然兼容 steam-sort-as-display 插件）：支持一键按英文原名/简体中文/繁體中文生成排序名并清洗 ™®© 符号、设置单游戏或系列白名单、为特定游戏/三部曲设置自定义排序名覆写、Dry-Run 预览、自动备份原子写入以及一键清除 SteamFolio 写入的排序名。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["preview", "configure", "whitelist", "unwhitelist", "set_override", "remove_override", "apply", "clear_managed"],
+                        "description": "操作类型：preview（预览变更）、configure（修改模式/清洗/保护配置）、whitelist/unwhitelist（添加或移除单游戏/系列白名单）、set_override/remove_override（设置或移除单游戏自定义排序名）、apply（写入 Steam）、clear_managed（清除 SteamFolio 写入的排序名）"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["english", "schinese", "tchinese"],
+                        "description": "configure：目标排序名语言模式"
+                    },
+                    "clean_symbols": { "type": "boolean", "description": "configure：是否清洗 ™ ® © (TM) (R) 等干扰符号" },
+                    "strip_leading_articles": { "type": "boolean", "description": "configure：是否移除英文前置冠词 The/A/An" },
+                    "only_when_different": { "type": "boolean", "description": "configure：是否仅对有中英文差异或含干扰符号的游戏写入" },
+                    "games_only": { "type": "boolean", "description": "configure：是否仅包含可见游戏" },
+                    "preserve_manual_sort_names": { "type": "boolean", "description": "configure：是否保护用户在 Steam 中已手动设置的排序名" },
+                    "app_ids": { "type": "array", "items": { "type": "integer" }, "description": "whitelist/unwhitelist：AppID 列表" },
+                    "series": { "type": "array", "items": { "type": "string" }, "description": "whitelist/unwhitelist：系列关键词列表（如 [\"Tomb Raider\", \"古墓丽影\"]）" },
+                    "app_id": { "type": "integer", "description": "set_override/remove_override：单个游戏 AppID" },
+                    "sort_name": { "type": "string", "description": "set_override：自定义排序名" },
+                    "overrides": { "type": "object", "description": "set_override：批量自定义排序名映射，如 {\"203160\": \"Tomb Raider 01\", \"391220\": \"Tomb Raider 02\"}" },
+                    "force": { "type": "boolean", "default": false, "description": "apply/clear_managed：是否忽略 Steam 运行检测强制写入" },
+                    "limit": { "type": "integer", "default": 50, "description": "preview：最多返回的明细条数（默认 50，最大 200）" }
+                }
+            }
         }
     ])
 }
@@ -303,7 +335,9 @@ pub async fn handle_mcp_jsonrpc(service: &Arc<SteamCateService>, req: Value) -> 
 
             match execute_tool(service, tool_name, &args).await {
                 Ok(data) => {
-                    if is_mutating_tool(tool_name) {
+                    let is_sort_mutating = tool_name == "manage_sort_names"
+                        && args.get("action").and_then(|v| v.as_str()) != Some("preview");
+                    if is_mutating_tool(tool_name) || is_sort_mutating {
                         service.notify_mcp_change(tool_name);
                     }
                     let pretty = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
@@ -545,6 +579,7 @@ async fn execute_tool(
                     "app_id": g.app_id,
                     "name": g.name,
                     "localized_name": g.localized_name,
+                    "steam_sort_as": g.steam_sort_as,
                     "app_type": g.app_type,
                     "playtime_hours": (g.playtime_minutes as f64 / 60.0 * 10.0).round() / 10.0,
                     "last_played": g.last_played,
@@ -1019,6 +1054,156 @@ async fn execute_tool(
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
             service.apply_to_steam_checked(replace_manual, force, plan_hash)
+        }
+
+        "manage_sort_names" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let cfg = service.get_config();
+            match action {
+                "preview" => {
+                    let mut diff = service.preview_sort_names(false)?;
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(50)
+                        .clamp(1, 200) as usize;
+                    let counts = diff
+                        .get_mut("items")
+                        .and_then(|v| v.as_array_mut())
+                        .map(|items| {
+                            let total = items.len();
+                            items.truncate(limit);
+                            (total, items.len())
+                        });
+                    if let Some((total, returned)) = counts {
+                        if let Some(obj) = diff.as_object_mut() {
+                            obj.insert("total_items".to_string(), json!(total));
+                            obj.insert("returned_items".to_string(), json!(returned));
+                        }
+                    }
+                    Ok(diff)
+                }
+                "configure" => {
+                    let mut patch_map = serde_json::Map::new();
+                    for k in [
+                        "mode",
+                        "clean_symbols",
+                        "strip_leading_articles",
+                        "only_when_different",
+                        "games_only",
+                        "preserve_manual_sort_names",
+                    ] {
+                        if let Some(v) = args.get(k) {
+                            patch_map.insert(k.to_string(), v.clone());
+                        }
+                    }
+                    let updated =
+                        service.update_config_patch(&json!({ "sort_names": patch_map }))?;
+                    Ok(json!({ "ok": true, "sort_names": updated.sort_names }))
+                }
+                "whitelist" | "unwhitelist" => {
+                    let is_add = action == "whitelist";
+                    let mut wl_ids = cfg.sort_names.whitelist_app_ids;
+                    let mut wl_series = cfg.sort_names.whitelist_series;
+
+                    if let Some(aid) = args.get("app_id").and_then(|v| v.as_u64()) {
+                        if is_add {
+                            if !wl_ids.contains(&aid) {
+                                wl_ids.push(aid);
+                            }
+                        } else {
+                            wl_ids.retain(|&x| x != aid);
+                        }
+                    }
+                    if let Some(arr) = args.get("app_ids").and_then(|v| v.as_array()) {
+                        for aid in arr.iter().filter_map(|v| v.as_u64()) {
+                            if is_add {
+                                if !wl_ids.contains(&aid) {
+                                    wl_ids.push(aid);
+                                }
+                            } else {
+                                wl_ids.retain(|&x| x != aid);
+                            }
+                        }
+                    }
+                    if let Some(arr) = args.get("series").and_then(|v| v.as_array()) {
+                        for s in arr.iter().filter_map(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                            if is_add {
+                                if !wl_series.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                                    wl_series.push(s.to_string());
+                                }
+                            } else {
+                                wl_series.retain(|x| !x.eq_ignore_ascii_case(s));
+                            }
+                        }
+                    }
+                    wl_ids.sort_unstable();
+                    let updated = service.update_config_patch(&json!({
+                        "sort_names": {
+                            "whitelist_app_ids": wl_ids,
+                            "whitelist_series": wl_series,
+                        }
+                    }))?;
+                    Ok(json!({
+                        "ok": true,
+                        "whitelist_app_ids": updated.sort_names.whitelist_app_ids,
+                        "whitelist_series": updated.sort_names.whitelist_series,
+                    }))
+                }
+                "set_override" => {
+                    let mut ov = cfg.sort_names.custom_overrides;
+                    if let (Some(aid), Some(sn)) = (
+                        args.get("app_id").and_then(|v| v.as_u64()),
+                        args.get("sort_name").and_then(|v| v.as_str()),
+                    ) {
+                        let t = sn.trim();
+                        if !t.is_empty() {
+                            ov.insert(aid.to_string(), t.to_string());
+                        }
+                    }
+                    if let Some(map) = args.get("overrides").and_then(|v| v.as_object()) {
+                        for (k, v) in map {
+                            if let Some(s) = v.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                ov.insert(k.trim().to_string(), s.to_string());
+                            }
+                        }
+                    }
+                    let updated = service.update_config_patch(&json!({
+                        "sort_names": { "custom_overrides": ov }
+                    }))?;
+                    Ok(json!({
+                        "ok": true,
+                        "custom_overrides": updated.sort_names.custom_overrides,
+                    }))
+                }
+                "remove_override" => {
+                    let mut ov = cfg.sort_names.custom_overrides;
+                    if let Some(aid) = args.get("app_id").and_then(|v| v.as_u64()) {
+                        ov.remove(&aid.to_string());
+                    }
+                    if let Some(arr) = args.get("app_ids").and_then(|v| v.as_array()) {
+                        for aid in arr.iter().filter_map(|v| v.as_u64()) {
+                            ov.remove(&aid.to_string());
+                        }
+                    }
+                    let updated = service.update_config_patch(&json!({
+                        "sort_names": { "custom_overrides": ov }
+                    }))?;
+                    Ok(json!({
+                        "ok": true,
+                        "custom_overrides": updated.sort_names.custom_overrides,
+                    }))
+                }
+                "apply" => {
+                    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    service.apply_sort_names(force, false)
+                }
+                "clear_managed" => {
+                    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    service.apply_sort_names(force, true)
+                }
+                other => anyhow::bail!("未知 manage_sort_names action: {}", other),
+            }
         }
 
         other => anyhow::bail!("未知工具: {}", other),

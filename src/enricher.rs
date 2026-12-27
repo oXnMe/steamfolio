@@ -2523,6 +2523,29 @@ pub fn apply_steamcmd_payload(
         }
     }
 
+    if let Some(loc_map) = common.get("name_localized").and_then(|v| v.as_object()) {
+        if rec.name_schinese.is_empty() {
+            if let Some(zh) = loc_map
+                .get("schinese")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                rec.name_schinese = zh.to_string();
+            }
+        }
+        if rec.name_tchinese.is_empty() {
+            if let Some(tw) = loc_map
+                .get("tchinese")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                rec.name_tchinese = tw.to_string();
+            }
+        }
+    }
+
     if let Some(t) = common.get("type").and_then(|v| v.as_str()) {
         let low = t.trim().to_lowercase();
         if !low.is_empty()

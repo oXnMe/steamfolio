@@ -1,30 +1,36 @@
 //! Safe Steam cloudstorage collection writer with dry-run diff, atomic writes, automatic backups, and rollback.
 
 use crate::categorizer::{make_collection_id, steam_collection_cmp, MANAGED_ID_PREFIX};
-use crate::local_reader::{is_steam_running, parse_cloud_collections};
-use crate::models::{CollectionDiffItem, CollectionPlan, GameRecord};
+use crate::local_reader::{is_steam_running, parse_cloud_collections, parse_cloud_sort_names};
+use crate::models::{
+    CollectionDiffItem, CollectionPlan, GameRecord, SortNameConfig, SortNameDiffItem,
+};
 use anyhow::{anyhow, Result};
 use chrono::Local;
+use regex::Regex;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SteamCollectionWriter {
     pub cloud_path: PathBuf,
+    pub cloud_ns3_path: PathBuf,
+    pub namespaces_path: PathBuf,
     pub backup_dir: PathBuf,
     pub account_id: u64,
 }
 
 impl SteamCollectionWriter {
     pub fn new(userdata_dir: &Path, backup_root: &Path, account_id: u64) -> Self {
+        let cs_dir = userdata_dir.join("config").join("cloudstorage");
         Self {
-            cloud_path: userdata_dir
-                .join("config")
-                .join("cloudstorage")
-                .join("cloud-storage-namespace-1.json"),
+            cloud_path: cs_dir.join("cloud-storage-namespace-1.json"),
+            cloud_ns3_path: cs_dir.join("cloud-storage-namespace-3.json"),
+            namespaces_path: cs_dir.join("cloud-storage-namespaces.json"),
             backup_dir: backup_root.join(account_id.to_string()),
             account_id,
         }
@@ -345,10 +351,12 @@ impl SteamCollectionWriter {
                     .to_string();
                 let meta_path = dir.join("meta.json");
                 let has_cloud = dir.join("cloud-storage-namespace-1.json").exists();
+                let has_ns3 = dir.join("cloud-storage-namespace-3.json").exists();
                 let mut obj = json!({
                     "backup_id": bid,
                     "path": dir.to_string_lossy(),
                     "has_cloud_file": has_cloud,
+                    "has_ns3_file": has_ns3,
                 });
                 if let Ok(raw) = fs::read_to_string(&meta_path) {
                     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
@@ -397,12 +405,12 @@ impl SteamCollectionWriter {
                 "检测到 Steam 客户端正在运行！请先退出 Steam 再执行回滚（或开启强制模式）。"
             ));
         }
-        let bak_file = self
-            .backup_dir
-            .join(backup_id)
-            .join("cloud-storage-namespace-1.json");
-        if !bak_file.exists() {
-            return Err(anyhow!("备份文件不存在: {}", bak_file.display()));
+        let bak_dir = self.backup_dir.join(backup_id);
+        let bak_ns1 = bak_dir.join("cloud-storage-namespace-1.json");
+        let bak_ns3 = bak_dir.join("cloud-storage-namespace-3.json");
+        let bak_idx = bak_dir.join("cloud-storage-namespaces.json");
+        if !bak_ns1.exists() && !bak_ns3.exists() {
+            return Err(anyhow!("备份文件不存在: {}", bak_dir.display()));
         }
 
         let _ = self.create_backup("pre_rollback", &json!({ "restoring_from": backup_id }));
@@ -410,15 +418,467 @@ impl SteamCollectionWriter {
         if let Some(parent) = self.cloud_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.cloud_path.with_extension("json.tmp");
-        fs::copy(&bak_file, &tmp)?;
-        fs::rename(&tmp, &self.cloud_path)?;
+        if bak_ns1.exists() {
+            let tmp = self.cloud_path.with_extension("json.tmp");
+            fs::copy(&bak_ns1, &tmp)?;
+            fs::rename(&tmp, &self.cloud_path)?;
+        }
+        if bak_ns3.exists() {
+            let tmp = self.cloud_ns3_path.with_extension("json.tmp");
+            fs::copy(&bak_ns3, &tmp)?;
+            fs::rename(&tmp, &self.cloud_ns3_path)?;
+        }
+        if bak_idx.exists() {
+            let tmp = self.namespaces_path.with_extension("json.tmp");
+            fs::copy(&bak_idx, &tmp)?;
+            fs::rename(&tmp, &self.namespaces_path)?;
+        }
 
         Ok(json!({
             "success": true,
             "restored_backup_id": backup_id,
             "cloud_path": self.cloud_path.to_string_lossy(),
+            "restored_ns1": bak_ns1.exists(),
+            "restored_ns3": bak_ns3.exists(),
         }))
+    }
+
+    /// Preview Steam native Custom Sort Name (`cloud-storage-namespace-3.json`) changes without writing.
+    pub fn preview_sort_names_diff(
+        &self,
+        games: &BTreeMap<u64, GameRecord>,
+        cfg: &SortNameConfig,
+        clear_managed_only: bool,
+    ) -> Result<Value> {
+        let (existing_sa, _) = parse_cloud_sort_names(&self.cloud_ns3_path)?;
+        let managed_set: HashSet<u64> = cfg.managed_app_ids.iter().copied().collect();
+
+        let mut all_ids: Vec<u64> = games
+            .keys()
+            .copied()
+            .filter(|&aid| aid < 0x8000_0000)
+            .collect();
+        for &aid in existing_sa.keys() {
+            if !games.contains_key(&aid) {
+                all_ids.push(aid);
+            }
+        }
+        all_ids.sort_unstable();
+        all_ids.dedup();
+
+        let mut items: Vec<SortNameDiffItem> = Vec::new();
+        for aid in all_ids {
+            let rec_opt = games.get(&aid);
+            if let Some(rec) = rec_opt {
+                if rec.is_non_steam || rec.app_id >= 0x8000_0000 {
+                    continue;
+                }
+            }
+            let old_sa = existing_sa.get(&aid).cloned().unwrap_or_default();
+            let is_managed = managed_set.contains(&aid);
+            let display_name = rec_opt
+                .map(|r| r.display_name())
+                .unwrap_or_else(|| format!("AppID {}", aid));
+            let english_name = rec_opt
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| format!("AppID {}", aid));
+
+            if clear_managed_only {
+                if !old_sa.is_empty() {
+                    if is_managed {
+                        items.push(SortNameDiffItem {
+                            app_id: aid,
+                            display_name,
+                            english_name,
+                            old_sort_as: old_sa,
+                            new_sort_as: String::new(),
+                            action: "delete".to_string(),
+                            reason: "清除由 SteamFolio 写入的排序名".to_string(),
+                            is_custom_override: false,
+                            is_managed: true,
+                        });
+                    } else {
+                        items.push(SortNameDiffItem {
+                            app_id: aid,
+                            display_name,
+                            english_name,
+                            old_sort_as: old_sa.clone(),
+                            new_sort_as: old_sa,
+                            action: "preserve_manual".to_string(),
+                            reason: "保留用户在 Steam 中手动设置的排序名".to_string(),
+                            is_custom_override: false,
+                            is_managed: false,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let Some(rec) = rec_opt else {
+                // AppID present in namespace-3.json but not in current library snapshot
+                if !old_sa.is_empty() && !is_managed {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa.clone(),
+                        new_sort_as: old_sa,
+                        action: "preserve_manual".to_string(),
+                        reason: "保留 Steam 中已有排序名".to_string(),
+                        is_custom_override: false,
+                        is_managed: false,
+                    });
+                }
+                continue;
+            };
+
+            let has_override = cfg
+                .custom_overrides
+                .get(&aid.to_string())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let is_whitelisted = !has_override && is_game_sort_whitelisted(rec, cfg);
+
+            if is_whitelisted {
+                if !old_sa.is_empty() && is_managed {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa,
+                        new_sort_as: String::new(),
+                        action: "delete".to_string(),
+                        reason: "已加入白名单，移除 SteamFolio 排序名".to_string(),
+                        is_custom_override: false,
+                        is_managed: true,
+                    });
+                } else if !old_sa.is_empty() {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa.clone(),
+                        new_sort_as: old_sa,
+                        action: "preserve_manual".to_string(),
+                        reason: "白名单（保留用户手动排序名）".to_string(),
+                        is_custom_override: false,
+                        is_managed: false,
+                    });
+                } else {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: String::new(),
+                        new_sort_as: String::new(),
+                        action: "whitelisted".to_string(),
+                        reason: "白名单跳过".to_string(),
+                        is_custom_override: false,
+                        is_managed: false,
+                    });
+                }
+                continue;
+            }
+
+            if let Some((target_sa, reason, is_override)) = compute_desired_sort_name(rec, cfg) {
+                if old_sa.is_empty() {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: String::new(),
+                        new_sort_as: target_sa,
+                        action: "create".to_string(),
+                        reason: reason.to_string(),
+                        is_custom_override: is_override,
+                        is_managed: true,
+                    });
+                } else if old_sa == target_sa {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa,
+                        new_sort_as: target_sa,
+                        action: "unchanged".to_string(),
+                        reason: reason.to_string(),
+                        is_custom_override: is_override,
+                        is_managed,
+                    });
+                } else if !is_managed && cfg.preserve_manual_sort_names && !is_override {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa.clone(),
+                        new_sort_as: old_sa,
+                        action: "preserve_manual".to_string(),
+                        reason: "保护 Steam 中已手动设置的排序名".to_string(),
+                        is_custom_override: false,
+                        is_managed: false,
+                    });
+                } else {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa,
+                        new_sort_as: target_sa,
+                        action: "update".to_string(),
+                        reason: reason.to_string(),
+                        is_custom_override: is_override,
+                        is_managed: true,
+                    });
+                }
+            } else if !old_sa.is_empty() {
+                if is_managed {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa,
+                        new_sort_as: String::new(),
+                        action: "delete".to_string(),
+                        reason: "当前规则不再需要，清理旧托管排序名".to_string(),
+                        is_custom_override: false,
+                        is_managed: true,
+                    });
+                } else {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa.clone(),
+                        new_sort_as: old_sa,
+                        action: "preserve_manual".to_string(),
+                        reason: "保留 Steam 中已有手动排序名".to_string(),
+                        is_custom_override: false,
+                        is_managed: false,
+                    });
+                }
+            }
+        }
+
+        let rank = |act: &str| -> u8 {
+            match act {
+                "create" => 0,
+                "update" => 1,
+                "delete" => 2,
+                "preserve_manual" => 3,
+                "whitelisted" => 4,
+                _ => 5,
+            }
+        };
+        items.sort_by(|a, b| {
+            rank(&a.action)
+                .cmp(&rank(&b.action))
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        });
+
+        let cnt = |act: &str| items.iter().filter(|d| d.action == act).count();
+        let summary = json!({
+            "create": cnt("create"),
+            "update": cnt("update"),
+            "delete": cnt("delete"),
+            "unchanged": cnt("unchanged"),
+            "preserve_manual": cnt("preserve_manual"),
+            "whitelisted": cnt("whitelisted"),
+        });
+
+        Ok(json!({
+            "cloud_ns3_path": self.cloud_ns3_path.to_string_lossy(),
+            "cloud_ns3_exists": self.cloud_ns3_path.exists(),
+            "steam_running": is_steam_running(),
+            "summary": summary,
+            "items": items,
+        }))
+    }
+
+    /// Atomically write Steam native Custom Sort Names into `cloud-storage-namespace-3.json`
+    /// and bump namespace 3's monotonic version in `cloud-storage-namespaces.json` so Steam Cloud
+    /// syncs all changes cleanly on next launch.
+    pub fn apply_sort_names(
+        &self,
+        games: &BTreeMap<u64, GameRecord>,
+        cfg: &SortNameConfig,
+        force: bool,
+        clear_managed_only: bool,
+    ) -> Result<(Value, Vec<u64>)> {
+        if is_steam_running() && !force {
+            return Err(anyhow!(
+                "检测到 Steam 客户端正在运行！为防止 Steam 退出时覆盖刚写入的排序名，请先完全退出 Steam（或勾选强制写入）。"
+            ));
+        }
+
+        let diff = self.preview_sort_names_diff(games, cfg, clear_managed_only)?;
+        let items: Vec<SortNameDiffItem> = serde_json::from_value(diff["items"].clone())?;
+
+        let action_label = if clear_managed_only {
+            "clear_sort_names"
+        } else {
+            "apply_sort_names"
+        };
+        let backup_info = self.create_backup(action_label, &diff["summary"])?;
+
+        if let Some(parent) = self.cloud_ns3_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut raw_entries: Vec<Value> = if self.cloud_ns3_path.exists() {
+            let text = fs::read_to_string(&self.cloud_ns3_path)?;
+            serde_json::from_str(&text).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut index_by_key: HashMap<String, usize> = HashMap::new();
+        let mut max_entry_ver: i64 = 0;
+        for (idx, item) in raw_entries.iter().enumerate() {
+            if let Some(arr) = item.as_array() {
+                if let Some(key) = arr.first().and_then(|v| v.as_str()) {
+                    index_by_key.insert(key.to_string(), idx);
+                }
+                if let Some(entry) = arr.get(1) {
+                    max_entry_ver = max_entry_ver.max(parse_version_num(entry));
+                }
+            }
+        }
+
+        let mut ns_ver = read_namespace_version(&self.namespaces_path, 3).max(max_entry_ver);
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let mut next_managed: HashSet<u64> = cfg.managed_app_ids.iter().copied().collect();
+        let mut mutated = 0usize;
+
+        for item in &items {
+            let key = item.app_id.to_string();
+            match item.action.as_str() {
+                "create" | "update" => {
+                    ns_ver += 1;
+                    mutated += 1;
+                    let mut existing_obj = serde_json::Map::new();
+                    let mut old_ts = 0i64;
+                    if let Some(&idx) = index_by_key.get(&key) {
+                        let old_entry = &raw_entries[idx][1];
+                        old_ts = old_entry
+                            .get("timestamp")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let is_del = old_entry
+                            .get("is_deleted")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if !is_del {
+                            if let Some(val_str) = old_entry.get("value").and_then(|v| v.as_str()) {
+                                if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(val_str) {
+                                    existing_obj = m;
+                                }
+                            }
+                        }
+                    }
+                    existing_obj.insert("sa".to_string(), Value::String(item.new_sort_as.clone()));
+                    let val_str = serde_json::to_string(&Value::Object(existing_obj))?;
+                    let new_row = json!([
+                        key,
+                        {
+                            "key": key,
+                            "timestamp": now_ts.max(old_ts + 1),
+                            "value": val_str,
+                            "version": ns_ver.to_string(),
+                        }
+                    ]);
+                    if let Some(&idx) = index_by_key.get(&key) {
+                        raw_entries[idx] = new_row;
+                    } else {
+                        index_by_key.insert(key.clone(), raw_entries.len());
+                        raw_entries.push(new_row);
+                    }
+                    next_managed.insert(item.app_id);
+                }
+                "delete" => {
+                    next_managed.remove(&item.app_id);
+                    if let Some(&idx) = index_by_key.get(&key) {
+                        let old_entry = &raw_entries[idx][1];
+                        let already_deleted = old_entry
+                            .get("is_deleted")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if !already_deleted {
+                            ns_ver += 1;
+                            mutated += 1;
+                            let old_ts = old_entry
+                                .get("timestamp")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            // Preserve any non-`sa` keys if Steam ever stores other customization fields here
+                            let mut remaining_obj = serde_json::Map::new();
+                            if let Some(val_str) = old_entry.get("value").and_then(|v| v.as_str()) {
+                                if let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(val_str) {
+                                    m.remove("sa");
+                                    remaining_obj = m;
+                                }
+                            }
+                            if remaining_obj.is_empty() {
+                                raw_entries[idx] = json!([
+                                    key,
+                                    {
+                                        "key": key,
+                                        "timestamp": now_ts.max(old_ts + 1),
+                                        "is_deleted": true,
+                                        "version": ns_ver.to_string(),
+                                    }
+                                ]);
+                            } else {
+                                let val_str = serde_json::to_string(&Value::Object(remaining_obj))?;
+                                raw_entries[idx] = json!([
+                                    key,
+                                    {
+                                        "key": key,
+                                        "timestamp": now_ts.max(old_ts + 1),
+                                        "value": val_str,
+                                        "version": ns_ver.to_string(),
+                                    }
+                                ]);
+                            }
+                        }
+                    }
+                }
+                "unchanged" => {
+                    if item.is_managed {
+                        next_managed.insert(item.app_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if mutated > 0 || !self.cloud_ns3_path.exists() {
+            validate_cloud_entries(&raw_entries)?;
+            atomic_write_json(&self.cloud_ns3_path, &Value::Array(raw_entries))?;
+            if mutated > 0 {
+                update_namespace_version(&self.namespaces_path, 3, ns_ver)?;
+            }
+        }
+
+        let mut managed_vec: Vec<u64> = next_managed.into_iter().collect();
+        managed_vec.sort_unstable();
+
+        Ok((
+            json!({
+                "success": true,
+                "cloud_ns3_path": self.cloud_ns3_path.to_string_lossy(),
+                "namespace_version": ns_ver,
+                "mutated_count": mutated,
+                "managed_count": managed_vec.len(),
+                "backup": backup_info,
+                "summary": diff["summary"],
+            }),
+            managed_vec,
+        ))
     }
 
     fn create_backup(&self, action_label: &str, summary: &Value) -> Result<Value> {
@@ -431,6 +891,20 @@ impl SteamCollectionWriter {
             fs::copy(&self.cloud_path, target.join("cloud-storage-namespace-1.json"))?;
             copied = true;
         }
+        let mut copied_ns3 = false;
+        if self.cloud_ns3_path.exists() {
+            fs::copy(
+                &self.cloud_ns3_path,
+                target.join("cloud-storage-namespace-3.json"),
+            )?;
+            copied_ns3 = true;
+        }
+        if self.namespaces_path.exists() {
+            let _ = fs::copy(
+                &self.namespaces_path,
+                target.join("cloud-storage-namespaces.json"),
+            );
+        }
         let meta = json!({
             "backup_id": stamp,
             "created_at": Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -438,10 +912,259 @@ impl SteamCollectionWriter {
             "action": action_label,
             "summary": summary,
             "has_cloud_file": copied,
+            "has_ns3_file": copied_ns3,
         });
         fs::write(target.join("meta.json"), serde_json::to_string_pretty(&meta)?)?;
         Ok(meta)
     }
+}
+
+fn read_namespace_version(namespaces_path: &Path, ns_id: i64) -> i64 {
+    let Ok(raw) = fs::read_to_string(namespaces_path) else {
+        return 0;
+    };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+        return 0;
+    };
+    for item in arr {
+        if let Some(pair) = item.as_array() {
+            if pair.len() >= 2 && pair[0].as_i64() == Some(ns_id) {
+                return pair[1]
+                    .as_i64()
+                    .or_else(|| pair[1].as_str().and_then(|s| s.parse::<i64>().ok()))
+                    .unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+fn update_namespace_version(namespaces_path: &Path, ns_id: i64, next_ver: i64) -> Result<()> {
+    let mut entries: Vec<Value> = if namespaces_path.exists() {
+        let raw = fs::read_to_string(namespaces_path)?;
+        serde_json::from_str(&raw).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut updated = false;
+    for item in &mut entries {
+        if let Some(pair) = item.as_array_mut() {
+            if pair.len() >= 2 && pair[0].as_i64() == Some(ns_id) {
+                pair[1] = Value::String(next_ver.to_string());
+                updated = true;
+                break;
+            }
+        }
+    }
+    if !updated {
+        entries.push(json!([ns_id, next_ver.to_string()]));
+    }
+    atomic_write_json(namespaces_path, &Value::Array(entries))
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+/// Clean trademark symbols (`™`, `®`, `©`, `℠`, `(TM)`, `(R)`), invisible/weird whitespace,
+/// and optionally leading English articles (`The `, `A `, `An `).
+pub fn clean_sort_name(raw: &str, clean_symbols: bool, strip_leading_articles: bool) -> String {
+    static PAREN_TM_RE: OnceLock<Regex> = OnceLock::new();
+    let mut s = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\u{200B}' | '\u{FEFF}' | '\u{200E}' | '\u{200F}' => {}
+            '\u{00A0}' | '\u{3000}' | '\u{2028}' | '\u{2029}' | '\r' | '\n' | '\t' => s.push(' '),
+            c if c.is_control() => {}
+            c => s.push(c),
+        }
+    }
+    if clean_symbols {
+        s = s
+            .replace('™', "")
+            .replace('®', "")
+            .replace('©', "")
+            .replace('℠', "");
+        let tm_re = PAREN_TM_RE
+            .get_or_init(|| Regex::new(r"(?i)\s*[\(（]\s*(?:tm|r|c)\s*[\)）]").unwrap());
+        s = tm_re.replace_all(&s, "").into_owned();
+    }
+    // Collapse consecutive spaces
+    let mut collapsed = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.trim().chars() {
+        if ch == ' ' {
+            if !prev_space {
+                collapsed.push(' ');
+            }
+            prev_space = true;
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let mut out = collapsed.trim().to_string();
+    if strip_leading_articles {
+        let low = out.to_lowercase();
+        for prefix in ["the ", "an ", "a "] {
+            if low.starts_with(prefix) && out.len() > prefix.len() + 1 {
+                out = out[prefix.len()..].trim().to_string();
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Check if a game is whitelisted from automatic Custom Sort Name generation (by AppID or series keyword).
+pub fn is_game_sort_whitelisted(rec: &GameRecord, cfg: &SortNameConfig) -> bool {
+    if cfg.whitelist_app_ids.contains(&rec.app_id) {
+        return true;
+    }
+    if cfg.whitelist_series.is_empty() {
+        return false;
+    }
+    for kw_raw in &cfg.whitelist_series {
+        let kw = kw_raw.trim().to_lowercase();
+        if kw.is_empty() {
+            continue;
+        }
+        if rec.name.to_lowercase().contains(&kw)
+            || rec.localized_name.to_lowercase().contains(&kw)
+            || rec.name_schinese.to_lowercase().contains(&kw)
+            || rec.name_tchinese.to_lowercase().contains(&kw)
+            || rec.ai_series.to_lowercase().contains(&kw)
+            || rec.steam_franchises.iter().any(|s| s.to_lowercase().contains(&kw))
+            || rec.wiki_series.iter().any(|s| s.to_lowercase().contains(&kw))
+            || rec.igdb_collections.iter().any(|s| s.to_lowercase().contains(&kw))
+            || rec.igdb_franchises.iter().any(|s| s.to_lowercase().contains(&kw))
+            || rec
+                .assigned_categories
+                .iter()
+                .any(|c| c.to_lowercase().contains(&kw))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute the desired Steam `sort_as` (`sa`) for a game under `SortNameConfig`.
+/// Returns `Some((target_sort_name, reason, is_custom_override))` or `None` if skipped.
+pub fn compute_desired_sort_name(
+    rec: &GameRecord,
+    cfg: &SortNameConfig,
+) -> Option<(String, &'static str, bool)> {
+    if rec.is_non_steam || rec.app_id >= 0x8000_0000 {
+        return None;
+    }
+    // Priority 1: Explicit per-game custom override (always wins!)
+    if let Some(ov) = cfg.custom_overrides.get(&rec.app_id.to_string()) {
+        let trimmed = ov.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_string(), "自定义覆写排序名", true));
+        }
+    }
+    // Priority 2: Scope filter (real visible games only when enabled)
+    if cfg.games_only && (rec.app_type != "game" || rec.is_hidden) {
+        return None;
+    }
+    // Priority 3: Whitelist
+    if is_game_sort_whitelisted(rec, cfg) {
+        return None;
+    }
+
+    // Priority 4: Target language title selection
+    let raw_target: &str = match cfg.mode.as_str() {
+        "schinese" => {
+            if !rec.name_schinese.trim().is_empty() {
+                rec.name_schinese.as_str()
+            } else if !rec.localized_name.trim().is_empty() && has_cjk(&rec.localized_name) {
+                rec.localized_name.as_str()
+            } else if !rec.name.trim().is_empty() {
+                rec.name.as_str()
+            } else {
+                rec.localized_name.as_str()
+            }
+        }
+        "tchinese" => {
+            if !rec.name_tchinese.trim().is_empty() {
+                rec.name_tchinese.as_str()
+            } else if !rec.name_schinese.trim().is_empty() {
+                rec.name_schinese.as_str()
+            } else if !rec.localized_name.trim().is_empty() && has_cjk(&rec.localized_name) {
+                rec.localized_name.as_str()
+            } else if !rec.name.trim().is_empty() {
+                rec.name.as_str()
+            } else {
+                rec.localized_name.as_str()
+            }
+        }
+        _ => {
+            // "english" (default)
+            if !rec.name.trim().is_empty() {
+                rec.name.as_str()
+            } else {
+                rec.localized_name.as_str()
+            }
+        }
+    };
+
+    let cleaned = clean_sort_name(raw_target, cfg.clean_symbols, cfg.strip_leading_articles);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if cfg.only_when_different {
+        let differs = match cfg.mode.as_str() {
+            "schinese" => {
+                cleaned != rec.name
+                    || (!rec.name_schinese.is_empty() && cleaned != rec.name_schinese)
+                    || (!rec.localized_name.is_empty() && cleaned != rec.localized_name)
+            }
+            "tchinese" => {
+                cleaned != rec.name
+                    || (!rec.name_tchinese.is_empty() && cleaned != rec.name_tchinese)
+                    || (!rec.localized_name.is_empty() && cleaned != rec.localized_name)
+            }
+            _ => {
+                cleaned != rec.name
+                    || (!rec.localized_name.is_empty() && rec.localized_name != cleaned)
+                    || (!rec.name_schinese.is_empty() && rec.name_schinese != cleaned)
+                    || (!rec.name_tchinese.is_empty() && rec.name_tchinese != cleaned)
+            }
+        };
+        if !differs {
+            return None;
+        }
+    }
+
+    let reason = match cfg.mode.as_str() {
+        "schinese" => {
+            if cfg.clean_symbols && cleaned != raw_target {
+                "简体中文 + 清洗干扰符号"
+            } else {
+                "统一简体中文排序名"
+            }
+        }
+        "tchinese" => {
+            if cfg.clean_symbols && cleaned != raw_target {
+                "繁體中文 + 清洗干扰符号"
+            } else {
+                "统一繁體中文排序名"
+            }
+        }
+        _ => {
+            if cfg.clean_symbols && cleaned != raw_target {
+                "英文原名 + 清洗干扰符号"
+            } else {
+                "统一英文原名排序"
+            }
+        }
+    };
+
+    Some((cleaned, reason, false))
 }
 
 /// Normalize ISO/RFC3339 backup timestamps (e.g. `2026-12-24T15:30:12+08:00`) into clean

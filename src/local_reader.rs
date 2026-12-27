@@ -791,6 +791,59 @@ pub fn find_local_game_image(
     None
 }
 
+/// Parse Steam's native Custom Sort Names (`cloud-storage-namespace-3.json`).
+/// Returns `app_id -> custom_sort_as` for active (non-deleted) entries containing `{"sa": "..."}`.
+pub fn parse_cloud_sort_names(cloud_ns3_path: &Path) -> Result<(BTreeMap<u64, String>, Vec<Value>)> {
+    if !cloud_ns3_path.exists() {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+    let raw_text = std::fs::read_to_string(cloud_ns3_path)?;
+    let raw_entries: Vec<Value> = serde_json::from_str(&raw_text).unwrap_or_default();
+    let mut sort_names = BTreeMap::new();
+
+    for item in &raw_entries {
+        let Some(arr) = item.as_array() else {
+            continue;
+        };
+        if arr.len() < 2 {
+            continue;
+        }
+        let Some(key) = arr[0].as_str() else {
+            continue;
+        };
+        let Ok(app_id) = key.trim().parse::<u64>() else {
+            continue;
+        };
+        if app_id == 0 {
+            continue;
+        }
+        let Some(entry) = arr[1].as_object() else {
+            continue;
+        };
+        if entry
+            .get("is_deleted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(val_str) = entry.get("value").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(val_obj) = serde_json::from_str::<Value>(val_str) else {
+            continue;
+        };
+        if let Some(sa) = val_obj.get("sa").and_then(|v| v.as_str()) {
+            let trimmed = sa.trim();
+            if !trimmed.is_empty() {
+                sort_names.insert(app_id, trimmed.to_string());
+            }
+        }
+    }
+
+    Ok((sort_names, raw_entries))
+}
+
 pub fn parse_cloud_collections(
     cloud_path: &Path,
 ) -> Result<(BTreeMap<String, ExistingCollection>, HashSet<u64>, Vec<Value>)> {
@@ -949,6 +1002,20 @@ impl LocalSteamReader {
         let (pkg_count, detected_master_sub_apps, paid_package_groups) =
             self.read_packageinfo_licenses(&mut games, &mut warnings);
         let appinfo_count = self.enrich_from_appinfo(&mut games, &mut warnings);
+
+        // Load existing Steam native Custom Sort Names (`cloud-storage-namespace-3.json`)
+        let ns3_path = self
+            .userdata_dir
+            .join("config")
+            .join("cloudstorage")
+            .join("cloud-storage-namespace-3.json");
+        if let Ok((sort_map, _)) = parse_cloud_sort_names(&ns3_path) {
+            for (aid, sa) in sort_map {
+                if let Some(rec) = games.get_mut(&aid) {
+                    rec.steam_sort_as = sa;
+                }
+            }
+        }
 
         let diag = json!({
             "steam_path": self.steam_path.to_string_lossy(),
@@ -1434,9 +1501,15 @@ pub fn apply_appinfo_to_record(rec: &mut GameRecord, info: &VdfValue) {
         rec.name = name;
     }
 
+    let zh = ci_get_str(common, &["name_localized", "schinese"]);
+    let tw = ci_get_str(common, &["name_localized", "tchinese"]);
+    if !zh.is_empty() && rec.name_schinese.is_empty() {
+        rec.name_schinese = zh.clone();
+    }
+    if !tw.is_empty() && rec.name_tchinese.is_empty() {
+        rec.name_tchinese = tw.clone();
+    }
     if rec.localized_name.is_empty() {
-        let zh = ci_get_str(common, &["name_localized", "schinese"]);
-        let tw = ci_get_str(common, &["name_localized", "tchinese"]);
         if !zh.is_empty() {
             rec.localized_name = zh;
         } else if !tw.is_empty() {

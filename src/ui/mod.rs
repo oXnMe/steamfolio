@@ -288,19 +288,48 @@ fn render_inline_md(text: &str) -> StyledText {
 }
 
 /// Lightweight zero-dependency Markdown renderer for structured CHANGELOG release notes
-/// (handles `###` headings, `- ` / `* ` bullet lists, `**bold**`, and `` `inline code` ``).
+/// (handles `##` version headers, `###` section headings, nested `- ` / `* ` bullet lists,
+/// `**bold**`, and `` `inline code` ``).
 fn render_release_notes(notes: &str) -> gpui_kit::Div {
-    let mut container = v_flex().w_full().gap(px(6.0));
+    let mut container = v_flex().w_full().gap(px(5.0));
     let mut first_section = true;
 
     for raw_line in notes.lines() {
+        let indent_spaces: usize = raw_line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
+        // Version heading (`## [v1.0.6] - ...`) used when aggregating multi-version changelogs
+        if let Some(ver_heading) = line.strip_prefix("## ") {
+            let h = ver_heading.trim();
+            let mut row = h_flex()
+                .items_center()
+                .gap(px(7.0))
+                .pb(px(3.0))
+                .border_b_1()
+                .border_color(hairline())
+                .child(div().size(px(7.0)).rounded_full().bg(accent_color()).flex_shrink_0())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(text_bright())
+                        .child(h.to_string()),
+                );
+            if !first_section {
+                row = row.mt(px(10.0));
+            }
+            first_section = false;
+            container = container.child(row);
+            continue;
+        }
         if let Some(heading) = line
             .strip_prefix("### ")
-            .or_else(|| line.strip_prefix("## "))
             .or_else(|| line.strip_prefix("# "))
         {
             let h = heading.trim();
@@ -332,27 +361,42 @@ fn render_release_notes(notes: &str) -> gpui_kit::Div {
 
         if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             first_section = false;
+            let nest_level = (indent_spaces / 2).min(3);
+            let pad_left = 4.0 + (nest_level as f32) * 16.0;
+            let bullet = if nest_level == 0 {
+                div()
+                    .mt(px(7.0))
+                    .size(px(4.5))
+                    .rounded_full()
+                    .bg(subtle_color())
+                    .flex_shrink_0()
+            } else {
+                div()
+                    .mt(px(7.5))
+                    .size(px(4.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(subtle_color())
+                    .flex_shrink_0()
+            };
             container = container.child(
                 h_flex()
                     .w_full()
                     .items_start()
                     .gap(px(8.0))
-                    .pl(px(4.0))
-                    .child(
-                        div()
-                            .mt(px(7.0))
-                            .size(px(4.0))
-                            .rounded_full()
-                            .bg(subtle_color())
-                            .flex_shrink_0(),
-                    )
+                    .pl(px(pad_left))
+                    .child(bullet)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .text_xs()
                             .line_height(px(19.0))
-                            .text_color(text_color())
+                            .text_color(if nest_level == 0 {
+                                text_color()
+                            } else {
+                                muted_color()
+                            })
                             .child(render_inline_md(item.trim())),
                     ),
             );
@@ -387,6 +431,7 @@ pub enum RulesSubTab {
     Dims,
     Custom,
     Edits,
+    SortNames,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,6 +809,18 @@ pub struct DiffSummaryData {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SortNameDiffSummaryData {
+    pub create: usize,
+    pub update: usize,
+    pub delete: usize,
+    pub unchanged: usize,
+    pub preserve_manual: usize,
+    pub whitelisted: usize,
+    pub items: Vec<crate::models::SortNameDiffItem>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackupItem {
     pub backup_id: String,
@@ -817,6 +874,13 @@ pub struct SteamFolioApp {
     pub inspector_add_input: Entity<InputState>,
     pub inspector_existing_search_input: Entity<InputState>,
     pub inspector_selected_existing: HashSet<String>,
+    pub inspector_sort_override_input: Entity<InputState>,
+
+    // Sort Name unification (`cloud-storage-namespace-3.json`) view state
+    pub sort_diff: SortNameDiffSummaryData,
+    pub sort_diff_scroll: UniformListScrollHandle,
+    pub sort_diff_search_input: Entity<InputState>,
+    pub sort_series_input: Entity<InputState>,
 
     // Right-click Game Context Menu + Searchable Add/Move Collection Picker state
     pub game_context_menu: Option<GameContextMenuState>,
@@ -959,8 +1023,37 @@ impl SteamFolioApp {
                 "Filter existing collections (click to multi-select, + to add now)...",
             ))
         });
+        let inspector_sort_override_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(init_lang.t(
+                "自定义 Steam 排序名（如 Tomb Raider 01）...",
+                "自訂 Steam 排序名稱（如 Tomb Raider 01）...",
+                "Custom Steam sort name (e.g. Tomb Raider 01)...",
+            ))
+        });
+        let sort_diff_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(init_lang.t(
+                "搜索游戏名、AppID 或目标排序名...",
+                "搜尋遊戲名稱、AppID 或目標排序名稱...",
+                "Filter by game name, AppID, or target sort name...",
+            ))
+        });
+        let sort_series_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(init_lang.t(
+                "输入系列关键词（如：古墓丽影 / Tomb Raider）...",
+                "輸入系列關鍵字（如：古墓奇兵 / Tomb Raider）...",
+                "Series keyword (e.g. Tomb Raider)...",
+            ))
+        });
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(
+            &sort_diff_search_input,
+            |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         subs.push(cx.subscribe(
             &inspector_existing_search_input,
             |_, _, ev: &InputEvent, cx| {
@@ -1039,6 +1132,11 @@ impl SteamFolioApp {
             inspector_add_input,
             inspector_existing_search_input,
             inspector_selected_existing: HashSet::new(),
+            inspector_sort_override_input,
+            sort_diff: SortNameDiffSummaryData::default(),
+            sort_diff_scroll: UniformListScrollHandle::new(),
+            sort_diff_search_input,
+            sort_series_input,
             game_context_menu: None,
             picker_selected_collections: HashSet::new(),
             clear_cache_also_reset_edits: false,
@@ -2269,6 +2367,39 @@ impl SteamFolioApp {
                 cx,
             );
         });
+        self.inspector_sort_override_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "自定义 Steam 排序名（如 Tomb Raider 01）...",
+                    "自訂 Steam 排序名稱（如 Tomb Raider 01）...",
+                    "Custom Steam sort name (e.g. Tomb Raider 01)...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.sort_diff_search_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "搜索游戏名、AppID 或目标排序名...",
+                    "搜尋遊戲名稱、AppID 或目標排序名稱...",
+                    "Filter by game name, AppID, or target sort name...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.sort_series_input.update(cx, |st, cx| {
+            st.set_placeholder(
+                lang.t(
+                    "输入系列关键词（如：古墓丽影 / Tomb Raider）...",
+                    "輸入系列關鍵字（如：古墓奇兵 / Tomb Raider）...",
+                    "Series keyword (e.g. Tomb Raider)...",
+                ),
+                window,
+                cx,
+            );
+        });
     }
 
     /// Switch UI & Steam artwork language live (updates config, OS menus, placeholders, diagnostics, diff & artwork index).
@@ -2799,6 +2930,9 @@ impl SteamFolioApp {
             self.refresh_env();
             self.refresh_diff();
             self.refresh_backups();
+        } else if tab == ActiveTab::Rules && self.rules_sub_tab == RulesSubTab::SortNames {
+            self.refresh_env();
+            self.refresh_sort_diff();
         }
         cx.notify();
     }
@@ -2814,6 +2948,9 @@ impl SteamFolioApp {
             Ok(next_cfg) => {
                 self.config = next_cfg;
                 self.refresh_library(cx);
+                if self.active_tab == ActiveTab::Rules && self.rules_sub_tab == RulesSubTab::SortNames {
+                    self.refresh_sort_diff();
+                }
                 self.rules_status_text = match self.ui_lang() {
                     UiLang::ZhCn => format!("已自动保存 · 当前共 {} 个分类", self.all_collections.len()),
                     UiLang::ZhTw => format!("已自動儲存 · 目前共 {} 個分類", self.all_collections.len()),
@@ -3049,6 +3186,185 @@ impl SteamFolioApp {
             cx,
         );
         cx.notify();
+    }
+
+    pub fn refresh_sort_diff(&mut self) {
+        match self.service.preview_sort_names(false) {
+            Ok(v) => {
+                let s = v.get("summary");
+                let items: Vec<crate::models::SortNameDiffItem> = v
+                    .get("items")
+                    .and_then(|x| serde_json::from_value(x.clone()).ok())
+                    .unwrap_or_default();
+                let g = |k| {
+                    s.and_then(|o| o.get(k))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0) as usize
+                };
+                self.sort_diff = SortNameDiffSummaryData {
+                    create: g("create"),
+                    update: g("update"),
+                    delete: g("delete"),
+                    unchanged: g("unchanged"),
+                    preserve_manual: g("preserve_manual"),
+                    whitelisted: g("whitelisted"),
+                    items,
+                    error: None,
+                };
+            }
+            Err(e) => {
+                self.sort_diff = SortNameDiffSummaryData {
+                    error: Some(e.to_string()),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    pub fn execute_apply_sort_names(
+        &mut self,
+        clear_managed_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.ui_lang();
+        self.refresh_env();
+        if self.active_steam_path.trim().is_empty() {
+            window.push_notification(
+                Notification::warning(lang.t(
+                    "未检测到 Steam 安装目录，请先在「扫描库」或「设置」中指定 Steam 路径",
+                    "未偵測到 Steam 安裝目錄，請先在「掃描遊戲庫」或「設定」中指定 Steam 路徑",
+                    "No Steam installation detected. Please set your Steam path first.",
+                )),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if self.steam_running && !self.force_write {
+            window.push_notification(
+                Notification::warning(lang.t(
+                    "检测到 Steam 正在运行！请先完全退出 Steam 后再写入排序名（或在下方开启强制写入）",
+                    "偵測到 Steam 正在執行！請先完全結束 Steam 後再寫入排序名稱（或在下方開啟強制寫入）",
+                    "Steam is running! Please exit Steam before writing sort names (or enable Force Write).",
+                )),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let preview = match self.service.preview_sort_names(clear_managed_only) {
+            Ok(v) => v,
+            Err(e) => {
+                window.push_notification(Notification::error(e.to_string()), cx);
+                return;
+            }
+        };
+        let s = &preview["summary"];
+        let c = s["create"].as_u64().unwrap_or(0);
+        let u = s["update"].as_u64().unwrap_or(0);
+        let d = s["delete"].as_u64().unwrap_or(0);
+        let p = s["preserve_manual"].as_u64().unwrap_or(0);
+        if c == 0 && u == 0 && d == 0 {
+            window.push_notification(
+                Notification::info(lang.t(
+                    "当前没有需要变更的 Steam 排序名条目",
+                    "目前沒有需要變更的 Steam 排序名稱條目",
+                    "No Steam sort-name changes to apply",
+                )),
+                cx,
+            );
+            return;
+        }
+
+        let title = if clear_managed_only {
+            lang.t(
+                "清除 SteamFolio 写入的排序名",
+                "清除 SteamFolio 寫入的排序名稱",
+                "Clear Managed Sort Names",
+            )
+        } else {
+            lang.t(
+                "自动备份并写入 Steam 排序名",
+                "自動備份並寫入 Steam 排序名稱",
+                "Backup & Write Steam Sort Names",
+            )
+        };
+        let desc = if clear_managed_only {
+            match lang {
+                UiLang::ZhCn => format!(
+                    "将自动备份后，从 Steam 云存储 (namespace-3) 移除 {} 条由 SteamFolio 写入的排序名，并保留 {} 条你手动设置的排序名。确定继续吗？",
+                    d, p
+                ),
+                UiLang::ZhTw => format!(
+                    "將自動備份後，從 Steam 雲端儲存 (namespace-3) 移除 {} 條由 SteamFolio 寫入的排序名稱，並保留 {} 條你手動設定的排序名稱。確定繼續嗎？",
+                    d, p
+                ),
+                UiLang::En => format!(
+                    "Will create a backup, remove {} SteamFolio-managed sort name(s) from namespace-3, and preserve {} manual sort name(s). Continue?",
+                    d, p
+                ),
+            }
+        } else {
+            match lang {
+                UiLang::ZhCn => format!(
+                    "将自动备份后写入 Steam 原生自定义排序名 (cloud-storage-namespace-3.json)：新增 {} 条、更新 {} 条、移除 {} 条，并保护 {} 条用户手动排序名。重启 Steam 后即自动云同步，确定继续吗？",
+                    c, u, d, p
+                ),
+                UiLang::ZhTw => format!(
+                    "將自動備份後寫入 Steam 原生自訂排序名稱 (cloud-storage-namespace-3.json)：新增 {} 條、更新 {} 條、移除 {} 條，並保護 {} 條使用者手動排序名稱。重啟 Steam 後即自動雲端同步，確定繼續嗎？",
+                    c, u, d, p
+                ),
+                UiLang::En => format!(
+                    "Will backup and write native Steam Custom Sort Names (namespace-3): {} create, {} update, {} delete, {} manual preserved. Syncs via Steam Cloud on next launch. Continue?",
+                    c, u, d, p
+                ),
+            }
+        };
+        let confirm_lbl = if clear_managed_only {
+            lang.t("确认清除", "確認清除", "Confirm Clear")
+        } else {
+            lang.t("确认写入", "確認寫入", "Confirm Write")
+        };
+
+        self.open_confirm_dialog(
+            title,
+            desc,
+            confirm_lbl,
+            move |app, window, cx| {
+                let res = app.service.apply_sort_names(app.force_write, clear_managed_only);
+                match res {
+                    Ok(v) => {
+                        let mutated = v["mutated_count"].as_u64().unwrap_or(0);
+                        app.config = app.service.get_config();
+                        app.refresh_library(cx);
+                        app.refresh_sort_diff();
+                        app.refresh_backups();
+                        let ok_msg = if clear_managed_only {
+                            match lang {
+                                UiLang::ZhCn => format!("已清除 {} 条托管排序名（已自动备份）", mutated),
+                                UiLang::ZhTw => format!("已清除 {} 條託管排序名稱（已自動備份）", mutated),
+                                UiLang::En => format!("Cleared {} managed sort name(s) (backup saved)", mutated),
+                            }
+                        } else {
+                            match lang {
+                                UiLang::ZhCn => format!("已成功写入 {} 条 Steam 排序名，重启 Steam 即可生效并云同步", mutated),
+                                UiLang::ZhTw => format!("已成功寫入 {} 條 Steam 排序名稱，重啟 Steam 即可生效並雲端同步", mutated),
+                                UiLang::En => format!("Wrote {} Steam sort name(s). Relaunch Steam to apply & sync.", mutated),
+                            }
+                        };
+                        window.push_notification(Notification::success(ok_msg), cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        window.push_notification(Notification::error(e.to_string()), cx);
+                    }
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn refresh_diff(&mut self) {
@@ -3803,6 +4119,25 @@ impl SteamFolioApp {
                     "搜索现有分类（点击可多选，点右侧 + 可直接加入）...",
                     "搜尋現有分類（點擊可多選，點右側 + 可直接加入）...",
                     "Filter existing collections (click to multi-select, + to add now)...",
+                ),
+                window,
+                cx,
+            );
+        });
+        let cur_override = self
+            .config
+            .sort_names
+            .custom_overrides
+            .get(&app_id.to_string())
+            .cloned()
+            .unwrap_or_default();
+        self.inspector_sort_override_input.update(cx, |st, cx| {
+            st.set_value(cur_override, window, cx);
+            st.set_placeholder(
+                lang.t(
+                    "自定义 Steam 排序名（如 Tomb Raider 01）...",
+                    "自訂 Steam 排序名稱（如 Tomb Raider 01）...",
+                    "Custom Steam sort name (e.g. Tomb Raider 01)...",
                 ),
                 window,
                 cx,
@@ -5577,6 +5912,172 @@ impl SteamFolioApp {
                                                 ),
                                         ),
                                 )
+                                // Steam Native Custom Sort Name Quick Control (`cloud-storage-namespace-3.json`)
+                                .when(!live_game.is_non_steam && app_id < 0x8000_0000, |el| {
+                                    let is_wl = self.config.sort_names.whitelist_app_ids.contains(&app_id);
+                                    let series_wl = !is_wl
+                                        && crate::steam_writer::is_game_sort_whitelisted(
+                                            live_game,
+                                            &self.config.sort_names,
+                                        );
+                                    let has_ov = self
+                                        .config
+                                        .sort_names
+                                        .custom_overrides
+                                        .get(&app_id.to_string())
+                                        .map(|s| !s.trim().is_empty())
+                                        .unwrap_or(false);
+                                    let preview_target = crate::steam_writer::compute_desired_sort_name(
+                                        live_game,
+                                        &self.config.sort_names,
+                                    )
+                                    .map(|(t, _, _)| t);
+                                    let steam_cur_sa = live_game.steam_sort_as.clone();
+                                    let e_wl = entity.clone();
+                                    let e_ov_save = entity.clone();
+                                    let e_ov_clear = entity.clone();
+                                    let inp_ov = self.inspector_sort_override_input.clone();
+                                    let inp_ov_clear = self.inspector_sort_override_input.clone();
+
+                                    el.child(
+                                        recessed_well()
+                                            .p(px(10.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(7.0))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(text_bright())
+                                                            .child(live_lang.t(
+                                                                "Steam 排序名 (Sort As)",
+                                                                "Steam 排序名稱 (Sort As)",
+                                                                "Steam Sort Name (Sort As)",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("ins-sort-wl")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(if is_wl {
+                                                                IconName::Check
+                                                            } else {
+                                                                IconName::EyeOff
+                                                            })
+                                                            .label(if is_wl {
+                                                                live_lang.t("已在白名单", "已在白名單", "Whitelisted")
+                                                            } else if series_wl {
+                                                                live_lang.t("系列白名单", "系列白名單", "Series WL")
+                                                            } else {
+                                                                live_lang.t("加入白名单", "加入白名單", "Whitelist")
+                                                            })
+                                                            .on_click(move |_, window, cx| {
+                                                                e_wl.update(cx, |this, cx| {
+                                                                    let mut wl = this.config.sort_names.whitelist_app_ids.clone();
+                                                                    let added = if wl.contains(&app_id) {
+                                                                        wl.retain(|&x| x != app_id);
+                                                                        false
+                                                                    } else {
+                                                                        wl.push(app_id);
+                                                                        wl.sort_unstable();
+                                                                        true
+                                                                    };
+                                                                    let msg = if added {
+                                                                        live_lang.t("已加入排序名白名单（写入时将跳过）", "已加入排序名稱白名單（寫入時將跳過）", "Added to sort-name whitelist")
+                                                                    } else {
+                                                                        live_lang.t("已从排序名白名单移出", "已從排序名稱白名單移出", "Removed from sort-name whitelist")
+                                                                    };
+                                                                    this.apply_config_patch(
+                                                                        json!({"sort_names": {"whitelist_app_ids": wl}}),
+                                                                        Some(msg),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_color())
+                                                    .child(format!(
+                                                        "{} {} · {} {}",
+                                                        live_lang.t("Steam 当前:", "Steam 目前:", "Steam:"),
+                                                        if steam_cur_sa.is_empty() {
+                                                            live_lang.t("默认", "預設", "Default")
+                                                        } else {
+                                                            steam_cur_sa.as_str()
+                                                        },
+                                                        live_lang.t("计划:", "計畫:", "Planned:"),
+                                                        preview_target.as_deref().unwrap_or(live_lang.t("跳过", "跳過", "Skip")),
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap(px(6.0))
+                                                    .child(div().flex_1().child(Input::new(&self.inspector_sort_override_input).small()))
+                                                    .child(
+                                                        Button::new("ins-sort-ov-save")
+                                                            .secondary()
+                                                            .small()
+                                                            .label(live_lang.t("保存", "儲存", "Save"))
+                                                            .on_click(move |_, window, cx| {
+                                                                let val = inp_ov.read(cx).value().trim().to_string();
+                                                                e_ov_save.update(cx, |this, cx| {
+                                                                    let mut ov = this.config.sort_names.custom_overrides.clone();
+                                                                    if val.is_empty() {
+                                                                        ov.remove(&app_id.to_string());
+                                                                    } else {
+                                                                        ov.insert(app_id.to_string(), val.clone());
+                                                                    }
+                                                                    this.apply_config_patch(
+                                                                        json!({"sort_names": {"custom_overrides": ov}}),
+                                                                        Some(live_lang.t(
+                                                                            "已保存自定义排序名（请前往「排序名统一」写入 Steam）",
+                                                                            "已儲存自訂排序名稱（請前往「排序名稱統一」寫入 Steam）",
+                                                                            "Saved custom sort name (apply in Sort Names tab)",
+                                                                        )),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .when(has_ov, |b| {
+                                                        b.child(
+                                                            Button::new("ins-sort-ov-clr")
+                                                                .ghost()
+                                                                .small()
+                                                                .icon(IconName::Close)
+                                                                .on_click(move |_, window, cx| {
+                                                                    inp_ov_clear.update(cx, |s, cx| s.set_value("", window, cx));
+                                                                    e_ov_clear.update(cx, |this, cx| {
+                                                                        let mut ov = this.config.sort_names.custom_overrides.clone();
+                                                                        ov.remove(&app_id.to_string());
+                                                                        this.apply_config_patch(
+                                                                            json!({"sort_names": {"custom_overrides": ov}}),
+                                                                            Some(live_lang.t(
+                                                                                "已清除该游戏的自定义排序名覆写",
+                                                                                "已清除該遊戲的自訂排序名稱覆寫",
+                                                                                "Cleared custom sort name override",
+                                                                            )),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                })
                                 // Metadata Facts (Developer, Tags, Sources)
                                 .child(
                                     recessed_well()
