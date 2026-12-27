@@ -6027,22 +6027,68 @@ impl SteamFolioApp {
                                                             }),
                                                     ),
                                             )
-                                            .child(
+                                            .child({
+                                                let is_managed = self
+                                                    .config
+                                                    .sort_names
+                                                    .managed_app_ids
+                                                    .contains(&app_id);
+                                                let next_status: String = if (is_wl || series_wl)
+                                                    && !has_ov
+                                                {
+                                                    live_lang
+                                                        .t("白名单保留", "白名單保留", "Whitelisted")
+                                                        .into()
+                                                } else if self
+                                                    .config
+                                                    .sort_names
+                                                    .preserve_manual_sort_names
+                                                    && !steam_cur_sa.is_empty()
+                                                    && !is_managed
+                                                    && !has_ov
+                                                {
+                                                    live_lang
+                                                        .t("保留手动设置", "保留手動設定", "Manual kept")
+                                                        .into()
+                                                } else if let Some(ref target) = preview_target {
+                                                    if target == &steam_cur_sa {
+                                                        live_lang
+                                                            .t("已是最新", "已是最新", "Up to date")
+                                                            .into()
+                                                    } else {
+                                                        format!(
+                                                            "{} {}",
+                                                            live_lang.t(
+                                                                "将写入:",
+                                                                "將寫入:",
+                                                                "Will write:",
+                                                            ),
+                                                            target
+                                                        )
+                                                    }
+                                                } else if is_managed && !steam_cur_sa.is_empty() {
+                                                    live_lang
+                                                        .t("将清除托管", "將清除託管", "Will clear")
+                                                        .into()
+                                                } else {
+                                                    live_lang
+                                                        .t("无需修改", "無需修改", "No change")
+                                                        .into()
+                                                };
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted_color())
                                                     .child(format!(
-                                                        "{} {} · {} {}",
+                                                        "{} {} · {}",
                                                         live_lang.t("Steam 当前:", "Steam 目前:", "Steam:"),
                                                         if steam_cur_sa.is_empty() {
                                                             live_lang.t("默认", "預設", "Default")
                                                         } else {
                                                             steam_cur_sa.as_str()
                                                         },
-                                                        live_lang.t("计划:", "計畫:", "Planned:"),
-                                                        preview_target.as_deref().unwrap_or(live_lang.t("跳过", "跳過", "Skip")),
-                                                    )),
-                                            )
+                                                        next_status,
+                                                    ))
+                                            })
                                             .child(
                                                 h_flex()
                                                     .gap(px(6.0))

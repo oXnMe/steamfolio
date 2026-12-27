@@ -824,11 +824,7 @@ impl SteamFolioApp {
                                 } else {
                                     None
                                 };
-                                let mut sub = String::new();
-                                if !g.name.is_empty() && g.name != title {
-                                    sub.push_str(&format!("{} · ", g.name));
-                                }
-                                sub.push_str(&format!("#{}", g.app_id));
+                                let mut sub = format!("#{}", g.app_id);
                                 if let Some(yr) = g.release_year {
                                     sub.push_str(&format!(" · {}", yr));
                                 }

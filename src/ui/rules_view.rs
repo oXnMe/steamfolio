@@ -1661,18 +1661,39 @@ impl SteamFolioApp {
                         ),
                     ))
                     .child(
-                        div().flex_shrink_0().child(
-                            Button::new("sn-refresh")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label(lang.t("重新计算", "重新計算", "Recalculate"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_env();
-                                    this.refresh_sort_diff();
-                                    cx.notify();
-                                })),
-                        ),
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("sn-sort-display-plugin")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label(lang.t("标题显示插件", "標題顯示外掛", "Display Plugin"))
+                                    .tooltip(lang.t(
+                                        "Steam 排序名仅影响列表排序，不改变游戏显示标题；如需同时显示为标题，可配合 steam-sort-as-display 插件使用（点击前往 GitHub）",
+                                        "Steam 排序名稱僅影響清單排序，不改變遊戲顯示標題；如需同時顯示為標題，可搭配 steam-sort-as-display 外掛使用（點擊前往 GitHub）",
+                                        "Steam Sort As only affects sorting; to also display sort names as titles, use the steam-sort-as-display plugin (opens GitHub)",
+                                    ))
+                                    .on_click(|_, _, _| {
+                                        let _ = open::that(
+                                            "https://github.com/kuusei/steam-sort-as-display",
+                                        );
+                                    }),
+                            )
+                            .child(
+                                Button::new("sn-refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(lang.t("重新计算", "重新計算", "Recalculate"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_env();
+                                        this.refresh_sort_diff();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
