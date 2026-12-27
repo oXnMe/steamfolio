@@ -136,7 +136,9 @@ fn sub_item_order(dimension: &str, slug: &str) -> Option<u8> {
         ("reception", "masterpiece") => Some(1),
         ("reception", "overwhelmingly_pos") => Some(2),
         ("reception", "very_pos") => Some(3),
-        ("reception", "mixed_neg") => Some(4),
+        ("reception", "positive") => Some(4),
+        ("reception", "mostly_pos") => Some(5),
+        ("reception", "mixed_neg") => Some(6),
 
         ("length", "short") => Some(1),
         ("length", "medium") => Some(2),

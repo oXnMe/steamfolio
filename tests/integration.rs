@@ -2891,16 +2891,16 @@ async fn test_mcp_v105_sort_tiered_search_move_and_manual_edits() {
             st.games[&1145360]
                 .assigned_categories
                 .iter()
-                .any(|c| c.ends_with("好评") && !c.contains("多半好评") && !c.contains("特别好评")),
-            "expected Positive (好评) category, got: {:?}",
+                .any(|c| c.contains("4.好评")),
+            "expected ordered Positive (4.好评) category, got: {:?}",
             st.games[&1145360].assigned_categories
         );
         assert!(
             st.games[&292030]
                 .assigned_categories
                 .iter()
-                .any(|c| c.contains("多半好评")),
-            "expected Mostly Positive (多半好评) category, got: {:?}",
+                .any(|c| c.contains("5.多半好评")),
+            "expected ordered Mostly Positive (5.多半好评) category, got: {:?}",
             st.games[&292030].assigned_categories
         );
     }
