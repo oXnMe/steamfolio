@@ -503,6 +503,7 @@ impl GameFilter {
 pub enum GameSortField {
     Playtime,
     LastPlayed,
+    Review,
     Name,
     AppId,
 }
@@ -511,6 +512,7 @@ impl GameSortField {
     pub const ALL: &'static [GameSortField] = &[
         GameSortField::Playtime,
         GameSortField::LastPlayed,
+        GameSortField::Review,
         GameSortField::Name,
         GameSortField::AppId,
     ];
@@ -519,6 +521,7 @@ impl GameSortField {
         match self {
             GameSortField::Playtime => lang.t("游戏时长", "遊戲時長", "Playtime"),
             GameSortField::LastPlayed => lang.t("最近游玩", "最近遊玩", "Recent"),
+            GameSortField::Review => lang.t("好评率", "好評率", "Rating"),
             GameSortField::Name => lang.t("游戏名", "遊戲名", "Name"),
             GameSortField::AppId => "AppID",
         }
@@ -528,6 +531,7 @@ impl GameSortField {
         match self {
             GameSortField::Playtime => "playtime",
             GameSortField::LastPlayed => "recent",
+            GameSortField::Review => "review",
             GameSortField::Name => "name",
             GameSortField::AppId => "appid",
         }
@@ -1025,9 +1029,9 @@ impl SteamFolioApp {
         });
         let inspector_sort_override_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(init_lang.t(
-                "自定义 Steam 排序名（如 Tomb Raider 01）...",
-                "自訂 Steam 排序名稱（如 Tomb Raider 01）...",
-                "Custom Steam sort name (e.g. Tomb Raider 01)...",
+                "输入该游戏的自定义排序名...",
+                "輸入該遊戲的自訂排序名稱...",
+                "Enter custom sort name...",
             ))
         });
         let sort_diff_search_input = cx.new(|cx| {
@@ -1039,17 +1043,19 @@ impl SteamFolioApp {
         });
         let sort_series_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(init_lang.t(
-                "输入系列关键词（如：古墓丽影 / Tomb Raider）...",
-                "輸入系列關鍵字（如：古墓奇兵 / Tomb Raider）...",
-                "Series keyword (e.g. Tomb Raider)...",
+                "输入系列关键词（支持中英文）...",
+                "輸入系列關鍵字（支援中英文）...",
+                "Enter series keyword...",
             ))
         });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(
             &sort_diff_search_input,
-            |_, _, ev: &InputEvent, cx| {
+            |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    this.sort_diff_scroll
+                        .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
                     cx.notify();
                 }
             },
@@ -2370,9 +2376,9 @@ impl SteamFolioApp {
         self.inspector_sort_override_input.update(cx, |st, cx| {
             st.set_placeholder(
                 lang.t(
-                    "自定义 Steam 排序名（如 Tomb Raider 01）...",
-                    "自訂 Steam 排序名稱（如 Tomb Raider 01）...",
-                    "Custom Steam sort name (e.g. Tomb Raider 01)...",
+                    "输入该游戏的自定义排序名...",
+                    "輸入該遊戲的自訂排序名稱...",
+                    "Enter custom sort name...",
                 ),
                 window,
                 cx,
@@ -2392,9 +2398,9 @@ impl SteamFolioApp {
         self.sort_series_input.update(cx, |st, cx| {
             st.set_placeholder(
                 lang.t(
-                    "输入系列关键词（如：古墓丽影 / Tomb Raider）...",
-                    "輸入系列關鍵字（如：古墓奇兵 / Tomb Raider）...",
-                    "Series keyword (e.g. Tomb Raider)...",
+                    "输入系列关键词（支持中英文）...",
+                    "輸入系列關鍵字（支援中英文）...",
+                    "Enter series keyword...",
                 ),
                 window,
                 cx,
@@ -2902,19 +2908,37 @@ impl SteamFolioApp {
             }
             let ga = &games[ia];
             let gb = &games[ib];
-            let primary_ord = match sort_field {
-                GameSortField::Playtime => ga.playtime_minutes.cmp(&gb.playtime_minutes),
-                GameSortField::LastPlayed => ga
-                    .last_played
-                    .cmp(&gb.last_played)
-                    .then_with(|| ga.playtime_minutes.cmp(&gb.playtime_minutes)),
-                GameSortField::Name => haystacks[ia].sort_name.cmp(&haystacks[ib].sort_name),
-                GameSortField::AppId => ga.app_id.cmp(&gb.app_id),
-            };
-            let directed = if sort_asc {
-                primary_ord
-            } else {
-                primary_ord.reverse()
+            let directed = match sort_field {
+                GameSortField::Review => {
+                    // Always place games with no review score at the bottom (both desc and asc)
+                    match (ga.review_positive_pct, gb.review_positive_pct) {
+                        (Some(pa), Some(pb)) => {
+                            let ord = pa.total_cmp(&pb);
+                            let dir = if sort_asc { ord } else { ord.reverse() };
+                            dir.then_with(|| gb.review_total.cmp(&ga.review_total))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                }
+                _ => {
+                    let primary_ord = match sort_field {
+                        GameSortField::Playtime => ga.playtime_minutes.cmp(&gb.playtime_minutes),
+                        GameSortField::LastPlayed => ga
+                            .last_played
+                            .cmp(&gb.last_played)
+                            .then_with(|| ga.playtime_minutes.cmp(&gb.playtime_minutes)),
+                        GameSortField::Name => haystacks[ia].sort_name.cmp(&haystacks[ib].sort_name),
+                        GameSortField::AppId => ga.app_id.cmp(&gb.app_id),
+                        GameSortField::Review => unreachable!(),
+                    };
+                    if sort_asc {
+                        primary_ord
+                    } else {
+                        primary_ord.reverse()
+                    }
+                }
             };
             directed.then_with(|| haystacks[ia].sort_name.cmp(&haystacks[ib].sort_name))
         });
@@ -4135,9 +4159,9 @@ impl SteamFolioApp {
             st.set_value(cur_override, window, cx);
             st.set_placeholder(
                 lang.t(
-                    "自定义 Steam 排序名（如 Tomb Raider 01）...",
-                    "自訂 Steam 排序名稱（如 Tomb Raider 01）...",
-                    "Custom Steam sort name (e.g. Tomb Raider 01)...",
+                    "输入该游戏的自定义排序名...",
+                    "輸入該遊戲的自訂排序名稱...",
+                    "Enter custom sort name...",
                 ),
                 window,
                 cx,

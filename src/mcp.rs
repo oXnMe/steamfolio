@@ -60,13 +60,13 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "sort_by": {
                         "type": "string",
-                        "enum": ["playtime", "last_played", "name", "app_id"],
-                        "description": "排序字段：playtime（游玩时长，默认）、last_played（最近游玩）、name（游戏名）、app_id（AppID）",
+                        "enum": ["playtime", "last_played", "review", "name", "app_id"],
+                        "description": "排序字段：playtime（游玩时长，默认）、last_played（最近游玩）、review（好评率，无评测项始终置底）、name（游戏名）、app_id（AppID）",
                         "default": "playtime"
                     },
                     "sort_asc": {
                         "type": "boolean",
-                        "description": "是否升序排列（不传时 playtime/last_played 默认降序，name/app_id 默认升序）"
+                        "description": "是否升序排列（不传时 playtime/last_played/review 默认降序，name/app_id 默认升序）"
                     },
                     "limit": {
                         "type": "integer",
@@ -544,19 +544,32 @@ async fn execute_tool(
             }
 
             filtered_games.sort_by(|(ta, a), (tb, b)| {
-                let primary = match sort_by {
-                    "last_played" => a
-                        .last_played
-                        .cmp(&b.last_played)
-                        .then_with(|| a.playtime_minutes.cmp(&b.playtime_minutes)),
-                    "name" => a
-                        .display_name()
-                        .to_lowercase()
-                        .cmp(&b.display_name().to_lowercase()),
-                    "app_id" => a.app_id.cmp(&b.app_id),
-                    _ => a.playtime_minutes.cmp(&b.playtime_minutes),
+                let ordered = if sort_by == "review" {
+                    match (a.review_positive_pct, b.review_positive_pct) {
+                        (Some(pa), Some(pb)) => {
+                            let ord = pa.total_cmp(&pb);
+                            let dir = if sort_asc { ord } else { ord.reverse() };
+                            dir.then_with(|| b.review_total.cmp(&a.review_total))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                } else {
+                    let primary = match sort_by {
+                        "last_played" => a
+                            .last_played
+                            .cmp(&b.last_played)
+                            .then_with(|| a.playtime_minutes.cmp(&b.playtime_minutes)),
+                        "name" => a
+                            .display_name()
+                            .to_lowercase()
+                            .cmp(&b.display_name().to_lowercase()),
+                        "app_id" => a.app_id.cmp(&b.app_id),
+                        _ => a.playtime_minutes.cmp(&b.playtime_minutes),
+                    };
+                    if sort_asc { primary } else { primary.reverse() }
                 };
-                let ordered = if sort_asc { primary } else { primary.reverse() };
                 ta.cmp(tb)
                     .then(ordered)
                     .then_with(|| a.app_id.cmp(&b.app_id))

@@ -1500,8 +1500,11 @@ impl CategorizationEngine {
             if self.dim_enabled("reception") {
                 let pct = rec.review_positive_pct;
                 let total = rec.review_total;
-                let desc_low = rec.review_score_desc.to_lowercase();
+                let desc = rec.review_score_desc.trim();
+                let desc_low = desc.to_lowercase();
                 if desc_low.contains("overwhelmingly positive")
+                    || desc.contains("好评如潮")
+                    || desc.contains("壓倒性好評")
                     || (pct.map(|p| p >= 95.0).unwrap_or(false) && total >= 500)
                 {
                     assign(
@@ -1513,6 +1516,8 @@ impl CategorizationEngine {
                         format!("好评率 {}% ({} 评测)", pct.unwrap_or(0.0), total),
                     );
                 } else if desc_low.contains("very positive")
+                    || desc.contains("特别好评")
+                    || desc.contains("極度好評")
                     || (pct.map(|p| p >= 80.0).unwrap_or(false) && total >= 50)
                 {
                     assign(
@@ -1521,6 +1526,32 @@ impl CategorizationEngine {
                         "reception",
                         "very_pos",
                         "特别好评",
+                        format!("好评率 {}% ({} 评测)", pct.unwrap_or(0.0), total),
+                    );
+                } else if desc_low == "positive"
+                    || desc == "好评"
+                    || desc == "好評"
+                    || (pct.map(|p| p >= 80.0).unwrap_or(false) && total >= 10)
+                {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "reception",
+                        "positive",
+                        "好评",
+                        format!("好评率 {}% ({} 评测)", pct.unwrap_or(0.0), total),
+                    );
+                } else if desc_low.contains("mostly positive")
+                    || desc.contains("多半好评")
+                    || desc.contains("大多好評")
+                    || (pct.map(|p| p >= 70.0).unwrap_or(false) && total >= 10)
+                {
+                    assign(
+                        rec,
+                        &mut plans,
+                        "reception",
+                        "mostly_pos",
+                        "多半好评",
                         format!("好评率 {}% ({} 评测)", pct.unwrap_or(0.0), total),
                     );
                 } else if total >= 30 && pct.map(|p| p < 70.0).unwrap_or(false) {

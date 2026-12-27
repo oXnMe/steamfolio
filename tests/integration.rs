@@ -2860,15 +2860,49 @@ async fn test_mcp_v105_sort_tiered_search_move_and_manual_edits() {
         .unwrap();
     service.scan_and_enrich(true, None, None).await.unwrap();
 
-    // 1. Seed distinct `last_played` timestamps & verify `query_games(sort_by="last_played")` + `last_played_date`
+    // 1. Seed distinct `last_played` & review stats, verify `last_played` and `review` sorting + Positive/Mostly Positive tiers
     {
         let mut st = service.state.write().unwrap();
         if let Some(g) = st.games.get_mut(&1145360) {
             g.last_played = 1760000000; // newer
+            g.review_positive_pct = Some(86.0);
+            g.review_total = 25; // Positive (好评: >=80%, 10..49)
+            g.review_score_desc = "Positive".into();
         }
         if let Some(g) = st.games.get_mut(&292030) {
             g.last_played = 1700000000; // older
+            g.review_positive_pct = Some(74.0);
+            g.review_total = 120; // Mostly Positive (多半好评: 70..79%, >=10)
+            g.review_score_desc = "Mostly Positive".into();
         }
+        // Add an unreviewed game to ensure `None` reviews always sink to the bottom in BOTH desc & asc!
+        let mut unrev = GameRecord::new(999111);
+        unrev.name = "Unreviewed Indie".into();
+        unrev.review_positive_pct = None;
+        unrev.review_total = 0;
+        st.games.insert(unrev.app_id, unrev);
+    }
+    service
+        .update_config_patch(&json!({ "dimensions": { "reception": true } }))
+        .unwrap();
+    {
+        let st = service.state.read().unwrap();
+        assert!(
+            st.games[&1145360]
+                .assigned_categories
+                .iter()
+                .any(|c| c.ends_with("好评") && !c.contains("多半好评") && !c.contains("特别好评")),
+            "expected Positive (好评) category, got: {:?}",
+            st.games[&1145360].assigned_categories
+        );
+        assert!(
+            st.games[&292030]
+                .assigned_categories
+                .iter()
+                .any(|c| c.contains("多半好评")),
+            "expected Mostly Positive (多半好评) category, got: {:?}",
+            st.games[&292030].assigned_categories
+        );
     }
     let resp_sort = handle_mcp_jsonrpc(
         &service,
@@ -2890,6 +2924,57 @@ async fn test_mcp_v105_sort_tiered_search_move_and_manual_edits() {
     assert_eq!(games_arr[0]["app_id"], 1145360);
     assert_eq!(games_arr[0]["last_played"], 1760000000);
     assert!(games_arr[0]["last_played_date"].as_str().unwrap().starts_with("2025-"));
+
+    // Verify `sort_by="review"` desc & asc both keep unreviewed games at the bottom
+    let resp_rev_desc = handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "query_games",
+                "arguments": { "filter": "visible_games", "sort_by": "review", "sort_asc": false }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let rev_desc: Value =
+        serde_json::from_str(resp_rev_desc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let desc_ids: Vec<u64> = rev_desc["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["app_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(desc_ids.first().copied(), Some(1145360));
+    assert_eq!(desc_ids.last().copied(), Some(999111));
+
+    let resp_rev_asc = handle_mcp_jsonrpc(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "query_games",
+                "arguments": { "filter": "visible_games", "sort_by": "review", "sort_asc": true }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let rev_asc: Value =
+        serde_json::from_str(resp_rev_asc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let asc_ids: Vec<u64> = rev_asc["games"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["app_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(asc_ids.first().copied(), Some(292030));
+    assert_eq!(asc_ids.last().copied(), Some(999111));
 
     // 2. Test `manage_collections` -> `override_game` with `move` (from existing collection to another existing collection)
     let (hades_orig_col, witcher_col) = {

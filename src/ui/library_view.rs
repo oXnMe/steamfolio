@@ -4,9 +4,9 @@
 
 use super::theme::{
     accent_border, accent_color, accent_hover_tint, accent_tint, active_indicator_bar, card,
-    danger_hover_tint, deterministic_cover_gradient, dim_pill_tone, elevated_color, empty_box,
-    hairline, muted_color, ok_color, pill, recessed_well, subtle_color, svg_icon, text_bright,
-    text_color, PillTone, RADIUS_MD, RADIUS_SM,
+    danger_color, danger_hover_tint, deterministic_cover_gradient, dim_pill_tone, elevated_color,
+    empty_box, hairline, muted_color, ok_color, pill, recessed_well, subtle_color, svg_icon,
+    text_bright, text_color, warn_color, PillTone, RADIUS_MD, RADIUS_SM,
 };
 use super::{
     format_last_played_date, naming_style_label, preset_patch, ActiveTab, GameContextMenuState,
@@ -777,6 +777,7 @@ impl SteamFolioApp {
                                 let aid = g.app_id;
                                 let title = g.display_name_for(lang_code);
                                 let by_recent = app.game_sort_field == GameSortField::LastPlayed;
+                                let by_review = app.game_sort_field == GameSortField::Review;
                                 let hrs = if g.playtime_minutes > 0 {
                                     format!("{:.1}h", g.playtime_minutes as f64 / 60.0)
                                 } else {
@@ -785,16 +786,41 @@ impl SteamFolioApp {
                                 let col2_primary = if by_recent {
                                     format_last_played_date(g.last_played)
                                         .unwrap_or_else(|| "—".into())
+                                } else if by_review {
+                                    g.review_positive_pct
+                                        .map(|p| format!("{:.0}%", p))
+                                        .unwrap_or_else(|| "—".into())
                                 } else {
                                     hrs.clone()
                                 };
-                                let col2_has_val = if by_recent {
-                                    g.last_played > 0
+                                let col2_color = if by_review {
+                                    match g.review_positive_pct {
+                                        Some(p) if p >= 80.0 => ok_color(),
+                                        Some(p) if p >= 70.0 => text_bright(),
+                                        Some(p) if p >= 40.0 => warn_color(),
+                                        Some(_) => danger_color(),
+                                        None => subtle_color(),
+                                    }
+                                } else if (by_recent && g.last_played > 0)
+                                    || (!by_recent && g.playtime_minutes > 0)
+                                {
+                                    text_bright()
                                 } else {
-                                    g.playtime_minutes > 0
+                                    subtle_color()
                                 };
-                                let col2_sub_hrs = if by_recent && g.playtime_minutes > 0 {
+                                let col2_sub = if by_recent && g.playtime_minutes > 0 {
                                     Some(hrs)
+                                } else if by_review && g.review_total > 0 {
+                                    let cnt = if g.review_total >= 10_000 {
+                                        format!("{:.1}k", g.review_total as f64 / 1000.0)
+                                    } else {
+                                        g.review_total.to_string()
+                                    };
+                                    Some(match row_lang {
+                                        crate::i18n::UiLang::ZhCn => format!("{} 评", cnt),
+                                        crate::i18n::UiLang::ZhTw => format!("{} 評", cnt),
+                                        crate::i18n::UiLang::En => format!("{} rev", cnt),
+                                    })
                                 } else {
                                     None
                                 };
@@ -969,7 +995,7 @@ impl SteamFolioApp {
                                                         ),
                                                 ),
                                         )
-                                        // Col 2: Playtime (or Last Played date when sorted by Recent) + Flags
+                                        // Col 2: Playtime / Last Played / Review Rating + Flags
                                         .child(
                                             v_flex()
                                                 .w(px(106.0))
@@ -979,15 +1005,11 @@ impl SteamFolioApp {
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if col2_has_val {
-                                                            text_bright()
-                                                        } else {
-                                                            subtle_color()
-                                                        })
+                                                        .text_color(col2_color)
                                                         .child(col2_primary),
                                                 )
                                                 .when(flags.is_empty(), |el| {
-                                                    el.when_some(col2_sub_hrs.clone(), |e, sh| {
+                                                    el.when_some(col2_sub.clone(), |e, sh| {
                                                         e.child(
                                                             div()
                                                                 .text_xs()
@@ -1296,10 +1318,14 @@ impl SteamFolioApp {
                             .child(lang.t("游戏 / AppID", "遊戲 / AppID", "Game / AppID")),
                     )
                     .child(div().w(px(106.0)).flex_shrink_0().child(
-                        if self.game_sort_field == GameSortField::LastPlayed {
-                            lang.t("上次游玩 / 状态", "上次遊玩 / 狀態", "Last Played")
-                        } else {
-                            lang.t("时长 / 状态", "時長 / 狀態", "Time / Flags")
+                        match self.game_sort_field {
+                            GameSortField::LastPlayed => {
+                                lang.t("上次游玩 / 状态", "上次遊玩 / 狀態", "Last Played")
+                            }
+                            GameSortField::Review => {
+                                lang.t("好评率 / 状态", "好評率 / 狀態", "Rating / Flags")
+                            }
+                            _ => lang.t("时长 / 状态", "時長 / 狀態", "Time / Flags"),
                         },
                     ))
                     .child(div().flex_1().child(lang.t(

@@ -85,6 +85,7 @@ impl SteamFolioApp {
         };
 
         let header = card()
+            .flex_shrink_0()
             .p(px(11.0))
             .mb(px(14.0))
             .child(
@@ -154,17 +155,28 @@ impl SteamFolioApp {
             RulesSubTab::SortNames => self.render_rules_sort_names(cx).into_any_element(),
         };
 
+        let is_sort_names = self.rules_sub_tab == RulesSubTab::SortNames;
+        let body = if is_sort_names {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(content)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(content)
+                .into_any_element()
+        };
+
         v_flex()
             .size_full()
             .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .child(content),
-            )
+            .child(body)
     }
 
     fn render_rules_dims(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1628,7 +1640,8 @@ impl SteamFolioApp {
 
         let cfg_card = card()
             .w_full()
-            .gap(px(11.0))
+            .flex_shrink_0()
+            .gap(px(10.0))
             .child(
                 h_flex()
                     .items_start()
@@ -1637,13 +1650,13 @@ impl SteamFolioApp {
                     .child(section_header(
                         IconName::SortAscending,
                         lang.t(
-                            "Steam 原生自定义排序名（云同步 · 兼容 steam-sort-as-display）",
-                            "Steam 原生自訂排序名稱（雲端同步 · 相容 steam-sort-as-display）",
-                            "Steam Native Custom Sort Names (Cloud-Synced · steam-sort-as-display ready)",
+                            "Steam 原生自定义排序名（云同步）",
+                            "Steam 原生自訂排序名稱（雲端同步）",
+                            "Steam Native Custom Sort Names (Cloud-Synced)",
                         ),
                         lang.t(
-                            "写入 Steam 官方 cloud-storage-namespace-3.json：中文界面下也可按英文/简中/繁中统一排序，支持白名单与三部曲自定义覆写",
-                            "寫入 Steam 官方 cloud-storage-namespace-3.json：中文介面下也可按英文/簡中/繁中統一排序，支援白名單與三部曲自訂覆寫",
+                            "写入 Steam 官方 cloud-storage-namespace-3.json：中文界面下也可按英文/简中/繁中统一排序，支持白名单与单游戏自定义覆写",
+                            "寫入 Steam 官方 cloud-storage-namespace-3.json：中文介面下也可按英文/簡中/繁中統一排序，支援白名單與單遊戲自訂覆寫",
                             "Writes Valve's native cloud-storage-namespace-3.json (`sa`): unify library sorting with symbol cleanup, whitelists & per-game overrides",
                         ),
                     ))
@@ -1870,244 +1883,289 @@ impl SteamFolioApp {
         let left_col = card()
             .w(px(390.0))
             .flex_shrink_0()
+            .h_full()
+            .min_h_0()
             .gap(px(12.0))
-            .child(section_header(
-                IconName::Star,
-                lang.t("白名单与自定义覆写", "白名單與自訂覆寫", "Whitelists & Custom Overrides"),
-                lang.t(
-                    "白名单内的系列/游戏将保持原排序；也可给古墓三部曲等特例指定精确排序名（支持从游戏详情或右侧预览一键设置）",
-                    "白名單內的系列/遊戲將保持原排序；也可給古墓三部曲等特例指定精確排序名稱（支援從遊戲詳情或右側預覽一鍵設定）",
-                    "Whitelisted series/games stay untouched; custom overrides let you order trilogies like Tomb Raider 01/02/03",
-                ),
-            ))
-            // Series Whitelist
             .child(
-                v_flex()
-                    .gap(px(6.0))
+                h_flex()
+                    .flex_shrink_0()
+                    .items_start()
+                    .gap(px(10.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text_bright())
-                            .child(format!(
-                                "{} ({})",
-                                lang.t("系列关键词白名单", "系列關鍵字白名單", "Series Keyword Whitelist"),
-                                wl_series.len()
-                            )),
+                            .size(px(30.0))
+                            .rounded(RADIUS_MD)
+                            .bg(accent_tint())
+                            .border_1()
+                            .border_color(rgba(0x6090ff33))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(svg_icon(IconName::Star, 15.0, accent_color())),
                     )
                     .child(
-                        h_flex()
-                            .gap(px(6.0))
-                            .child(div().flex_1().child(Input::new(&self.sort_series_input).small()))
-                            .child(
-                                Button::new("sn-add-series")
-                                    .secondary()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label(lang.t("添加", "新增", "Add"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let kw = inp_series.read(cx).value().trim().to_string();
-                                        if kw.is_empty() {
-                                            return;
-                                        }
-                                        inp_series.update(cx, |s, cx| s.set_value("", window, cx));
-                                        let mut next = this.config.sort_names.whitelist_series.clone();
-                                        if !next.iter().any(|x| x.eq_ignore_ascii_case(&kw)) {
-                                            next.push(kw.clone());
-                                        }
-                                        this.apply_config_patch(
-                                            json!({"sort_names": {"whitelist_series": next}}),
-                                            Some(lang.t("已加入系列白名单", "已加入系列白名單", "Added series to whitelist")),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    )
-                    .when(!wl_series.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(5.0))
-                                .children(wl_series.into_iter().enumerate().map(|(i, kw)| {
-                                    let kw_del = kw.clone();
-                                    Button::new(("sn-del-ser", i))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(format!("{} ×", kw))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let mut next = this.config.sort_names.whitelist_series.clone();
-                                            next.retain(|x| x != &kw_del);
-                                            this.apply_config_patch(
-                                                json!({"sort_names": {"whitelist_series": next}}),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                })),
-                        )
-                    }),
-            )
-            .child(divider())
-            // Single-Game Whitelist
-            .child(
-                v_flex()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text_bright())
-                            .child(format!(
-                                "{} ({})",
-                                lang.t("单游戏白名单", "單遊戲白名單", "Whitelisted Games"),
-                                wl_ids.len()
-                            )),
-                    )
-                    .child(if wl_ids.is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(subtle_color())
-                            .child(lang.t(
-                                "可在右侧预览列表或游戏详情抽屉中一键加入白名单",
-                                "可在右側預覽清單或遊戲詳情抽屜中一鍵加入白名單",
-                                "Click the whitelist action in the preview table or Game Inspector",
-                            ))
-                            .into_any_element()
-                    } else {
                         v_flex()
-                            .gap(px(4.0))
-                            .max_h(px(120.0))
-                            .overflow_y_scrollbar()
-                            .children(wl_ids.into_iter().enumerate().map(|(i, aid)| {
-                                let title = game_name_map
-                                    .get(&aid)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("AppID {}", aid));
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_bright())
+                                    .child(lang.t(
+                                        "白名单与自定义覆写",
+                                        "白名單與自訂覆寫",
+                                        "Whitelists & Custom Overrides",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_color())
+                                    .child(lang.t(
+                                        "白名单内的系列或游戏将保持原排序；也可为单款游戏指定精确排序名（优先级最高）",
+                                        "白名單內的系列或遊戲將保持原排序；也可為單款遊戲指定精確排序名稱（優先級最高）",
+                                        "Whitelisted series or games stay untouched; per-game overrides take highest priority",
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .pr(px(4.0))
+                    .gap(px(10.0))
+                    // Series Whitelist
+                    .child(
+                        v_flex()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_bright())
+                                    .child(format!(
+                                        "{} ({})",
+                                        lang.t("系列关键词白名单", "系列關鍵字白名單", "Series Keyword Whitelist"),
+                                        wl_series.len()
+                                    )),
+                            )
+                            .child(
                                 h_flex()
-                                    .items_center()
-                                    .justify_between()
                                     .gap(px(6.0))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(RADIUS_SM)
-                                    .bg(rgba(0x070b13b8))
+                                    .child(div().flex_1().child(Input::new(&self.sort_series_input).small()))
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(text_color())
-                                            .child(format!("{} (#{})", title, aid)),
-                                    )
-                                    .child(
-                                        Button::new(("sn-del-wl", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Close)
+                                        Button::new("sn-add-series")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label(lang.t("添加", "新增", "Add"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                let mut next = this.config.sort_names.whitelist_app_ids.clone();
-                                                next.retain(|&x| x != aid);
+                                                let kw = inp_series.read(cx).value().trim().to_string();
+                                                if kw.is_empty() {
+                                                    return;
+                                                }
+                                                inp_series.update(cx, |s, cx| s.set_value("", window, cx));
+                                                let mut next = this.config.sort_names.whitelist_series.clone();
+                                                if !next.iter().any(|x| x.eq_ignore_ascii_case(&kw)) {
+                                                    next.push(kw.clone());
+                                                }
                                                 this.apply_config_patch(
-                                                    json!({"sort_names": {"whitelist_app_ids": next}}),
-                                                    None,
+                                                    json!({"sort_names": {"whitelist_series": next}}),
+                                                    Some(lang.t("已加入系列白名单", "已加入系列白名單", "Added series to whitelist")),
                                                     window,
                                                     cx,
                                                 );
                                             })),
-                                    )
-                            }))
-                            .into_any_element()
-                    }),
-            )
-            .child(divider())
-            // Custom Overrides
-            .child(
-                v_flex()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(text_bright())
-                            .child(format!(
-                                "{} ({})",
-                                lang.t("自定义排序名覆写", "自訂排序名稱覆寫", "Custom Sort Name Overrides"),
-                                ov_list.len()
-                            )),
+                                    ),
+                            )
+                            .when(!wl_series.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(5.0))
+                                        .children(wl_series.into_iter().enumerate().map(|(i, kw)| {
+                                            let kw_del = kw.clone();
+                                            Button::new(("sn-del-ser", i))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(format!("{} ×", kw))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let mut next = this.config.sort_names.whitelist_series.clone();
+                                                    next.retain(|x| x != &kw_del);
+                                                    this.apply_config_patch(
+                                                        json!({"sort_names": {"whitelist_series": next}}),
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                        })),
+                                )
+                            }),
                     )
-                    .child(if ov_list.is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(subtle_color())
-                            .child(lang.t(
-                                "在游戏详情抽屉底部或点击右侧预览项「详情」，即可为单款游戏指定精确排序名（如 Tomb Raider 01）",
-                                "在遊戲詳情抽屜底部或點擊右側預覽項「詳情」，即可為單款遊戲指定精確排序名稱（如 Tomb Raider 01）",
-                                "Open any game in Inspector to set an explicit sort name (e.g. Tomb Raider 01)",
-                            ))
-                            .into_any_element()
-                    } else {
+                    .child(divider())
+                    // Single-Game Whitelist
+                    .child(
                         v_flex()
-                            .gap(px(4.0))
-                            .max_h(px(140.0))
-                            .overflow_y_scrollbar()
-                            .children(ov_list.into_iter().enumerate().map(|(i, (k, val))| {
-                                let title = k
-                                    .parse::<u64>()
-                                    .ok()
-                                    .and_then(|aid| game_name_map.get(&aid).cloned())
-                                    .unwrap_or_else(|| format!("AppID {}", k));
-                                let k_del = k.clone();
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(RADIUS_SM)
-                                    .bg(rgba(0x070b13b8))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_bright())
+                                    .child(format!(
+                                        "{} ({})",
+                                        lang.t("单游戏白名单", "單遊戲白名單", "Whitelisted Games"),
+                                        wl_ids.len()
+                                    )),
+                            )
+                            .child(if wl_ids.is_empty() {
+                                div()
+                                    .text_xs()
+                                    .text_color(subtle_color())
+                                    .child(lang.t(
+                                        "可在右侧预览列表或游戏详情抽屉中一键加入白名单",
+                                        "可在右側預覽清單或遊戲詳情抽屜中一鍵加入白名單",
+                                        "Click the whitelist action in the preview table or Game Inspector",
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .gap(px(4.0))
+                                    .children(wl_ids.into_iter().enumerate().map(|(i, aid)| {
+                                        let title = game_name_map
+                                            .get(&aid)
+                                            .cloned()
+                                            .unwrap_or_else(|| format!("AppID {}", aid));
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(RADIUS_SM)
+                                            .bg(rgba(0x070b13b8))
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(muted_color())
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .truncate()
-                                                    .child(format!("{} (#{})", title, k)),
+                                                    .text_xs()
+                                                    .text_color(text_color())
+                                                    .child(format!("{} (#{})", title, aid)),
                                             )
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(ok_color())
-                                                    .truncate()
-                                                    .child(format!("→ {}", val)),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new(("sn-del-ov", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Close)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let mut next = this.config.sort_names.custom_overrides.clone();
-                                                next.remove(&k_del);
-                                                this.apply_config_patch(
-                                                    json!({"sort_names": {"custom_overrides": next}}),
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                            }))
-                            .into_any_element()
-                    }),
+                                                Button::new(("sn-del-wl", i))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Close)
+                                                    .tooltip(lang.t("移出白名单", "移出白名單", "Remove from whitelist"))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        let mut next = this.config.sort_names.whitelist_app_ids.clone();
+                                                        next.retain(|&x| x != aid);
+                                                        this.apply_config_patch(
+                                                            json!({"sort_names": {"whitelist_app_ids": next}}),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(divider())
+                    // Custom Overrides
+                    .child(
+                        v_flex()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_bright())
+                                    .child(format!(
+                                        "{} ({})",
+                                        lang.t("自定义排序名覆写", "自訂排序名稱覆寫", "Custom Sort Name Overrides"),
+                                        ov_list.len()
+                                    )),
+                            )
+                            .child(if ov_list.is_empty() {
+                                div()
+                                    .text_xs()
+                                    .text_color(subtle_color())
+                                    .child(lang.t(
+                                        "在游戏详情抽屉底部或点击右侧预览项「查看详情」，即可为单款游戏指定精确排序名",
+                                        "在遊戲詳情抽屜底部或點擊右側預覽項「查看詳情」，即可為單款遊戲指定精確排序名稱",
+                                        "Open any game in Inspector to set an explicit custom sort name",
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .gap(px(4.0))
+                                    .children(ov_list.into_iter().enumerate().map(|(i, (k, val))| {
+                                        let title = k
+                                            .parse::<u64>()
+                                            .ok()
+                                            .and_then(|aid| game_name_map.get(&aid).cloned())
+                                            .unwrap_or_else(|| format!("AppID {}", k));
+                                        let k_del = k.clone();
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(RADIUS_SM)
+                                            .bg(rgba(0x070b13b8))
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted_color())
+                                                            .truncate()
+                                                            .child(format!("{} (#{})", title, k)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(ok_color())
+                                                            .truncate()
+                                                            .child(format!("→ {}", val)),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new(("sn-del-ov", i))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Close)
+                                                    .tooltip(lang.t("删除自定义覆写", "刪除自訂覆寫", "Remove override"))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        let mut next = this.config.sort_names.custom_overrides.clone();
+                                                        next.remove(&k_del);
+                                                        this.apply_config_patch(
+                                                            json!({"sort_names": {"custom_overrides": next}}),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
+                    ),
             );
 
         // Right Column: Live Dry-Run Diff Preview + Safe Apply / Clear Managed
@@ -2138,21 +2196,31 @@ impl SteamFolioApp {
         let has_steam_path = !self.active_steam_path.trim().is_empty();
 
         let preview_list = if let Some(ref err) = self.sort_diff.error {
-            empty_box(err.clone()).into_any_element()
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(empty_box(err.clone()))
+                .into_any_element()
         } else if filtered_indices.is_empty() {
-            empty_box(lang.t(
-                "当前规则下暂无匹配的排序名变更项（请先在「扫描库」扫描游戏库）",
-                "目前規則下暫無符合的排序名稱變更項（請先在「掃描遊戲庫」掃描遊戲庫）",
-                "No matching sort-name items (scan your library first)",
-            ))
-            .into_any_element()
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(empty_box(lang.t(
+                    "当前规则下暂无匹配的排序名变更项（请先在「扫描库」扫描游戏库）",
+                    "目前規則下暫無符合的排序名稱變更項（請先在「掃描遊戲庫」掃描遊戲庫）",
+                    "No matching sort-name items (scan your library first)",
+                )))
+                .into_any_element()
         } else {
             let e_list = entity.clone();
             let idxs = std::sync::Arc::new(filtered_indices);
             div()
                 .relative()
-                .h(px(340.0))
-                .w_full()
+                .flex_1()
+                .min_h_0()
+                .size_full()
                 .child(
                     uniform_list("sort-diff-vlist", filtered_count, move |range, _, cx| {
                         let app = e_list.read(cx);
@@ -2183,6 +2251,20 @@ impl SteamFolioApp {
                                 _ => item.new_sort_as.clone(),
                             };
                             let is_wl = app.config.sort_names.whitelist_app_ids.contains(&aid);
+                            let wl_tip = if is_wl {
+                                row_lang.t("移出白名单", "移出白名單", "Remove from whitelist")
+                            } else {
+                                row_lang.t(
+                                    "加入白名单（保持原排序）",
+                                    "加入白名單（保持原排序）",
+                                    "Add to whitelist (keep original sort)",
+                                )
+                            };
+                            let ins_tip = row_lang.t(
+                                "查看游戏详情 / 自定义排序名",
+                                "查看遊戲詳情 / 自訂排序名稱",
+                                "Inspect game / set custom sort name",
+                            );
                             let e_wl = e_list.clone();
                             let e_ins = e_list.clone();
 
@@ -2228,6 +2310,7 @@ impl SteamFolioApp {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(if is_wl { IconName::Check } else { IconName::EyeOff })
+                                                    .tooltip(wl_tip)
                                                     .on_click(move |_, window, cx| {
                                                         e_wl.update(cx, |this, cx| {
                                                             let mut wl = this.config.sort_names.whitelist_app_ids.clone();
@@ -2251,6 +2334,7 @@ impl SteamFolioApp {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::Inspector)
+                                                    .tooltip(ins_tip)
                                                     .on_click(move |_, window, cx| {
                                                         e_ins.update(cx, |this, cx| {
                                                             this.switch_tab(ActiveTab::Library, cx);
@@ -2274,9 +2358,12 @@ impl SteamFolioApp {
         let right_col = card()
             .flex_1()
             .min_w_0()
+            .h_full()
+            .min_h_0()
             .gap(px(10.0))
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .flex_wrap()
                     .gap(px(6.0))
                     .child(pill(format!("{} {}", lang.t("新增", "新增", "Create"), self.sort_diff.create), PillTone::Ok))
@@ -2285,9 +2372,11 @@ impl SteamFolioApp {
                     .child(pill(format!("{} {}", lang.t("保留手动", "保留手動", "Manual"), self.sort_diff.preserve_manual), PillTone::Warn))
                     .child(pill(format!("{} {}", lang.t("白名单", "白名單", "Whitelist"), self.sort_diff.whitelisted), PillTone::Muted)),
             )
-            .child(Input::new(&self.sort_diff_search_input).small().cleanable(true))
+            .child(div().flex_shrink_0().child(Input::new(&self.sort_diff_search_input).small().cleanable(true)))
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .border_1()
                     .border_color(hairline())
@@ -2295,6 +2384,7 @@ impl SteamFolioApp {
                     .overflow_hidden()
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .w_full()
                             .px(px(10.0))
                             .py(px(7.0))
@@ -2314,6 +2404,7 @@ impl SteamFolioApp {
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .items_center()
                     .justify_between()
@@ -2391,14 +2482,16 @@ impl SteamFolioApp {
             );
 
         v_flex()
-            .w_full()
-            .gap(px(14.0))
+            .size_full()
+            .min_h_0()
+            .gap(px(12.0))
             .child(cfg_card)
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .gap(px(14.0))
-                    .items_start()
                     .child(left_col)
                     .child(right_col),
             )
