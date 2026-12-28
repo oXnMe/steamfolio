@@ -2,6 +2,13 @@
 
 本文档仅记录 SteamFolio 桌面应用与内置 MCP Server 的功能变更与问题修复。
 
+## [v1.0.8] - 2026-12-28
+
+### 修复与优化
+- **修复跨设备 Steam 云端不同步并新增可选云同步开关**：在「写入 Steam」与「分类规则 → 排序名统一」中新增「同步变更到 Steam 云端」开关（默认关闭，仅本机生效）；开启后，写入分类、写入/清除自定义排序名或回滚备份时，自动将变更 Key 写入 Steam 原生 `cloud-storage-namespace-1.modified.json` / `cloud-storage-namespace-3.modified.json` 待上传队列，同步维护 `removed[]` 列表并保留 `cloud-storage-namespaces.json` 水位由 Steam 上传后自行递增，彻底解决单设备写入后其他电脑不同步的问题；创建备份时同步备份 `.modified.json` 文件。
+- **「排序名统一」改为默认关闭**：「分类规则 → 排序名统一」顶部新增「启用自动统一排序名」总开关（默认关闭），未开启时不再默认生成批量排序变更，游戏详情抽屉状态清晰显示「未启用自动统一」（单游戏自定义覆写仍可独立使用）。
+- **MCP Server 同步更新**：`apply_to_steam` 与 `manage_sort_names`（`apply` / `clear_managed`）新增 `sync_to_cloud` 参数（默认 `false`），`manage_sort_names` 的 `configure` 新增 `enabled` 开关，并补齐设置页 MCP 工具列表中的 `manage_sort_names` 展示。
+
 ## [v1.0.7] - 2026-12-27
 
 ### 新增
