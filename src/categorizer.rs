@@ -664,145 +664,846 @@ fn compiled_genre_rules() -> &'static [CompiledGenreRule] {
     })
 }
 
-fn match_known_series(text: &str) -> Option<&'static str> {
-    static SET: OnceLock<(RegexSet, Vec<&'static str>)> = OnceLock::new();
-    let (set, names) = SET.get_or_init(|| {
-        let defs: &[(&str, &str)] = &[
-            (r"(?i)\b(resident\s*evil|biohazard)\b|生化危机", "生化危机 / Resident Evil"),
-            (r"(?i)\bfinal\s*fantasy\b|最终幻想", "最终幻想 / Final Fantasy"),
-            (r"(?i)\bdark\s*souls\b|黑暗之魂", "黑暗之魂 / Dark Souls"),
-            (r"(?i)\belden\s*ring\b|艾尔登法环", "艾尔登法环 / Elden Ring"),
-            (r"(?i)\b(yakuza|like\s*a\s*dragon)\b|人中之龙|如龙", "如龙 / Like a Dragon"),
-            (r"(?i)\bpersona\b|女神异闻录", "女神异闻录 / Persona"),
-            (r"(?i)\bshin\s*megami\s*tensei\b|真[·・\s]?女神转生", "真·女神转生 / SMT"),
-            (r"(?i)\bthe\s*legend\s*of\s*heroes\b|\btrails\s*(in|of|from|to|through)\b|英雄传说|轨迹", "英雄传说 / 轨迹系列"),
-            (r"(?i)\bys\s*(i|ii|iii|iv|v|vi|vii|viii|ix|x|origin|memories|oath|celceta|nordics)\b|伊苏", "伊苏 / Ys"),
-            (r"(?i)\bcivilization\b|席德[·・]梅尔的文明|文明\s*[IVX\d]", "文明 / Civilization"),
-            (r"(?i)\btotal\s*war\b|全面战争", "全面战争 / Total War"),
-            (r"(?i)\bassassin'?s\s*creed\b|刺客信条", "刺客信条 / Assassin's Creed"),
-            (r"(?i)\bgrand\s*theft\s*auto\b|\bgta\b|侠盗猎车手", "侠盗猎车手 / GTA"),
-            (r"(?i)\bthe\s*elder\s*scrolls\b|\bskyrim\b|\boblivion\b|\bmorrowind\b|上古卷轴", "上古卷轴 / Elder Scrolls"),
-            (r"(?i)\bfallout\b|辐射", "辐射 / Fallout"),
-            (r"(?i)\bmonster\s*hunter\b|怪物猎人", "怪物猎人 / Monster Hunter"),
-            (r"(?i)\batelier\s+\w+|炼金工房", "炼金工房 / Atelier"),
-            (r"(?i)\btomb\s*raider\b|古墓丽影", "古墓丽影 / Tomb Raider"),
-            (r"(?i)\bdoom\b|毁灭战士", "毁灭战士 / DOOM"),
-            (r"(?i)\bhalf[\s\-]*life\b|半衰期|半条命", "半衰期 / Half-Life"),
-            (r"(?i)\bportal\b|传送门", "传送门 / Portal"),
-            (r"(?i)\bborderlands\b|\btiny\s*tina'?s\b|无主之地", "无主之地 / Borderlands"),
-            (r"(?i)\bbioshock\b|生化奇兵", "生化奇兵 / BioShock"),
-            (r"(?i)\bmetro\s*(2033|last\s*light|exodus|redux|awakening)\b|地铁[：:]", "地铁 / Metro"),
-            (r"(?i)\bthe\s*witcher\b|巫师", "巫师 / The Witcher"),
-            (r"(?i)\blego\b|乐高", "乐高 / LEGO"),
-            (r"(?i)\bage\s*of\s*empires\b|\bage\s*of\s*mythology\b|帝国时代", "帝国时代 / Age of Empires"),
-            (r"(?i)\bstar\s*wars\b|星球大战", "星球大战 / Star Wars"),
-            (r"(?i)\bbatman\b|蝙蝠侠", "蝙蝠侠 / Batman"),
-            (r"(?i)\bdishonored\b|耻辱", "耻辱 / Dishonored"),
-            (r"(?i)\bhitman\b|杀手\s*\d|杀手：", "杀手 / Hitman"),
-            (r"(?i)\bmetal\s*gear\b|合金装备|潜龙谍影", "合金装备 / Metal Gear"),
-            (r"(?i)\bdevil\s*may\s*cry\b|鬼泣", "鬼泣 / Devil May Cry"),
-            (r"(?i)\bstreet\s*fighter\b|街头霸王", "街头霸王 / Street Fighter"),
-            (r"(?i)\btekken\b|铁拳", "铁拳 / Tekken"),
-            (r"(?i)\bguilty\s*gear\b|罪恶装备", "罪恶装备 / Guilty Gear"),
-            (r"(?i)\bmortal\s*kombat\b|真人快打", "真人快打 / Mortal Kombat"),
-            (r"(?i)\bdivinity\b|神界", "神界 / Divinity"),
-            (r"(?i)\bbaldur'?s\s*gate\b|博德之门", "博德之门 / Baldur's Gate"),
-            (r"(?i)\bhollow\s*knight\b|空洞骑士", "空洞骑士 / Hollow Knight"),
-            (r"(?i)\bhades\b|哈迪斯", "哈迪斯 / Hades"),
-            (r"(?i)\bori\s+and\s+the\b|奥日|精灵与", "奥日 / Ori"),
-            (r"(?i)\bsubnautica\b|深海迷航", "深海迷航 / Subnautica"),
-            (r"(?i)\bdanganronpa\b|弹丸论破", "弹丸论破 / Danganronpa"),
-            (r"(?i)\b(ace\s*attorney|phoenix\s*wright|apollo\s*justice)\b|逆转裁判|大逆转裁判", "逆转裁判 / Ace Attorney"),
-            (r"(?i)\bsteins;?\s*gate\b|命运石之门", "命运石之门 / Steins;Gate"),
-            (r"(?i)\bzero\s*escape\b|极限脱出", "极限脱出 / Zero Escape"),
-            (r"(?i)\bsonic\b|索尼克", "索尼克 / Sonic"),
-            (r"(?i)\bmega\s*man\b|洛克人", "洛克人 / Mega Man"),
-            (r"(?i)\bcastlevania\b|恶魔城", "恶魔城 / Castlevania"),
-            (r"(?i)\bnier\b|尼尔", "尼尔 / NieR"),
-            (r"(?i)\btales\s*of\s+\w+", "传说系列 / Tales of"),
-            (r"(?i)\bkingdom\s*hearts\b|王国之心", "王国之心 / Kingdom Hearts"),
-            (r"(?i)\bdragon\s*quest\b|勇者斗恶龙", "勇者斗恶龙 / Dragon Quest"),
-            (r"(?i)\boctopath\s*traveler\b|歧路旅人|八方旅人", "歧路旅人 / Octopath Traveler"),
-            (r"(?i)\bdisgaea\b|魔界战记", "魔界战记 / Disgaea"),
-            (r"(?i)\bxcom\b|幽浮", "幽浮 / XCOM"),
-            (r"(?i)\bmount\s*&\s*blade\b|骑马与砍杀", "骑马与砍杀 / Mount & Blade"),
-            (r"(?i)\bcrusader\s*kings\b|王国风云|十字军之王", "王国风云 / Crusader Kings"),
-            (r"(?i)\beuropa\s*universalis\b|欧陆风云", "欧陆风云 / Europa Universalis"),
-            (r"(?i)\bhearts\s*of\s*iron\b|钢铁雄心", "钢铁雄心 / Hearts of Iron"),
-            (r"(?i)\bcities:\s*skylines\b|城市[：:]\s*天际线", "城市：天际线 / Cities: Skylines"),
-            (r"(?i)\btwo\s*point\b|双点", "双点 / Two Point"),
-            (r"(?i)\bpayday\b|收获日", "收获日 / PAYDAY"),
-            (r"(?i)\bleft\s*4\s*dead\b|求生之路", "求生之路 / Left 4 Dead"),
-            (r"(?i)\bcounter[\s\-]*strike\b|反恐精英", "反恐精英 / Counter-Strike"),
-            (r"(?i)\bcall\s*of\s*duty\b|使命召唤", "使命召唤 / Call of Duty"),
-            (r"(?i)\bbattlefield\b|战地风云|战地\s*\d", "战地 / Battlefield"),
-            (r"(?i)\bfar\s*cry\b|孤岛惊魂", "孤岛惊魂 / Far Cry"),
-            (r"(?i)\btom\s*clancy'?s\b|汤姆克兰西", "汤姆克兰西 / Tom Clancy's"),
-            (r"(?i)\bneed\s*for\s*speed\b|极品飞车", "极品飞车 / Need for Speed"),
-            (r"(?i)\bforza\b|极限竞速", "极限竞速 / Forza"),
-            (r"(?i)\bwarhammer\b|战锤", "战锤 / Warhammer"),
-            (r"(?i)\btouhou\b|东方", "东方Project / Touhou"),
-            (r"(?i)\bnekopara\b|巧克力和香子兰", "NEKOPARA"),
-            (r"(?i)\bs\.t\.a\.l\.k\.e\.r\b|潜行者", "潜行者 / S.T.A.L.K.E.R."),
-            (r"(?i)\bmafia\b|四海兄弟", "四海兄弟 / Mafia"),
-            (r"(?i)\bsaints\s*row\b|黑道圣徒", "黑道圣徒 / Saints Row"),
-            (r"(?i)\bjust\s*cause\b|正当防卫", "正当防卫 / Just Cause"),
-            (r"(?i)\bwatch\s*dogs\b|看门狗", "看门狗 / Watch Dogs"),
-            (r"(?i)\bdeus\s*ex\b|杀出重围", "杀出重围 / Deus Ex"),
-            (r"(?i)\bdragon\s*age\b|龙腾世纪", "龙腾世纪 / Dragon Age"),
-            (r"(?i)\bmass\s*effect\b|质量效应", "质量效应 / Mass Effect"),
-            (r"(?i)\bdead\s*space\b|死亡空间", "死亡空间 / Dead Space"),
-            (r"(?i)\bsilent\s*hill\b|寂静岭", "寂静岭 / Silent Hill"),
-            (r"(?i)\boutlast\b|逃生", "逃生 / Outlast"),
-            (r"(?i)\bamnesia\b|失忆症", "失忆症 / Amnesia"),
-            (r"(?i)\blittle\s*nightmares\b|小小梦魇", "小小梦魇 / Little Nightmares"),
-            (r"(?i)\brisk\s*of\s*rain\b|雨中冒险", "雨中冒险 / Risk of Rain"),
-            (r"(?i)\bdarkest\s*dungeon\b|暗黑地牢", "暗黑地牢 / Darkest Dungeon"),
-            (r"(?i)\bfrostpunk\b|冰汽时代", "冰汽时代 / Frostpunk"),
-            (r"(?i)\blife\s*is\s*strange\b|奇异人生", "奇异人生 / Life is Strange"),
-            (r"(?i)\btrine\b|三位一体", "三位一体 / Trine"),
-            (r"(?i)\bovercooked\b|胡闹厨房|煮糊了", "胡闹厨房 / Overcooked"),
-            (r"(?i)\ba\s*plague\s*tale\b|瘟疫传说", "瘟疫传说 / A Plague Tale"),
-            (r"(?i)\bnioh\b|仁王", "仁王 / Nioh"),
-            (r"(?i)\bdynasty\s*warriors\b|真[·・\s]?三国无双", "真·三国无双"),
-            (r"(?i)\bdarksiders\b|暗黑血统", "暗黑血统 / Darksiders"),
-            (r"(?i)\bwolfenstein\b|德军总部", "德军总部 / Wolfenstein"),
-            (r"(?i)\bquake\b|雷神之锤", "雷神之锤 / Quake"),
-            (r"(?i)\bserious\s*sam\b|英雄萨姆", "英雄萨姆 / Serious Sam"),
-            (r"(?i)\balan\s*wake\b|心灵杀手", "心灵杀手 / Alan Wake"),
-            (r"(?i)\bdying\s*light\b|消逝的光芒", "消逝的光芒 / Dying Light"),
-            (r"(?i)\bpathfinder\b|开拓者", "开拓者 / Pathfinder"),
-            (r"(?i)\bpillars\s*of\s*eternity\b|永恒之柱", "永恒之柱 / Pillars of Eternity"),
-            (r"(?i)\banno\s*\d{4}\b|纪元\s*\d{4}", "纪元 / Anno"),
-            (r"(?i)\btropico\b|海岛大亨", "海岛大亨 / Tropico"),
-            (r"(?i)\bcommand\s*&\s*conquer\b|命令与征服", "命令与征服 / C&C"),
-            (r"(?i)\bcompany\s*of\s*heroes\b|英雄连", "英雄连 / Company of Heroes"),
-            (r"(?i)\btorchlight\b|火炬之光", "火炬之光 / Torchlight"),
-            (r"(?i)\bwe\s*were\s*here\b", "We Were Here"),
-            (r"(?i)\bmonster\s*train\b|怪物火车", "怪物火车 / Monster Train"),
-            (r"(?i)\bhotline\s*miami\b|迈阿密热线", "迈阿密热线 / Hotline Miami"),
-            (r"(?i)\bblasphemous\b|亵渎|神之亵渎", "神之亵渎 / Blasphemous"),
-            (r"(?i)\bkingdom\s*rush\b|王国保卫战", "王国保卫战 / Kingdom Rush"),
-            (r"(?i)\bthe\s*room\b|未上锁的房间", "未上锁的房间 / The Room"),
-            (r"(?i)\b100\s+hidden\b", "100 Hidden 寻物系列"),
-            (r"(?i)\b(100\s+\w+\s+cats|cats\s+hidden\s+in|a\s+building\s+full\s+of\s+cats|a\s+tower\s+full\s+of\s+cats)\b", "寻找猫咪 / Hidden Cats"),
-            (r"(?i)\bzup!\s*\w*", "Zup! 系列"),
-            (r"(?i)\bqop\b", "qop 系列"),
-            (r"(?i)\bseek\s*girl\b", "Seek Girl"),
-            (r"(?i)\bfive\s+nights\s+at\s+freddy'?s\b", "玩具熊的五夜后宫 / FNAF"),
-            (r"(?i)\bfears\s+to\s+fathom\b", "Fears to Fathom"),
-            (r"(?i)\bsherlock\s+holmes\b|福尔摩斯", "福尔摩斯 / Sherlock Holmes"),
-            (r"(?i)\bdeponia\b|德波尼亚", "德波尼亚 / Deponia"),
-            (r"(?i)\bsyberia\b|塞伯利亚", "塞伯利亚 / Syberia"),
-            (r"(?i)\bsniper\s+elite\b|狙击精英", "狙击精英 / Sniper Elite"),
-            (r"(?i)\bworms\b|百战天虫", "百战天虫 / Worms"),
-            (r"(?i)\bsakura\s+(swim|spirit|angels|beach|fantasy|santa|dungeon|shrine|space|nova|magical|sadist|gamer|cupid|knight|mmo|succubus|forest|alien|gym)\b", "Sakura 视觉小说系列"),
+struct KnownSeriesDef {
+    pattern: &'static str,
+    name: &'static str,
+    /// Authoritative developers/publishers (lowercase substrings).
+    /// When non-empty and the game has developer/publisher metadata, at least one must match.
+    studios: &'static [&'static str],
+    /// When true, requires studio verification EVEN if the game has no studio metadata
+    /// (prevents broad phrases like `"Tales of <X>"` from false-matching offline).
+    strict_studio: bool,
+}
+
+fn match_known_series_checked(
+    text: &str,
+    creators_low: &[String],
+    is_authoritative_label: bool,
+) -> Option<&'static str> {
+    static SET: OnceLock<(RegexSet, Vec<KnownSeriesDef>)> = OnceLock::new();
+    let (set, defs) = SET.get_or_init(|| {
+        let defs: Vec<KnownSeriesDef> = vec![
+            KnownSeriesDef {
+                pattern: r"(?i)\b(resident\s*evil|biohazard)\b|生化危机",
+                name: "生化危机 / Resident Evil",
+                studios: &["capcom"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bfinal\s*fantasy\b|最终幻想",
+                name: "最终幻想 / Final Fantasy",
+                studios: &["square enix", "squaresoft", "square"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdark\s*souls\b|黑暗之魂",
+                name: "黑暗之魂 / Dark Souls",
+                studios: &["fromsoftware", "bandai namco", "namco"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\belden\s*ring\b|艾尔登法环",
+                name: "艾尔登法环 / Elden Ring",
+                studios: &["fromsoftware", "bandai namco"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\b(yakuza|like\s*a\s*dragon)\b|人中之龙|^如龙",
+                name: "如龙 / Like a Dragon",
+                studios: &["sega", "ryu ga gotoku"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bpersona\b|女神异闻录",
+                name: "女神异闻录 / Persona",
+                studios: &["atlus", "sega", "p-studio"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bshin\s*megami\s*tensei\b|真[·・\s]?女神转生",
+                name: "真·女神转生 / SMT",
+                studios: &["atlus", "sega"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bthe\s*legend\s*of\s*heroes\b|\btrails\s+(in\s+the\s+sky|of\s+cold\s+steel|from\s+zero|to\s+azure|into\s+reverie|through\s+daybreak|beyond\s+the\s+horizon)\b|英雄传说|(?:空|零|碧|闪|创|黎|界|晓)之轨迹",
+                name: "英雄传说 / 轨迹系列",
+                studios: &["falcom", "nis america", "xseed", "clouded leopard", "marvelous", "gungho", "ph3"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bys\s*(i|ii|iii|iv|v|vi|vii|viii|ix|x|origin|memories|oath|celceta|nordics)\b|伊苏",
+                name: "伊苏 / Ys",
+                studios: &["falcom", "nis america", "xseed", "clouded leopard", "marvelous", "dotemu"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcivilization\b|席德[·・]梅尔的文明|^文明\s*[IVX\d]",
+                name: "文明 / Civilization",
+                studios: &["firaxis", "2k", "aspyr"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btotal\s*war\b|全面战争",
+                name: "全面战争 / Total War",
+                studios: &["creative assembly", "sega", "feral interactive"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bassassin'?s\s*creed\b|刺客信条",
+                name: "刺客信条 / Assassin's Creed",
+                studios: &["ubisoft"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bgrand\s*theft\s*auto\b|\bgta\b|侠盗猎车手",
+                name: "侠盗猎车手 / GTA",
+                studios: &["rockstar"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bthe\s*elder\s*scrolls\b|\bskyrim\b|\boblivion\b|\bmorrowind\b|上古卷轴",
+                name: "上古卷轴 / Elder Scrolls",
+                studios: &["bethesda", "zenimax"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bfallout\b|^辐射(?:\s*[123476]|[：:]|避难所|新维加斯)",
+                name: "辐射 / Fallout",
+                studios: &["bethesda", "obsidian", "interplay", "black isle", "behaviour"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmonster\s*hunter\b|怪物猎人",
+                name: "怪物猎人 / Monster Hunter",
+                studios: &["capcom"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\batelier\s+\w+|炼金工房",
+                name: "炼金工房 / Atelier",
+                studios: &["koei tecmo", "gust"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btomb\s*raider\b|古墓丽影",
+                name: "古墓丽影 / Tomb Raider",
+                studios: &["crystal dynamics", "eidos", "square enix", "core design", "aspyr", "amazon"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)^doom(?:\s*(?:ii|2|3|64|eternal|vfr|the\s+dark\s+ages|\+\s*doom|\(1993\)|:\s*the\s+dark\s+ages))?$|\bdoom\s+(eternal|64|3|ii|vfr|the\s+dark\s+ages)\b|毁灭战士",
+                name: "毁灭战士 / DOOM",
+                studios: &["id software", "bethesda", "nightdive", "nerve"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bhalf[\s\-]*life\b|半衰期|半条命",
+                name: "半衰期 / Half-Life",
+                studios: &["valve", "gearbox", "crowbar collective"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)^portal(?:\s*[12]|\s+with\s+rtx|\s+stories|\s+reloaded|\s+revolution|\s+still\s+alive)?$|\bbridge\s+constructor\s+portal\b|^传送门(?:\s*[12])?$",
+                name: "传送门 / Portal",
+                studios: &["valve", "prism studios", "clockstone", "headup", "lightsphere"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bborderlands\b|\btiny\s*tina'?s\b|无主之地",
+                name: "无主之地 / Borderlands",
+                studios: &["gearbox", "2k", "telltale"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bbioshock\b|生化奇兵",
+                name: "生化奇兵 / BioShock",
+                studios: &["2k", "irrational", "blind squirrel"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmetro\s*(2033|last\s*light|exodus|redux|awakening)\b|^地铁[：:]",
+                name: "地铁 / Metro",
+                studios: &["4a games", "deep silver", "vertigo games"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bthe\s*witcher\b|\bgwent\b|^巫师(?:\s*[123]|之|[：:])",
+                name: "巫师 / The Witcher",
+                studios: &["cd projekt", "spokko", "fool's theory", "atari"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\blego\b|乐高",
+                name: "乐高 / LEGO",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bage\s*of\s*empires\b|\bage\s*of\s*mythology\b|帝国时代",
+                name: "帝国时代 / Age of Empires",
+                studios: &["xbox game studios", "microsoft", "world's edge", "forgotten empires", "relic", "ensemble"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bstar\s*wars\b|星球大战",
+                name: "星球大战 / Star Wars",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bbatman\b|蝙蝠侠",
+                name: "蝙蝠侠 / Batman",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdishonored\b|^耻辱(?:\s*[12]|[：:])",
+                name: "耻辱 / Dishonored",
+                studios: &["arkane", "bethesda"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bhitman\b|^杀手(?:\s*\d|[：:])",
+                name: "杀手 / Hitman",
+                studios: &["io interactive", "square enix", "eidos", "warner bros"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmetal\s*gear\b|合金装备|潜龙谍影",
+                name: "合金装备 / Metal Gear",
+                studios: &["konami", "kojima", "platinumgames"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdevil\s*may\s*cry\b|\bdmc:\s*devil\s*may\s*cry\b|鬼泣",
+                name: "鬼泣 / Devil May Cry",
+                studios: &["capcom", "ninja theory"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bstreet\s*fighter\b|街头霸王",
+                name: "街头霸王 / Street Fighter",
+                studios: &["capcom"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btekken\b|^铁拳(?:\s*\d|[：:]|$)",
+                name: "铁拳 / Tekken",
+                studios: &["bandai namco", "namco", "arika"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bguilty\s*gear\b|罪恶装备",
+                name: "罪恶装备 / Guilty Gear",
+                studios: &["arc system works"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmortal\s*kombat\b|真人快打",
+                name: "真人快打 / Mortal Kombat",
+                studios: &["netherrealm", "warner bros", "qloc", "shiver"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdivinity(?:\s*[2ii]|\s*[:：]|\s+original\s+sin|\s+dragon\s+commander)|\bbeyond\s+divinity\b|\bdivine\s+divinity\b|^神界[：:]",
+                name: "神界 / Divinity",
+                studios: &["larian"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bbaldur'?s\s*gate\b|博德之门",
+                name: "博德之门 / Baldur's Gate",
+                studios: &["larian", "beamdog", "bioware", "interplay", "atari"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bhollow\s*knight\b|空洞骑士",
+                name: "空洞骑士 / Hollow Knight",
+                studios: &["team cherry"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bhades\b|哈迪斯",
+                name: "哈迪斯 / Hades",
+                studios: &["supergiant"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bori\s+and\s+the\b|奥日|精灵与(?:萤火意志|黑暗森林)",
+                name: "奥日 / Ori",
+                studios: &["moon studios", "xbox game studios", "microsoft", "iam8bit"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsubnautica\b|深海迷航",
+                name: "深海迷航 / Subnautica",
+                studios: &["unknown worlds", "krafton"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdanganronpa\b|弹丸论破",
+                name: "弹丸论破 / Danganronpa",
+                studios: &["spike chunsoft"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\b(ace\s*attorney|phoenix\s*wright|apollo\s*justice)\b|逆转裁判|大逆转裁判",
+                name: "逆转裁判 / Ace Attorney",
+                studios: &["capcom"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsteins;?\s*gate\b|命运石之门",
+                name: "命运石之门 / Steins;Gate",
+                studios: &["mages", "5pb", "spike chunsoft", "nitroplus"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bzero\s*escape\b|极限脱出",
+                name: "极限脱出 / Zero Escape",
+                studios: &["spike chunsoft", "chunsoft"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsonic\b|索尼克",
+                name: "索尼克 / Sonic",
+                studios: &["sega", "sonic team"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmega\s*man\b|洛克人",
+                name: "洛克人 / Mega Man",
+                studios: &["capcom"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcastlevania\b|恶魔城",
+                name: "恶魔城 / Castlevania",
+                studios: &["konami", "mercurysteam", "digital eclipse", "m2"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bnier\b|尼尔[：:·\s]|尼尔机械纪元|尼尔人工生命",
+                name: "尼尔 / NieR",
+                studios: &["square enix", "platinumgames", "toylogic", "cavia"],
+                strict_studio: false,
+            },
+            // Tales of (Bandai Namco): exact titles OR generic "Tales of ..." strictly verified by Bandai Namco!
+            KnownSeriesDef {
+                pattern: r"(?i)\btales\s+of\s+(arise|berseria|vesperia|symphonia|zestiria|graces|xillia|phantasia|destiny|eternia|rebirth|legendia|abyss|innocence|hearts|luminaria|crestoria|tempest|radiant)\b|破晓传奇|绯夜传奇|宵星传奇|仙乐传说|情热传说|美德传奇|无尽传说|深渊传说|宿命传说|幻想传说|永恒传说|心灵传说|圣洁传说",
+                name: "传说系列 / Tales of",
+                studios: &["bandai namco", "namco", "tri-crescendo", "tales studio"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btales\s+of\b|^tales$",
+                name: "传说系列 / Tales of",
+                studios: &["bandai namco", "namco", "tri-crescendo", "tales studio"],
+                strict_studio: true,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bkingdom\s*hearts\b|王国之心",
+                name: "王国之心 / Kingdom Hearts",
+                studios: &["square enix"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdragon\s*quest\b|勇者斗恶龙",
+                name: "勇者斗恶龙 / Dragon Quest",
+                studios: &["square enix", "armor project", "koei tecmo", "artdink"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\boctopath\s*traveler\b|歧路旅人|八方旅人",
+                name: "歧路旅人 / Octopath Traveler",
+                studios: &["square enix", "acquire"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdisgaea\b|魔界战记",
+                name: "魔界战记 / Disgaea",
+                studios: &["nippon ichi", "nis america"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bxcom\b|幽浮",
+                name: "幽浮 / XCOM",
+                studios: &["firaxis", "2k", "microprose"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmount\s*&\s*blade\b|骑马与砍杀",
+                name: "骑马与砍杀 / Mount & Blade",
+                studios: &["taleworlds"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcrusader\s*kings\b|王国风云|十字军之王",
+                name: "王国风云 / Crusader Kings",
+                studios: &["paradox"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\beuropa\s*universalis\b|欧陆风云",
+                name: "欧陆风云 / Europa Universalis",
+                studios: &["paradox"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bhearts\s*of\s*iron\b|钢铁雄心",
+                name: "钢铁雄心 / Hearts of Iron",
+                studios: &["paradox"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcities:\s*skylines\b|城市[：:]\s*天际线",
+                name: "城市：天际线 / Cities: Skylines",
+                studios: &["colossal order", "paradox"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btwo\s*point\b|双点",
+                name: "双点 / Two Point",
+                studios: &["two point", "sega"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bpayday\b|收获日",
+                name: "收获日 / PAYDAY",
+                studios: &["overkill", "starbreeze", "505 games", "deep silver", "plaion"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bleft\s*4\s*dead\b|求生之路",
+                name: "求生之路 / Left 4 Dead",
+                studios: &["valve"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcounter[\s\-]*strike\b|反恐精英",
+                name: "反恐精英 / Counter-Strike",
+                studios: &["valve", "hidden path", "nexon"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcall\s*of\s*duty\b|使命召唤",
+                name: "使命召唤 / Call of Duty",
+                studios: &["activision", "infinity ward", "treyarch", "sledgehammer", "raven"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bbattlefield\b|战地风云|^战地\s*\d",
+                name: "战地 / Battlefield",
+                studios: &["electronic arts", "dice", "ea"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bfar\s*cry\b|孤岛惊魂",
+                name: "孤岛惊魂 / Far Cry",
+                studios: &["ubisoft", "crytek"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btom\s*clancy'?s\b|汤姆克兰西",
+                name: "汤姆克兰西 / Tom Clancy's",
+                studios: &["ubisoft", "red storm"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bneed\s*for\s*speed\b|极品飞车",
+                name: "极品飞车 / Need for Speed",
+                studios: &["electronic arts", "criterion", "ghost games", "slightly mad", "black box", "stellar"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bforza\b|极限竞速",
+                name: "极限竞速 / Forza",
+                studios: &["playground games", "turn 10", "xbox game studios", "microsoft"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bwarhammer\b|战锤",
+                name: "战锤 / Warhammer",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btouhou\b|东方\s*project|東方\s*project|东方(?:红魔乡|妖妖梦|永夜抄|花映塚|风神录|地灵殿|星莲船|神灵庙|辉针城|绀珠传|天空璋|鬼形兽|虹龙洞|兽王园|夜雀食堂|月神夜|幻想乡|刚欲异闻|凭依华|深秘录|心绮楼|非想天则|绯想天|萃梦想|求闻|大战争|秘封|幕华祭|雪莲华|归家|异文石)",
+                name: "东方Project / Touhou",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bnekopara\b|巧克力和香子兰",
+                name: "NEKOPARA",
+                studios: &["neko works", "sekai project"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bs\.t\.a\.l\.k\.e\.r\.?\b|^潜行者(?:\s*2|[：:])",
+                name: "潜行者 / S.T.A.L.K.E.R.",
+                studios: &["gsc game world"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmafia\b|四海兄弟",
+                name: "四海兄弟 / Mafia",
+                studios: &["2k", "hangar 13", "illusion softworks", "2k czech"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsaints\s*row\b|黑道圣徒",
+                name: "黑道圣徒 / Saints Row",
+                studios: &["volition", "deep silver", "plaion", "thq"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bjust\s*cause\b|正当防卫",
+                name: "正当防卫 / Just Cause",
+                studios: &["avalanche studios", "square enix", "eidos"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bwatch\s*dogs\b|看门狗",
+                name: "看门狗 / Watch Dogs",
+                studios: &["ubisoft"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdeus\s*ex\b|杀出重围",
+                name: "杀出重围 / Deus Ex",
+                studios: &["eidos", "square enix", "ion storm"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdragon\s*age\b|龙腾世纪",
+                name: "龙腾世纪 / Dragon Age",
+                studios: &["bioware", "electronic arts"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmass\s*effect\b|质量效应",
+                name: "质量效应 / Mass Effect",
+                studios: &["bioware", "electronic arts"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdead\s*space\b|死亡空间",
+                name: "死亡空间 / Dead Space",
+                studios: &["visceral", "motive", "electronic arts"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsilent\s*hill\b|寂静岭",
+                name: "寂静岭 / Silent Hill",
+                studios: &["konami", "bloober", "neobards"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\boutlast\b|^逃生(?:\s*[12]|[：:]|试炼)",
+                name: "逃生 / Outlast",
+                studios: &["red barrels"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bamnesia:\s*(the\s+dark\s+descent|a\s+machine\s+for\s+pigs|rebirth|the\s+bunker)\b|^失忆症[：:]",
+                name: "失忆症 / Amnesia",
+                studios: &["frictional", "the chinese room"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\blittle\s*nightmares\b|小小梦魇",
+                name: "小小梦魇 / Little Nightmares",
+                studios: &["tarsier", "supermassive", "bandai namco"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\brisk\s*of\s*rain\b|雨中冒险",
+                name: "雨中冒险 / Risk of Rain",
+                studios: &["hopoo", "gearbox"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdarkest\s*dungeon\b|暗黑地牢",
+                name: "暗黑地牢 / Darkest Dungeon",
+                studios: &["red hook"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bfrostpunk\b|冰汽时代",
+                name: "冰汽时代 / Frostpunk",
+                studios: &["11 bit"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\blife\s*is\s*strange\b|奇异人生",
+                name: "奇异人生 / Life is Strange",
+                studios: &["dontnod", "don't nod", "deck nine", "square enix"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btrine\b|三位一体",
+                name: "三位一体 / Trine",
+                studios: &["frozenbyte", "thq nordic", "modus games"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bovercooked\b|胡闹厨房|煮糊了",
+                name: "胡闹厨房 / Overcooked",
+                studios: &["ghost town", "team17"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\ba\s*plague\s*tale\b|瘟疫传说",
+                name: "瘟疫传说 / A Plague Tale",
+                studios: &["asobo", "focus"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bnioh\b|仁王",
+                name: "仁王 / Nioh",
+                studios: &["team ninja", "koei tecmo"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdynasty\s*warriors\b|真[·・\s]?三国无双",
+                name: "真·三国无双",
+                studios: &["koei tecmo", "omega force"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdarksiders\b|暗黑血统",
+                name: "暗黑血统 / Darksiders",
+                studios: &["vigil", "gunfire", "airship syndicate", "thq nordic", "kaiko"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bwolfenstein\b|德军总部",
+                name: "德军总部 / Wolfenstein",
+                studios: &["machinegames", "id software", "bethesda", "arkane", "gray matter", "nerve"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bquake\b|雷神之锤",
+                name: "雷神之锤 / Quake",
+                studios: &["id software", "bethesda", "machinegames", "nightdive", "raven", "nerve", "saber"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bserious\s*sam\b|英雄萨姆",
+                name: "英雄萨姆 / Serious Sam",
+                studios: &["croteam", "devolver"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\balan\s*wake\b|心灵杀手",
+                name: "心灵杀手 / Alan Wake",
+                studios: &["remedy", "epic games"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdying\s*light\b|消逝的光芒",
+                name: "消逝的光芒 / Dying Light",
+                studios: &["techland", "warner bros"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bpathfinder(?:\s*[:：]|\s+kingmaker|\s+wrath)|\b开拓者[：:]",
+                name: "开拓者 / Pathfinder",
+                studios: &["owlcat", "paizo", "bkoms", "deep silver", "meta publishing"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bpillars\s*of\s*eternity\b|永恒之柱",
+                name: "永恒之柱 / Pillars of Eternity",
+                studios: &["obsidian", "paradox", "versus evil", "xbox game studios"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\banno\s*\d{4}\b|纪元\s*\d{4}",
+                name: "纪元 / Anno",
+                studios: &["ubisoft", "blue byte", "related designs"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btropico\b|海岛大亨",
+                name: "海岛大亨 / Tropico",
+                studios: &["kalypso", "haemimont", "limbic", "realmforge", "pop top"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcommand\s*&\s*conquer\b|命令与征服",
+                name: "命令与征服 / C&C",
+                studios: &["electronic arts", "westwood", "petroglyph"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bcompany\s*of\s*heroes\b|英雄连",
+                name: "英雄连 / Company of Heroes",
+                studios: &["relic", "sega", "feral interactive", "thq"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\btorchlight\b|火炬之光",
+                name: "火炬之光 / Torchlight",
+                studios: &["runic", "echtra", "perfect world", "xd"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bwe\s*were\s*here\b",
+                name: "We Were Here",
+                studios: &["total mayhem"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bmonster\s*train\b|怪物火车",
+                name: "怪物火车 / Monster Train",
+                studios: &["shiny shoe", "good shepherd", "big fan"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bhotline\s*miami\b|迈阿密热线",
+                name: "迈阿密热线 / Hotline Miami",
+                studios: &["dennaton", "devolver"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bblasphemous\b|神之亵渎",
+                name: "神之亵渎 / Blasphemous",
+                studios: &["the game kitchen", "team17"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bkingdom\s*rush\b|王国保卫战",
+                name: "王国保卫战 / Kingdom Rush",
+                studios: &["ironhide"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bthe\s*room\b|未上锁的房间",
+                name: "未上锁的房间 / The Room",
+                studios: &["fireproof"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\b100\s+hidden\b",
+                name: "100 Hidden 寻物系列",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\b(100\s+\w+\s+cats|cats\s+hidden\s+in|a\s+building\s+full\s+of\s+cats|a\s+tower\s+full\s+of\s+cats)\b",
+                name: "寻找猫咪 / Hidden Cats",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bzup!\s*\w*",
+                name: "Zup! 系列",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bqop\b",
+                name: "qop 系列",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bseek\s*girl\b",
+                name: "Seek Girl",
+                studios: &[],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bfive\s+nights\s+at\s+freddy'?s\b",
+                name: "玩具熊的五夜后宫 / FNAF",
+                studios: &["scott cawthon", "steel wool", "mega cat", "illumix"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bfears\s+to\s+fathom\b",
+                name: "Fears to Fathom",
+                studios: &["rayll"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsherlock\s+holmes\b|福尔摩斯",
+                name: "福尔摩斯 / Sherlock Holmes",
+                studios: &["frogwares", "focus", "nacon", "bigben"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bdeponia\b|德波尼亚",
+                name: "德波尼亚 / Deponia",
+                studios: &["daedalic"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsyberia\b|塞伯利亚",
+                name: "塞伯利亚 / Syberia",
+                studios: &["microids", "koalabs"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsniper\s+elite\b|狙击精英",
+                name: "狙击精英 / Sniper Elite",
+                studios: &["rebellion"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bworms\b|百战天虫",
+                name: "百战天虫 / Worms",
+                studios: &["team17"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bsakura\s+(swim|spirit|angels|beach|fantasy|santa|dungeon|shrine|space|nova|magical|sadist|gamer|cupid|knight|mmo|succubus|forest|alien|gym)\b",
+                name: "Sakura 视觉小说系列",
+                studios: &[],
+                strict_studio: false,
+            },
         ];
-        let pats: Vec<&str> = defs.iter().map(|(p, _)| *p).collect();
-        let names: Vec<&'static str> = defs.iter().map(|(_, n)| *n).collect();
-        (RegexSet::new(pats).unwrap(), names)
+        let pats: Vec<&str> = defs.iter().map(|d| d.pattern).collect();
+        (RegexSet::new(pats).unwrap(), defs)
     });
-    set.matches(text).into_iter().next().map(|idx| names[idx])
+
+    let studio_matches = |studios: &[&str]| -> bool {
+        studios.iter().any(|st| {
+            creators_low
+                .iter()
+                .any(|c| c.contains(st))
+        })
+    };
+
+    let mut fallback_unverified: Option<&'static str> = None;
+    for idx in set.matches(text).into_iter() {
+        let def = &defs[idx];
+        if def.studios.is_empty() {
+            // Multi-publisher IP (LEGO, Star Wars, Warhammer, Touhou, etc.)
+            if fallback_unverified.is_none() {
+                fallback_unverified = Some(def.name);
+            }
+            continue;
+        }
+        if !creators_low.is_empty() {
+            if studio_matches(def.studios) {
+                // Studio-verified match wins immediately!
+                return Some(def.name);
+            }
+            // Known unrelated developer/publisher -> reject false positive!
+            continue;
+        }
+        // No creator metadata on this game (e.g. offline/minimal record)
+        if def.strict_studio && !is_authoritative_label {
+            continue;
+        }
+        if fallback_unverified.is_none() {
+            fallback_unverified = Some(def.name);
+        }
+    }
+    fallback_unverified
 }
 
 fn match_studio_alias(text: &str) -> Option<&'static str> {
@@ -2192,9 +2893,12 @@ impl CategorizationEngine {
     ) -> HashMap<u64, String> {
         const BLACKLIST: &[&str] = &[
             "the", "super", "dark", "star", "world", "project", "age", "shadow", "lost", "dead",
-            "last", "final", "cyber", "hero", "war", "king", "dragon", "space", "mini", "tiny",
-            "pixel", "retro", "neon", "hyper", "ultra", "mega", "iron", "blood", "soul", "ghost",
-            "night", "dream", "legend", "tales", "chronicles", "story", "quest", "adventure",
+            "last", "final", "cyber", "hero", "heroes", "war", "king", "kingdom", "empire",
+            "dragon", "space", "mini", "tiny", "pixel", "retro", "neon", "hyper", "ultra", "mega",
+            "iron", "blood", "soul", "ghost", "night", "dream", "legend", "tales", "chronicles",
+            "story", "quest", "adventure", "simulator", "survival", "survivors", "fantasy",
+            "warriors", "knights", "dungeon", "escape", "tales of", "legend of", "chronicles of",
+            "world of", "age of", "book of", "story of", "quest of",
         ];
 
         let mut buckets: HashMap<String, Vec<u64>> = HashMap::new();
@@ -2212,6 +2916,13 @@ impl CategorizationEngine {
             }
             let combined = format!("{} {}", rec.name, rec.localized_name);
             let combined_low = combined.to_lowercase();
+            let creators_low: Vec<String> = rec
+                .developers
+                .iter()
+                .chain(rec.publishers.iter())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
             let mut matched: Option<String> = None;
 
             // 0. User-defined zero-regex Series Keyword Aliases (highest priority!)
@@ -2229,13 +2940,9 @@ impl CategorizationEngine {
                 }
             }
 
-            // 1. Built-in curated franchise dictionary (single-pass RegexSet DFA!)
-            if matched.is_none() {
-                if let Some(sname) = match_known_series(&combined) {
-                    matched = Some(sname.to_string());
-                }
-            }
-            // 2. Authoritative IGDB Collection / Franchise (when enabled & present!)
+            // 1. Authoritative structured series metadata FIRST (IGDB -> Wikidata/PCGW -> Steam Franchise)!
+            //    This prevents loose title keywords from hijacking games whose official franchise
+            //    is already known (e.g. `Company of Heroes: Tales of Valor` -> Company of Heroes).
             if matched.is_none() && self.config.igdb.prefer_igdb_series {
                 if let Some(igdb_col) = rec
                     .igdb_collections
@@ -2244,33 +2951,53 @@ impl CategorizationEngine {
                 {
                     let trimmed = igdb_col.trim();
                     if !trimmed.is_empty() {
-                        let dual = match_known_series(trimmed).map(|s| s.to_string());
+                        let dual = match_known_series_checked(trimmed, &creators_low, true)
+                            .map(|s| s.to_string());
                         matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
                     }
                 }
             }
-            // 2.5 Authoritative Open Wiki (Wikidata P179/P8345 + PCGamingWiki Series — keyless!)
             if matched.is_none() && self.config.open_wiki.prefer_wiki_series {
                 if let Some(wiki_s) = rec.wiki_series.first() {
                     let trimmed = wiki_s.trim();
                     if !trimmed.is_empty() {
-                        let dual = match_known_series(trimmed).map(|s| s.to_string());
+                        let dual = match_known_series_checked(trimmed, &creators_low, true)
+                            .map(|s| s.to_string());
                         matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
                     }
                 }
             }
-            // 3. Official Steam Franchise name
             if matched.is_none() {
                 if let Some(franchise) = rec.steam_franchises.first() {
-                    if !franchise.trim().is_empty() {
-                        matched = Some(franchise.trim().to_string());
+                    let trimmed = franchise.trim();
+                    if !trimmed.is_empty() {
+                        let dual = match_known_series_checked(trimmed, &creators_low, true)
+                            .map(|s| s.to_string());
+                        matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
                     }
                 }
             }
+
+            // 2. Built-in curated franchise dictionary with studio cross-validation
+            //    Evaluate English and localized titles separately so `^` / `$` anchors work accurately!
+            if matched.is_none() {
+                for candidate in [&rec.name, &rec.localized_name, &rec.name_schinese] {
+                    let trimmed = candidate.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(sname) = match_known_series_checked(trimmed, &creators_low, false) {
+                        matched = Some(sname.to_string());
+                        break;
+                    }
+                }
+            }
+
             // 3. AI-detected series
             if matched.is_none() && !rec.ai_series.is_empty() {
                 matched = Some(rec.ai_series.clone());
             }
+
             // 4. Automatic normalized title-stem clustering
             if matched.is_none() {
                 let raw_title = if !rec.name.is_empty() {
@@ -2361,7 +3088,8 @@ impl CategorizationEngine {
             let display = if let Some(stem_name) = key.strip_prefix("__stem__:") {
                 let mut seen_creators: HashSet<String> = HashSet::new();
                 let mut shared_creator = false;
-                'check_shared: for aid in &app_ids {
+                let mut games_with_creators = 0usize;
+                for aid in &app_ids {
                     if let Some(r) = games.get(aid) {
                         let mut per_game: HashSet<String> = HashSet::new();
                         for d in r.developers.iter().chain(r.publishers.iter()) {
@@ -2369,13 +3097,17 @@ impl CategorizationEngine {
                             if !norm.is_empty() && per_game.insert(norm.clone()) {
                                 if !seen_creators.insert(norm) {
                                     shared_creator = true;
-                                    break 'check_shared;
                                 }
                             }
                         }
+                        if !per_game.is_empty() {
+                            games_with_creators += 1;
+                        }
                     }
                 }
-                if !shared_creator && stem_name.chars().count() < 6 {
+                // Reject false-positive title-stem clusters when multiple games have known
+                // unrelated developers/publishers and share zero creators.
+                if !shared_creator && (games_with_creators >= 2 || stem_name.chars().count() < 6) {
                     continue;
                 }
                 stem_name.to_string()

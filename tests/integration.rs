@@ -3361,3 +3361,92 @@ async fn test_steam_native_sort_names_ns3_cleaning_whitelist_overrides_and_mcp()
         "Witcher 03"
     );
 }
+
+#[test]
+fn test_series_precision_studio_crosscheck_and_no_false_positives() {
+    let mut cfg = AppConfig::default();
+    cfg.min_series_size = 2;
+    cfg.min_collection_size = 2;
+    for v in cfg.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg.dimensions.insert("series".into(), true);
+
+    let mk = |id: u64, en: &str, zh: &str, dev: &str, pub_: &str| -> GameRecord {
+        let mut r = GameRecord::new(id);
+        r.name = en.into();
+        r.localized_name = zh.into();
+        if !dev.is_empty() {
+            r.developers.push(dev.into());
+        }
+        if !pub_.is_empty() {
+            r.publishers.push(pub_.into());
+        }
+        r
+    };
+
+    let mut games = BTreeMap::new();
+    // True Tales of games (Bandai Namco)
+    games.insert(740130, mk(740130, "Tales of Arise", "破晓传奇", "Bandai Namco Studios Inc.", "Bandai Namco Entertainment"));
+    games.insert(429660, mk(429660, "Tales of Berseria", "绯夜传奇", "BANDAI NAMCO Studios Inc.", "BANDAI NAMCO Entertainment"));
+    // False-positive Tales of lookalikes (different studios!)
+    games.insert(20540, mk(20540, "Company of Heroes: Tales of Valor", "", "Relic Entertainment", "SEGA"));
+    games.insert(4560, mk(4560, "Company of Heroes", "", "Relic Entertainment", "SEGA"));
+    games.insert(227220, mk(227220, "Sang-Froid - Tales of Werewolves", "", "Artifice Studio", "Artifice Studio"));
+    games.insert(3475020, mk(3475020, "Tales Of Miravia", "", "Miravia Studio", "Miravia Studio"));
+    games.insert(1902880, mk(1902880, "Tales of Yore", "", "Coke and Code", "Coke and Code"));
+    games.insert(3864100, mk(3864100, "Tales of a Traveler", "旅人日记", "Indie Dev", "Indie Dev"));
+
+    // True The Witcher games (CD PROJEKT RED)
+    games.insert(292030, mk(292030, "The Witcher 3: Wild Hunt", "巫师3：狂猎", "CD PROJEKT RED", "CD PROJEKT RED"));
+    games.insert(973760, mk(973760, "Thronebreaker: The Witcher Tales", "巫师之昆特牌：王权的陨落", "CD PROJEKT RED", "CD PROJEKT RED"));
+    games.insert(1284410, mk(1284410, "GWENT: The Witcher Card Game", "巫师之昆特牌", "CD PROJEKT RED", "CD PROJEKT RED"));
+    // False-positive Witcher lookalikes: Necrosmith (亡灵巫师 / 亡灵巫师2 by Alawar) -> must form own Necrosmith series, NEVER Witcher!
+    games.insert(1949190, mk(1949190, "Necrosmith", "亡灵巫师", "Alawar", "Alawar"));
+    games.insert(2277320, mk(2277320, "Necrosmith 2", "亡灵巫师2", "Alawar", "Alawar"));
+
+    // Other previously risky false positives: Portal Knights, Hades' Star, Oriental Empires (东方帝国), 密室逃生
+    games.insert(400, mk(400, "Portal", "传送门", "Valve", "Valve"));
+    games.insert(620, mk(620, "Portal 2", "传送门 2", "Valve", "Valve"));
+    games.insert(374040, mk(374040, "Portal Knights", "传送门骑士", "Keen Games", "505 Games"));
+    games.insert(1145360, mk(1145360, "Hades", "哈迪斯", "Supergiant Games", "Supergiant Games"));
+    games.insert(1145350, mk(1145350, "Hades II", "哈迪斯 II", "Supergiant Games", "Supergiant Games"));
+    games.insert(428480, mk(428480, "Hades' Star", "", "Parallel Space Inc.", "Parallel Space Inc."));
+    games.insert(1043230, mk(1043230, "Touhou Luna Nights", "东方月神夜", "Team Ladybug", "PLAYISM"));
+    games.insert(1584090, mk(1584090, "Touhou Mystia's Izakaya", "东方夜雀食堂", "二色幽紫蝶", "二色幽紫蝶"));
+    games.insert(357310, mk(357310, "Oriental Empires", "东方帝国", "Shining Pixel Studios", "Iceberg Interactive"));
+    games.insert(238320, mk(238320, "Outlast", "逃生", "Red Barrels", "Red Barrels"));
+    games.insert(414700, mk(414700, "Outlast 2", "逃生 2", "Red Barrels", "Red Barrels"));
+    games.insert(999200, mk(999200, "Escape Room Simulator", "密室逃生模拟", "Some Indie", "Some Indie"));
+
+    let engine = CategorizationEngine::new(cfg);
+    let plans = engine.categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans
+        .into_iter()
+        .map(|p| (p.name, p.app_ids))
+        .collect();
+
+    let find_series = |needle: &str| -> Vec<u64> {
+        by_name
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    // 1. Tales of: ONLY Bandai Namco entries!
+    assert_eq!(find_series("传说系列 / Tales of"), vec![429660, 740130]);
+    // 2. Company of Heroes: Tales of Valor properly grouped with Company of Heroes!
+    assert_eq!(find_series("英雄连 / Company of Heroes"), vec![4560, 20540]);
+    // 3. The Witcher: ONLY CD PROJEKT RED entries; Necrosmith 1 & 2 excluded (and grouped as their own Necrosmith series!)
+    assert_eq!(find_series("巫师 / The Witcher"), vec![292030, 973760, 1284410]);
+    assert_eq!(find_series("Necrosmith"), vec![1949190, 2277320]);
+    // 4. Portal: Valve Portal 1 & 2 ONLY; Portal Knights excluded!
+    assert_eq!(find_series("传送门 / Portal"), vec![400, 620]);
+    // 5. Hades: Supergiant Hades 1 & 2 ONLY; Hades' Star excluded!
+    assert_eq!(find_series("哈迪斯 / Hades"), vec![1145350, 1145360]);
+    // 6. Touhou: Touhou games ONLY; Oriental Empires (东方帝国) excluded!
+    assert_eq!(find_series("东方Project / Touhou"), vec![1043230, 1584090]);
+    // 7. Outlast: Red Barrels Outlast 1 & 2 ONLY; 密室逃生模拟 excluded!
+    assert_eq!(find_series("逃生 / Outlast"), vec![238320, 414700]);
+}
