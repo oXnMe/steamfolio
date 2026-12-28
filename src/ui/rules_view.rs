@@ -1699,57 +1699,119 @@ impl SteamFolioApp {
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .justify_between()
+                    .gap(px(10.0))
                     .flex_wrap()
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_color())
-                            .child(lang.t("目标排序名语言：", "目標排序名稱語言：", "Target Language:")),
-                    )
-                    .child(
-                        recessed_well()
-                            .p(px(3.0))
-                            .flex()
+                        h_flex()
                             .items_center()
-                            .gap(px(3.0))
-                            .children(mode_options.into_iter().map(|(key, label)| {
-                                let is_on = sc.mode == key;
-                                div()
-                                    .id(SharedString::from(format!("sn-mode-{}", key)))
+                            .gap(px(8.0))
+                            .flex_wrap()
+                            .child(
+                                recessed_well()
                                     .px(px(10.0))
                                     .py(px(5.0))
-                                    .rounded(RADIUS_SM)
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(if is_on {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .bg(if is_on {
-                                        accent_tint()
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    })
-                                    .border_1()
-                                    .border_color(if is_on {
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .border_color(if sc.enabled {
                                         accent_border()
                                     } else {
-                                        rgba(0x00000000).into()
+                                        hairline()
                                     })
-                                    .text_color(if is_on { text_bright() } else { muted_color() })
-                                    .hover(|s| s.text_color(text_bright()))
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.apply_config_patch(
-                                            json!({"sort_names": {"mode": key}}),
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                            })),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if sc.enabled {
+                                                text_bright()
+                                            } else {
+                                                muted_color()
+                                            })
+                                            .child(lang.t(
+                                                "启用自动统一排序名",
+                                                "啟用自動統一排序名稱",
+                                                "Enable Auto Sort Names",
+                                            )),
+                                    )
+                                    .child(
+                                        Switch::new("sn-sw-enabled")
+                                            .small()
+                                            .checked(sc.enabled)
+                                            .on_click(cx.listener(|this, checked, window, cx| {
+                                                let on = *checked;
+                                                let msg = if on {
+                                                    this.ui_lang().t(
+                                                        "已开启排序名自动统一，可在下方预览变更",
+                                                        "已開啟排序名稱自動統一，可在下方預覽變更",
+                                                        "Auto sort-name unification enabled",
+                                                    )
+                                                } else {
+                                                    this.ui_lang().t(
+                                                        "已关闭排序名自动统一（单游戏自定义覆写仍可单独使用）",
+                                                        "已關閉排序名稱自動統一（單遊戲自訂覆寫仍可單獨使用）",
+                                                        "Auto sort-name unification disabled",
+                                                    )
+                                                };
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"enabled": on}}),
+                                                    Some(msg),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_color())
+                                    .child(lang.t("目标语言：", "目標語言：", "Target:")),
+                            )
+                            .child(
+                                recessed_well()
+                                    .p(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .children(mode_options.into_iter().map(|(key, label)| {
+                                        let is_on = sc.mode == key;
+                                        div()
+                                            .id(SharedString::from(format!("sn-mode-{}", key)))
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(RADIUS_SM)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if is_on {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if is_on {
+                                                accent_tint()
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_on {
+                                                accent_border()
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .text_color(if is_on { text_bright() } else { muted_color() })
+                                            .hover(|s| s.text_color(text_bright()))
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.apply_config_patch(
+                                                    json!({"sort_names": {"mode": key}}),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -2228,11 +2290,19 @@ impl SteamFolioApp {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(empty_box(lang.t(
-                    "当前规则下暂无匹配的排序名变更项（请先在「扫描库」扫描游戏库）",
-                    "目前規則下暫無符合的排序名稱變更項（請先在「掃描遊戲庫」掃描遊戲庫）",
-                    "No matching sort-name items (scan your library first)",
-                )))
+                .child(empty_box(if !sc.enabled && q.is_empty() {
+                    lang.t(
+                        "排序名自动统一默认关闭；开启上方「启用自动统一排序名」开关即可预览并批量生成（单游戏自定义覆写仍可独立使用）",
+                        "排序名稱自動統一預設關閉；開啟上方「啟用自動統一排序名稱」開關即可預覽並批次產生（單遊戲自訂覆寫仍可獨立使用）",
+                        "Auto sort-name unification is off by default — toggle Enable Auto Sort Names above to preview batch changes (per-game overrides still work anytime)",
+                    )
+                } else {
+                    lang.t(
+                        "当前规则下暂无匹配的排序名变更项（请先在「扫描库」扫描游戏库）",
+                        "目前規則下暫無符合的排序名稱變更項（請先在「掃描遊戲庫」掃描遊戲庫）",
+                        "No matching sort-name items (scan your library first)",
+                    )
+                }))
                 .into_any_element()
         } else {
             let e_list = entity.clone();

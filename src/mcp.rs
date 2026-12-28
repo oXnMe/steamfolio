@@ -254,6 +254,10 @@ pub fn mcp_tool_definitions() -> Value {
                         "enum": ["preview", "configure", "whitelist", "unwhitelist", "set_override", "remove_override", "apply", "clear_managed"],
                         "description": "操作类型：preview（预览变更）、configure（修改模式/清洗/保护配置）、whitelist/unwhitelist（添加或移除单游戏/系列白名单）、set_override/remove_override（设置或移除单游戏自定义排序名）、apply（写入 Steam）、clear_managed（清除 SteamFolio 写入的排序名）"
                     },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "configure：是否启用自动批量统一排序名（默认 false；关闭时仍支持单游戏自定义覆写）"
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["english", "schinese", "tchinese"],
@@ -1099,6 +1103,7 @@ async fn execute_tool(
                 "configure" => {
                     let mut patch_map = serde_json::Map::new();
                     for k in [
+                        "enabled",
                         "mode",
                         "clean_symbols",
                         "strip_leading_articles",

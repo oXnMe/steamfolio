@@ -338,6 +338,9 @@ impl Default for CustomRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SortNameConfig {
+    /// Master switch for automatic batch Steam Custom Sort Name generation (OFF by default).
+    /// Explicit per-game `custom_overrides` still work even when automatic batch generation is off.
+    pub enabled: bool,
     /// Target language mode for automatic Steam Custom Sort Name (`sa`):
     /// `"english"` (default), `"schinese"`, or `"tchinese"`.
     pub mode: String,
@@ -365,6 +368,7 @@ pub struct SortNameConfig {
 impl Default for SortNameConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             mode: "english".to_string(),
             clean_symbols: true,
             strip_leading_articles: false,

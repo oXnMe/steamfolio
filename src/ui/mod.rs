@@ -6033,7 +6033,11 @@ impl SteamFolioApp {
                                                     .sort_names
                                                     .managed_app_ids
                                                     .contains(&app_id);
-                                                let next_status: String = if (is_wl || series_wl)
+                                                let next_status: String = if !self.config.sort_names.enabled && !has_ov {
+                                                    live_lang
+                                                        .t("未启用自动统一", "未啟用自動統一", "Auto-unify off")
+                                                        .into()
+                                                } else if (is_wl || series_wl)
                                                     && !has_ov
                                                 {
                                                     live_lang

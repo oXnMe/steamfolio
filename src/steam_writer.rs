@@ -18,7 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SteamCollectionWriter {
     pub cloud_path: PathBuf,
+    pub cloud_ns1_modified_path: PathBuf,
     pub cloud_ns3_path: PathBuf,
+    pub cloud_ns3_modified_path: PathBuf,
     pub namespaces_path: PathBuf,
     pub backup_dir: PathBuf,
     pub account_id: u64,
@@ -29,7 +31,9 @@ impl SteamCollectionWriter {
         let cs_dir = userdata_dir.join("config").join("cloudstorage");
         Self {
             cloud_path: cs_dir.join("cloud-storage-namespace-1.json"),
+            cloud_ns1_modified_path: cs_dir.join("cloud-storage-namespace-1.modified.json"),
             cloud_ns3_path: cs_dir.join("cloud-storage-namespace-3.json"),
+            cloud_ns3_modified_path: cs_dir.join("cloud-storage-namespace-3.modified.json"),
             namespaces_path: cs_dir.join("cloud-storage-namespaces.json"),
             backup_dir: backup_root.join(account_id.to_string()),
             account_id,
@@ -200,11 +204,19 @@ impl SteamCollectionWriter {
             .collect();
 
         let mut index_by_key: HashMap<String, usize> = HashMap::new();
+        let mut max_entry_ver: i64 = 0;
         for (idx, item) in raw_entries.iter().enumerate() {
-            if let Some(key) = item.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
-                index_by_key.insert(key.to_string(), idx);
+            if let Some(arr) = item.as_array() {
+                if let Some(key) = arr.first().and_then(|v| v.as_str()) {
+                    index_by_key.insert(key.to_string(), idx);
+                }
+                if let Some(entry) = arr.get(1) {
+                    max_entry_ver = max_entry_ver.max(parse_version_num(entry));
+                }
             }
         }
+        let mut ns_ver = read_namespace_version(&self.namespaces_path, 1).max(max_entry_ver);
+        let mut modified_keys: Vec<String> = Vec::new();
 
         // 1. Soft-delete obsolete managed collections (or manual if replace_manual)
         for item in raw_entries.iter_mut() {
@@ -232,7 +244,7 @@ impl SteamCollectionWriter {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if !already_deleted {
-                    let old_ver = parse_version_num(&arr[1]);
+                    ns_ver += 1;
                     let old_ts = arr[1].get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
                     let method = arr[1]
                         .get("conflictResolutionMethod")
@@ -248,11 +260,12 @@ impl SteamCollectionWriter {
                     arr[1] = json!({
                         "key": key,
                         "timestamp": now_ts.max(old_ts + 1),
-                        "version": (old_ver + 1).to_string(),
+                        "version": ns_ver.to_string(),
                         "is_deleted": true,
                         "conflictResolutionMethod": method,
                         "strMethodId": str_method,
                     });
+                    modified_keys.push(key);
                 }
             }
         }
@@ -262,12 +275,7 @@ impl SteamCollectionWriter {
             let mut ids = plan.app_ids.clone();
             ids.sort_unstable();
             ids.dedup();
-            let val_payload = serde_json::to_string(&json!({
-                "id": plan.collection_id,
-                "name": plan.name,
-                "added": ids,
-                "removed": [],
-            }))?;
+            let id_set: HashSet<u64> = ids.iter().copied().collect();
 
             if let Some(&idx) = index_by_key.get(&key) {
                 let old_entry = &raw_entries[idx][1];
@@ -278,7 +286,41 @@ impl SteamCollectionWriter {
                         key
                     ));
                 }
-                let old_ver = parse_version_num(old_entry);
+                // Preserve explicit removals in `removed[]` so Steam's `union-collections` merge
+                // does not resurrect removed games from another PC's stale cloud state.
+                let mut removed_set: HashSet<u64> = HashSet::new();
+                if let Some(old_val_str) = old_entry.get("value").and_then(|v| v.as_str()) {
+                    if let Ok(old_val) = serde_json::from_str::<Value>(old_val_str) {
+                        if let Some(arr) = old_val.get("added").and_then(|v| v.as_array()) {
+                            for v in arr {
+                                if let Some(aid) = v.as_u64() {
+                                    if !id_set.contains(&aid) {
+                                        removed_set.insert(aid);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(arr) = old_val.get("removed").and_then(|v| v.as_array()) {
+                            for v in arr {
+                                if let Some(aid) = v.as_u64() {
+                                    if !id_set.contains(&aid) {
+                                        removed_set.insert(aid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut removed: Vec<u64> = removed_set.into_iter().collect();
+                removed.sort_unstable();
+                let val_payload = serde_json::to_string(&json!({
+                    "id": plan.collection_id,
+                    "name": plan.name,
+                    "added": ids,
+                    "removed": removed,
+                }))?;
+
+                ns_ver += 1;
                 let old_ts = old_entry
                     .get("timestamp")
                     .and_then(|v| v.as_i64())
@@ -289,33 +331,48 @@ impl SteamCollectionWriter {
                         "key": key,
                         "timestamp": now_ts.max(old_ts + 1),
                         "value": val_payload,
-                        "version": (old_ver + 1).to_string(),
+                        "version": ns_ver.to_string(),
                         "conflictResolutionMethod": "custom",
                         "strMethodId": "union-collections",
                     }
                 ]);
+                modified_keys.push(key);
             } else {
+                let val_payload = serde_json::to_string(&json!({
+                    "id": plan.collection_id,
+                    "name": plan.name,
+                    "added": ids,
+                    "removed": [],
+                }))?;
+                ns_ver += 1;
                 raw_entries.push(json!([
                     key,
                     {
                         "key": key,
                         "timestamp": now_ts,
                         "value": val_payload,
-                        "version": "1",
+                        "version": ns_ver.to_string(),
                         "conflictResolutionMethod": "custom",
                         "strMethodId": "union-collections",
                     }
                 ]));
+                modified_keys.push(key);
             }
         }
 
         // Pre-write structural integrity & duplicate-key assertion so Steam never drops the namespace
         validate_cloud_entries(&raw_entries)?;
         atomic_write_json(&self.cloud_path, &Value::Array(raw_entries))?;
+        // Queue all written/deleted keys in `cloud-storage-namespace-1.modified.json` so Steam
+        // uploads them to Steam Cloud on next launch and syncs them to all other PCs!
+        // Note: Do NOT bump `cloud-storage-namespaces.json` locally — Steam updates that watermark
+        // itself after uploading `.modified.json` to Valve's servers.
+        let modified_queued = append_modified_keys(&self.cloud_ns1_modified_path, &modified_keys)?;
 
         Ok(json!({
             "success": true,
             "cloud_path": self.cloud_path.to_string_lossy(),
+            "modified_queued": modified_queued,
             "plan_hash": diff["plan_hash"],
             "backup": backup_info,
             "summary": diff["summary"],
@@ -408,7 +465,6 @@ impl SteamCollectionWriter {
         let bak_dir = self.backup_dir.join(backup_id);
         let bak_ns1 = bak_dir.join("cloud-storage-namespace-1.json");
         let bak_ns3 = bak_dir.join("cloud-storage-namespace-3.json");
-        let bak_idx = bak_dir.join("cloud-storage-namespaces.json");
         if !bak_ns1.exists() && !bak_ns3.exists() {
             return Err(anyhow!("备份文件不存在: {}", bak_dir.display()));
         }
@@ -419,19 +475,22 @@ impl SteamCollectionWriter {
             fs::create_dir_all(parent)?;
         }
         if bak_ns1.exists() {
+            let changed_ns1 = diff_cloud_entry_keys(&self.cloud_path, &bak_ns1);
             let tmp = self.cloud_path.with_extension("json.tmp");
             fs::copy(&bak_ns1, &tmp)?;
             fs::rename(&tmp, &self.cloud_path)?;
+            if !changed_ns1.is_empty() {
+                let _ = append_modified_keys(&self.cloud_ns1_modified_path, &changed_ns1);
+            }
         }
         if bak_ns3.exists() {
+            let changed_ns3 = diff_cloud_entry_keys(&self.cloud_ns3_path, &bak_ns3);
             let tmp = self.cloud_ns3_path.with_extension("json.tmp");
             fs::copy(&bak_ns3, &tmp)?;
             fs::rename(&tmp, &self.cloud_ns3_path)?;
-        }
-        if bak_idx.exists() {
-            let tmp = self.namespaces_path.with_extension("json.tmp");
-            fs::copy(&bak_idx, &tmp)?;
-            fs::rename(&tmp, &self.namespaces_path)?;
+            if !changed_ns3.is_empty() {
+                let _ = append_modified_keys(&self.cloud_ns3_modified_path, &changed_ns3);
+            }
         }
 
         Ok(json!({
@@ -538,6 +597,29 @@ impl SteamCollectionWriter {
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
             let is_whitelisted = !has_override && is_game_sort_whitelisted(rec, cfg);
+
+            // When master switch `enabled` is OFF, skip automatic generation AND do not
+            // accidentally mark previously managed entries for deletion (use Clear Managed for that).
+            if !cfg.enabled && !has_override {
+                if !old_sa.is_empty() {
+                    items.push(SortNameDiffItem {
+                        app_id: aid,
+                        display_name,
+                        english_name,
+                        old_sort_as: old_sa.clone(),
+                        new_sort_as: old_sa,
+                        action: if is_managed { "unchanged" } else { "preserve_manual" }.to_string(),
+                        reason: if is_managed {
+                            "排序名自动统一未启用（保留当前托管项）".to_string()
+                        } else {
+                            "保留 Steam 中已有手动排序名".to_string()
+                        },
+                        is_custom_override: false,
+                        is_managed,
+                    });
+                }
+                continue;
+            }
 
             if is_whitelisted {
                 if !old_sa.is_empty() && is_managed {
@@ -687,6 +769,7 @@ impl SteamCollectionWriter {
         });
 
         Ok(json!({
+            "enabled": cfg.enabled,
             "cloud_ns3_path": self.cloud_ns3_path.to_string_lossy(),
             "cloud_ns3_exists": self.cloud_ns3_path.exists(),
             "steam_running": is_steam_running(),
@@ -752,6 +835,7 @@ impl SteamCollectionWriter {
             .unwrap_or(0);
 
         let mut next_managed: HashSet<u64> = cfg.managed_app_ids.iter().copied().collect();
+        let mut modified_keys: Vec<String> = Vec::new();
         let mut mutated = 0usize;
 
         for item in &items {
@@ -797,6 +881,7 @@ impl SteamCollectionWriter {
                         index_by_key.insert(key.clone(), raw_entries.len());
                         raw_entries.push(new_row);
                     }
+                    modified_keys.push(key);
                     next_managed.insert(item.app_id);
                 }
                 "delete" => {
@@ -844,6 +929,7 @@ impl SteamCollectionWriter {
                                     }
                                 ]);
                             }
+                            modified_keys.push(key);
                         }
                     }
                 }
@@ -856,11 +942,15 @@ impl SteamCollectionWriter {
             }
         }
 
+        let mut modified_queued = 0usize;
         if mutated > 0 || !self.cloud_ns3_path.exists() {
             validate_cloud_entries(&raw_entries)?;
             atomic_write_json(&self.cloud_ns3_path, &Value::Array(raw_entries))?;
-            if mutated > 0 {
-                update_namespace_version(&self.namespaces_path, 3, ns_ver)?;
+            // Queue changed AppIDs in `cloud-storage-namespace-3.modified.json` so Steam uploads
+            // them to Steam Cloud and updates `cloud-storage-namespaces.json` itself on next launch.
+            if !modified_keys.is_empty() {
+                modified_queued =
+                    append_modified_keys(&self.cloud_ns3_modified_path, &modified_keys)?;
             }
         }
 
@@ -871,7 +961,7 @@ impl SteamCollectionWriter {
             json!({
                 "success": true,
                 "cloud_ns3_path": self.cloud_ns3_path.to_string_lossy(),
-                "namespace_version": ns_ver,
+                "modified_queued": modified_queued,
                 "mutated_count": mutated,
                 "managed_count": managed_vec.len(),
                 "backup": backup_info,
@@ -891,6 +981,12 @@ impl SteamCollectionWriter {
             fs::copy(&self.cloud_path, target.join("cloud-storage-namespace-1.json"))?;
             copied = true;
         }
+        if self.cloud_ns1_modified_path.exists() {
+            let _ = fs::copy(
+                &self.cloud_ns1_modified_path,
+                target.join("cloud-storage-namespace-1.modified.json"),
+            );
+        }
         let mut copied_ns3 = false;
         if self.cloud_ns3_path.exists() {
             fs::copy(
@@ -898,6 +994,12 @@ impl SteamCollectionWriter {
                 target.join("cloud-storage-namespace-3.json"),
             )?;
             copied_ns3 = true;
+        }
+        if self.cloud_ns3_modified_path.exists() {
+            let _ = fs::copy(
+                &self.cloud_ns3_modified_path,
+                target.join("cloud-storage-namespace-3.modified.json"),
+            );
         }
         if self.namespaces_path.exists() {
             let _ = fs::copy(
@@ -939,27 +1041,81 @@ fn read_namespace_version(namespaces_path: &Path, ns_id: i64) -> i64 {
     0
 }
 
-fn update_namespace_version(namespaces_path: &Path, ns_id: i64, next_ver: i64) -> Result<()> {
-    let mut entries: Vec<Value> = if namespaces_path.exists() {
-        let raw = fs::read_to_string(namespaces_path)?;
-        serde_json::from_str(&raw).unwrap_or_default()
+/// Append modified keys to Steam's `cloud-storage-namespace-<N>.modified.json` upload queue
+/// so Steam uploads those local edits to Steam Cloud on next launch and syncs them across PCs.
+fn append_modified_keys(modified_path: &Path, keys: &[String]) -> Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut existing: Vec<String> = if modified_path.exists() {
+        let raw = fs::read_to_string(modified_path)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str::<Vec<String>>(trimmed).map_err(|e| {
+                anyhow!(
+                    "无法解析 Steam 待上传列表 {}，已中止以防覆盖 Steam 队列: {}",
+                    modified_path.display(),
+                    e
+                )
+            })?
+        }
     } else {
         Vec::new()
     };
-    let mut updated = false;
-    for item in &mut entries {
-        if let Some(pair) = item.as_array_mut() {
-            if pair.len() >= 2 && pair[0].as_i64() == Some(ns_id) {
-                pair[1] = Value::String(next_ver.to_string());
-                updated = true;
-                break;
-            }
+    let mut seen: HashSet<String> = existing.iter().cloned().collect();
+    let mut added = 0usize;
+    for k in keys {
+        if seen.insert(k.clone()) {
+            existing.push(k.clone());
+            added += 1;
         }
     }
-    if !updated {
-        entries.push(json!([ns_id, next_ver.to_string()]));
+    if added > 0 || !modified_path.exists() {
+        let val = Value::Array(existing.into_iter().map(Value::String).collect());
+        atomic_write_json(modified_path, &val)?;
     }
-    atomic_write_json(namespaces_path, &Value::Array(entries))
+    Ok(keys.len())
+}
+
+/// Collect keys whose serialized entry differs between two `cloud-storage-namespace-<N>.json` files.
+fn diff_cloud_entry_keys(before_path: &Path, after_path: &Path) -> Vec<String> {
+    let parse_map = |p: &Path| -> HashMap<String, Value> {
+        let Ok(raw) = fs::read_to_string(p) else {
+            return HashMap::new();
+        };
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::new();
+        for item in arr {
+            if let Some(pair) = item.as_array() {
+                if pair.len() >= 2 {
+                    if let Some(k) = pair[0].as_str() {
+                        map.insert(k.to_string(), pair[1].clone());
+                    }
+                }
+            }
+        }
+        map
+    };
+    let before = parse_map(before_path);
+    let after = parse_map(after_path);
+    let mut out = Vec::new();
+    for (k, v) in &after {
+        if before.get(k) != Some(v) {
+            out.push(k.clone());
+        }
+    }
+    for k in before.keys() {
+        if !after.contains_key(k) {
+            out.push(k.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn has_cjk(s: &str) -> bool {
@@ -1065,6 +1221,10 @@ pub fn compute_desired_sort_name(
         if !trimmed.is_empty() {
             return Some((trimmed.to_string(), "自定义覆写排序名", true));
         }
+    }
+    // Master switch: automatic batch generation only runs when explicitly enabled
+    if !cfg.enabled {
+        return None;
     }
     // Priority 2: Scope filter (real visible games only when enabled)
     if cfg.games_only && (rec.app_type != "game" || rec.is_hidden) {
