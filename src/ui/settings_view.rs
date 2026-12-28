@@ -596,7 +596,7 @@ impl SteamFolioApp {
                     .text_xs()
                     .text_color(muted_color())
                     .child(format!(
-                        "{}get_library_summary · scan_library · query_games · list_collections · batch_enrich_games · manage_collections · update_categorization_config · audit_collection_quality · preview_steam_diff · apply_to_steam",
+                        "{}get_library_summary · scan_library · query_games · list_collections · batch_enrich_games · manage_collections · update_categorization_config · audit_collection_quality · preview_steam_diff · apply_to_steam · manage_sort_names",
                         lang.t("内置 10 工具：", "內建 10 工具：", "10 built-in tools: ")
                     )),
             );

@@ -150,7 +150,7 @@ impl SteamCollectionWriter {
         force: bool,
         action_label: &str,
     ) -> Result<Value> {
-        self.apply_with_hash(plans, replace_manual, force, None, action_label)
+        self.apply_with_hash_and_sync(plans, replace_manual, force, false, None, action_label)
     }
 
     pub fn apply_with_hash(
@@ -158,6 +158,25 @@ impl SteamCollectionWriter {
         plans: &[CollectionPlan],
         replace_manual: bool,
         force: bool,
+        expected_plan_hash: Option<&str>,
+        action_label: &str,
+    ) -> Result<Value> {
+        self.apply_with_hash_and_sync(
+            plans,
+            replace_manual,
+            force,
+            false,
+            expected_plan_hash,
+            action_label,
+        )
+    }
+
+    pub fn apply_with_hash_and_sync(
+        &self,
+        plans: &[CollectionPlan],
+        replace_manual: bool,
+        force: bool,
+        sync_to_cloud: bool,
         expected_plan_hash: Option<&str>,
         action_label: &str,
     ) -> Result<Value> {
@@ -363,15 +382,20 @@ impl SteamCollectionWriter {
         // Pre-write structural integrity & duplicate-key assertion so Steam never drops the namespace
         validate_cloud_entries(&raw_entries)?;
         atomic_write_json(&self.cloud_path, &Value::Array(raw_entries))?;
-        // Queue all written/deleted keys in `cloud-storage-namespace-1.modified.json` so Steam
-        // uploads them to Steam Cloud on next launch and syncs them to all other PCs!
+        // Only queue written/deleted keys in `cloud-storage-namespace-1.modified.json` when the
+        // user explicitly opts in to cross-device Steam Cloud sync (`sync_to_cloud == true`).
         // Note: Do NOT bump `cloud-storage-namespaces.json` locally — Steam updates that watermark
         // itself after uploading `.modified.json` to Valve's servers.
-        let modified_queued = append_modified_keys(&self.cloud_ns1_modified_path, &modified_keys)?;
+        let modified_queued = if sync_to_cloud {
+            append_modified_keys(&self.cloud_ns1_modified_path, &modified_keys)?
+        } else {
+            0
+        };
 
         Ok(json!({
             "success": true,
             "cloud_path": self.cloud_path.to_string_lossy(),
+            "sync_to_cloud": sync_to_cloud,
             "modified_queued": modified_queued,
             "plan_hash": diff["plan_hash"],
             "backup": backup_info,
@@ -380,7 +404,11 @@ impl SteamCollectionWriter {
     }
 
     pub fn clear_managed(&self, force: bool) -> Result<Value> {
-        self.apply(&[], false, force, "clear_managed")
+        self.clear_managed_with_sync(force, false)
+    }
+
+    pub fn clear_managed_with_sync(&self, force: bool, sync_to_cloud: bool) -> Result<Value> {
+        self.apply_with_hash_and_sync(&[], false, force, sync_to_cloud, None, "clear_managed")
     }
 
     pub fn list_backups(&self) -> Vec<Value> {
@@ -457,6 +485,15 @@ impl SteamCollectionWriter {
     }
 
     pub fn rollback(&self, backup_id: &str, force: bool) -> Result<Value> {
+        self.rollback_with_sync(backup_id, force, false)
+    }
+
+    pub fn rollback_with_sync(
+        &self,
+        backup_id: &str,
+        force: bool,
+        sync_to_cloud: bool,
+    ) -> Result<Value> {
         if is_steam_running() && !force {
             return Err(anyhow!(
                 "检测到 Steam 客户端正在运行！请先退出 Steam 再执行回滚（或开启强制模式）。"
@@ -475,20 +512,28 @@ impl SteamCollectionWriter {
             fs::create_dir_all(parent)?;
         }
         if bak_ns1.exists() {
-            let changed_ns1 = diff_cloud_entry_keys(&self.cloud_path, &bak_ns1);
+            let changed_ns1 = if sync_to_cloud {
+                diff_cloud_entry_keys(&self.cloud_path, &bak_ns1)
+            } else {
+                Vec::new()
+            };
             let tmp = self.cloud_path.with_extension("json.tmp");
             fs::copy(&bak_ns1, &tmp)?;
             fs::rename(&tmp, &self.cloud_path)?;
-            if !changed_ns1.is_empty() {
+            if sync_to_cloud && !changed_ns1.is_empty() {
                 let _ = append_modified_keys(&self.cloud_ns1_modified_path, &changed_ns1);
             }
         }
         if bak_ns3.exists() {
-            let changed_ns3 = diff_cloud_entry_keys(&self.cloud_ns3_path, &bak_ns3);
+            let changed_ns3 = if sync_to_cloud {
+                diff_cloud_entry_keys(&self.cloud_ns3_path, &bak_ns3)
+            } else {
+                Vec::new()
+            };
             let tmp = self.cloud_ns3_path.with_extension("json.tmp");
             fs::copy(&bak_ns3, &tmp)?;
             fs::rename(&tmp, &self.cloud_ns3_path)?;
-            if !changed_ns3.is_empty() {
+            if sync_to_cloud && !changed_ns3.is_empty() {
                 let _ = append_modified_keys(&self.cloud_ns3_modified_path, &changed_ns3);
             }
         }
@@ -497,6 +542,7 @@ impl SteamCollectionWriter {
             "success": true,
             "restored_backup_id": backup_id,
             "cloud_path": self.cloud_path.to_string_lossy(),
+            "sync_to_cloud": sync_to_cloud,
             "restored_ns1": bak_ns1.exists(),
             "restored_ns3": bak_ns3.exists(),
         }))
@@ -788,6 +834,17 @@ impl SteamCollectionWriter {
         force: bool,
         clear_managed_only: bool,
     ) -> Result<(Value, Vec<u64>)> {
+        self.apply_sort_names_with_sync(games, cfg, force, clear_managed_only, false)
+    }
+
+    pub fn apply_sort_names_with_sync(
+        &self,
+        games: &BTreeMap<u64, GameRecord>,
+        cfg: &SortNameConfig,
+        force: bool,
+        clear_managed_only: bool,
+        sync_to_cloud: bool,
+    ) -> Result<(Value, Vec<u64>)> {
         if is_steam_running() && !force {
             return Err(anyhow!(
                 "检测到 Steam 客户端正在运行！为防止 Steam 退出时覆盖刚写入的排序名，请先完全退出 Steam（或勾选强制写入）。"
@@ -946,9 +1003,10 @@ impl SteamCollectionWriter {
         if mutated > 0 || !self.cloud_ns3_path.exists() {
             validate_cloud_entries(&raw_entries)?;
             atomic_write_json(&self.cloud_ns3_path, &Value::Array(raw_entries))?;
-            // Queue changed AppIDs in `cloud-storage-namespace-3.modified.json` so Steam uploads
-            // them to Steam Cloud and updates `cloud-storage-namespaces.json` itself on next launch.
-            if !modified_keys.is_empty() {
+            // Only queue changed AppIDs in `cloud-storage-namespace-3.modified.json` when
+            // `sync_to_cloud` is explicitly enabled; Steam updates `cloud-storage-namespaces.json`
+            // itself after uploading `.modified.json`.
+            if sync_to_cloud && !modified_keys.is_empty() {
                 modified_queued =
                     append_modified_keys(&self.cloud_ns3_modified_path, &modified_keys)?;
             }
@@ -961,6 +1019,7 @@ impl SteamCollectionWriter {
             json!({
                 "success": true,
                 "cloud_ns3_path": self.cloud_ns3_path.to_string_lossy(),
+                "sync_to_cloud": sync_to_cloud,
                 "modified_queued": modified_queued,
                 "mutated_count": mutated,
                 "managed_count": managed_vec.len(),

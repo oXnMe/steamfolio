@@ -235,6 +235,11 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "replace_manual": { "type": "boolean", "default": false },
                     "force": { "type": "boolean", "default": false },
+                    "sync_to_cloud": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "可选：是否写入 cloud-storage-namespace-1.modified.json 以同步至 Steam 云端与其他设备（默认 false，仅本机生效）"
+                    },
                     "plan_hash": {
                         "type": "string",
                         "description": "可选：来自 preview_steam_diff 的 plan_hash，用于防漂移校验"
@@ -274,6 +279,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "sort_name": { "type": "string", "description": "set_override：自定义排序名" },
                     "overrides": { "type": "object", "description": "set_override：批量自定义排序名映射，如 {\"203160\": \"Tomb Raider 01\", \"391220\": \"Tomb Raider 02\"}" },
                     "force": { "type": "boolean", "default": false, "description": "apply/clear_managed：是否忽略 Steam 运行检测强制写入" },
+                    "sync_to_cloud": { "type": "boolean", "default": false, "description": "apply/clear_managed：是否写入 cloud-storage-namespace-3.modified.json 以同步至 Steam 云端与其他设备（默认 false）" },
                     "limit": { "type": "integer", "default": 50, "description": "preview：最多返回的明细条数（默认 50，最大 200）" }
                 }
             }
@@ -1065,12 +1071,16 @@ async fn execute_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let sync_to_cloud = args
+                .get("sync_to_cloud")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let plan_hash = args
                 .get("plan_hash")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
-            service.apply_to_steam_checked(replace_manual, force, plan_hash)
+            service.apply_to_steam_checked_with_sync(replace_manual, force, sync_to_cloud, plan_hash)
         }
 
         "manage_sort_names" => {
@@ -1214,11 +1224,19 @@ async fn execute_tool(
                 }
                 "apply" => {
                     let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                    service.apply_sort_names(force, false)
+                    let sync_to_cloud = args
+                        .get("sync_to_cloud")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    service.apply_sort_names_with_sync(force, false, sync_to_cloud)
                 }
                 "clear_managed" => {
                     let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                    service.apply_sort_names(force, true)
+                    let sync_to_cloud = args
+                        .get("sync_to_cloud")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    service.apply_sort_names_with_sync(force, true, sync_to_cloud)
                 }
                 other => anyhow::bail!("未知 manage_sort_names action: {}", other),
             }

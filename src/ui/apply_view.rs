@@ -231,6 +231,33 @@ impl SteamFolioApp {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(text_color())
+                                    .child(lang.t(
+                                        "同步变更到 Steam 云端（写入 .modified.json 跨设备同步，默认关闭）",
+                                        "同步變更至 Steam 雲端（寫入 .modified.json 跨裝置同步，預設關閉）",
+                                        "Sync changes to Steam Cloud (queue .modified.json for other PCs, off by default)",
+                                    )),
+                            )
+                            .child(
+                                Switch::new("sw-sync-cloud")
+                                    .small()
+                                    .checked(self.sync_to_cloud)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.sync_to_cloud = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             // Pre-Flight Readiness Strip (clear icon+dot+text status before clicking Write)
@@ -346,30 +373,62 @@ impl SteamFolioApp {
                                     );
                                     return;
                                 }
+                                let confirm_desc: String = if this.sync_to_cloud {
+                                    lang.t(
+                                        "确定自动备份并将当前分类写入 Steam 客户端，同时加入 Steam 云端同步队列（重启 Steam 后同步至其他设备）吗？",
+                                        "確定自動備份並將目前分類寫入 Steam 用戶端，同時加入 Steam 雲端同步佇列（重啟 Steam 後同步至其他裝置）嗎？",
+                                        "Create a backup, write collections to Steam, and queue Steam Cloud sync for other devices?",
+                                    )
+                                    .into()
+                                } else {
+                                    lang.t(
+                                        "确定自动备份并将当前分类写入本机 Steam 客户端吗？（当前未开启云同步，仅本机生效）",
+                                        "確定自動備份並將目前分類寫入本機 Steam 用戶端嗎？（目前未開啟雲端同步，僅本機生效）",
+                                        "Create a backup and write these collections locally to Steam? (Cloud sync is off)",
+                                    )
+                                    .into()
+                                };
                                 this.open_confirm_dialog(
                                     lang.t("确认写入 Steam", "確認寫入 Steam", "Confirm Write to Steam"),
-                                    lang.t(
-                                        "确定自动备份并将当前分类写入 Steam 客户端吗？",
-                                        "確定自動備份並將目前分類寫入 Steam 用戶端嗎？",
-                                        "Create an automatic backup and write these collections to Steam?",
-                                    )
-                                    .into(),
+                                    confirm_desc,
                                     lang.t("确认写入", "確認寫入", "Write to Steam"),
                                     |app, window, cx| {
-                                        match app
-                                            .service
-                                            .apply_to_steam(app.replace_manual, app.force_write)
-                                        {
+                                        match app.service.apply_to_steam_with_sync(
+                                            app.replace_manual,
+                                            app.force_write,
+                                            app.sync_to_cloud,
+                                        ) {
                                             Ok(res) => {
                                                 let bid = res
                                                     .pointer("/backup/backup_id")
                                                     .and_then(|v| v.as_str())
                                                     .unwrap_or("");
+                                                let synced = res["sync_to_cloud"]
+                                                    .as_bool()
+                                                    .unwrap_or(false);
                                                 window.push_notification(
                                                     Notification::success(match app.ui_lang() {
-                                                        crate::i18n::UiLang::ZhCn => format!("写入成功！已备份 {}，重新打开 Steam 即可生效。", bid),
-                                                        crate::i18n::UiLang::ZhTw => format!("寫入成功！已備份 {}，重新開啟 Steam 即可生效。", bid),
-                                                        crate::i18n::UiLang::En => format!("Applied! Backed up as {} — relaunch Steam to see changes.", bid),
+                                                        crate::i18n::UiLang::ZhCn => {
+                                                            if synced {
+                                                                format!("写入成功并已加入 Steam 云同步队列！已备份 {}，重新打开 Steam 即可同步生效。", bid)
+                                                            } else {
+                                                                format!("写入成功！已备份 {}，重新打开 Steam 即可在本机生效。", bid)
+                                                            }
+                                                        }
+                                                        crate::i18n::UiLang::ZhTw => {
+                                                            if synced {
+                                                                format!("寫入成功並已加入 Steam 雲端同步佇列！已備份 {}，重新開啟 Steam 即可同步生效。", bid)
+                                                            } else {
+                                                                format!("寫入成功！已備份 {}，重新開啟 Steam 即可在本機生效。", bid)
+                                                            }
+                                                        }
+                                                        crate::i18n::UiLang::En => {
+                                                            if synced {
+                                                                format!("Applied & queued Steam Cloud sync! Backed up as {} — relaunch Steam to upload.", bid)
+                                                            } else {
+                                                                format!("Applied locally! Backed up as {} — relaunch Steam to see changes.", bid)
+                                                            }
+                                                        }
                                                     }),
                                                     cx,
                                                 );
@@ -459,7 +518,10 @@ impl SteamFolioApp {
                                             |app, window, cx| {
                                                 match app
                                                     .service
-                                                    .clear_managed_in_steam(app.force_write)
+                                                    .clear_managed_in_steam_with_sync(
+                                                        app.force_write,
+                                                        app.sync_to_cloud,
+                                                    )
                                                 {
                                                     Ok(_) => {
                                                         window.push_notification(
@@ -647,7 +709,11 @@ impl SteamFolioApp {
                                                     move |app, window, cx| {
                                                         match app
                                                             .service
-                                                            .rollback_backup(&id_c, app.force_write)
+                                                            .rollback_backup_with_sync(
+                                                                &id_c,
+                                                                app.force_write,
+                                                                app.sync_to_cloud,
+                                                            )
                                                         {
                                                             Ok(_) => {
                                                                 window.push_notification(

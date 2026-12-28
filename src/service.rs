@@ -893,13 +893,27 @@ impl SteamCateService {
     }
 
     pub fn apply_sort_names(&self, force: bool, clear_managed_only: bool) -> Result<Value> {
+        self.apply_sort_names_with_sync(force, clear_managed_only, false)
+    }
+
+    pub fn apply_sort_names_with_sync(
+        &self,
+        force: bool,
+        clear_managed_only: bool,
+        sync_to_cloud: bool,
+    ) -> Result<Value> {
         let writer = self.get_writer()?;
         let (games, sort_cfg) = {
             let st = self.state.read().unwrap();
             (st.games.clone(), st.config.sort_names.clone())
         };
-        let (result, next_managed) =
-            writer.apply_sort_names(&games, &sort_cfg, force, clear_managed_only)?;
+        let (result, next_managed) = writer.apply_sort_names_with_sync(
+            &games,
+            &sort_cfg,
+            force,
+            clear_managed_only,
+            sync_to_cloud,
+        )?;
 
         // Persist updated managed_app_ids and refresh in-memory `steam_sort_as`
         let fresh_sa = crate::local_reader::parse_cloud_sort_names(&writer.cloud_ns3_path)
@@ -924,7 +938,16 @@ impl SteamCateService {
     }
 
     pub fn apply_to_steam(&self, replace_manual: bool, force: bool) -> Result<Value> {
-        self.apply_to_steam_checked(replace_manual, force, None)
+        self.apply_to_steam_checked_with_sync(replace_manual, force, false, None)
+    }
+
+    pub fn apply_to_steam_with_sync(
+        &self,
+        replace_manual: bool,
+        force: bool,
+        sync_to_cloud: bool,
+    ) -> Result<Value> {
+        self.apply_to_steam_checked_with_sync(replace_manual, force, sync_to_cloud, None)
     }
 
     pub fn apply_to_steam_checked(
@@ -933,9 +956,26 @@ impl SteamCateService {
         force: bool,
         expected_plan_hash: Option<&str>,
     ) -> Result<Value> {
+        self.apply_to_steam_checked_with_sync(replace_manual, force, false, expected_plan_hash)
+    }
+
+    pub fn apply_to_steam_checked_with_sync(
+        &self,
+        replace_manual: bool,
+        force: bool,
+        sync_to_cloud: bool,
+        expected_plan_hash: Option<&str>,
+    ) -> Result<Value> {
         let writer = self.get_writer()?;
         let plans = self.state.read().unwrap().plans.clone();
-        writer.apply_with_hash(&plans, replace_manual, force, expected_plan_hash, "apply")
+        writer.apply_with_hash_and_sync(
+            &plans,
+            replace_manual,
+            force,
+            sync_to_cloud,
+            expected_plan_hash,
+            "apply",
+        )
     }
 
     /// Run quantitative quality audit (Jaccard overlap, bloat, fragments, oversized genres)
@@ -957,8 +997,16 @@ impl SteamCateService {
     }
 
     pub fn clear_managed_in_steam(&self, force: bool) -> Result<Value> {
+        self.clear_managed_in_steam_with_sync(force, false)
+    }
+
+    pub fn clear_managed_in_steam_with_sync(
+        &self,
+        force: bool,
+        sync_to_cloud: bool,
+    ) -> Result<Value> {
         let writer = self.get_writer()?;
-        writer.clear_managed(force)
+        writer.clear_managed_with_sync(force, sync_to_cloud)
     }
 
     pub fn list_backups(&self) -> Vec<Value> {
@@ -982,8 +1030,17 @@ impl SteamCateService {
     }
 
     pub fn rollback_backup(&self, backup_id: &str, force: bool) -> Result<Value> {
+        self.rollback_backup_with_sync(backup_id, force, false)
+    }
+
+    pub fn rollback_backup_with_sync(
+        &self,
+        backup_id: &str,
+        force: bool,
+        sync_to_cloud: bool,
+    ) -> Result<Value> {
         let writer = self.get_writer()?;
-        writer.rollback(backup_id, force)
+        writer.rollback_with_sync(backup_id, force, sync_to_cloud)
     }
 
     /// Clear all local metadata caches (SQLite store/Wiki/IGDB/reviews/achievements/SteamSpy/AI)

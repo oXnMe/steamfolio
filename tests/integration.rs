@@ -3209,8 +3209,9 @@ async fn test_steam_native_sort_names_ns3_cleaning_whitelist_overrides_and_mcp()
 
     let writer = SteamCollectionWriter::new(&userdata, &backup_root, 12345);
 
-    // Verify Namespace 1 (collections) apply queues every written/deleted key into `cloud-storage-namespace-1.modified.json`
-    // while leaving `cloud-storage-namespaces.json` untouched for Steam Cloud upload!
+    // Verify Namespace 1 (collections): default `sync_to_cloud = false` writes locally without creating `.modified.json`,
+    // while `sync_to_cloud = true` queues every written/deleted key into `cloud-storage-namespace-1.modified.json`
+    // and leaves `cloud-storage-namespaces.json` untouched!
     let col_plan = steamfolio::models::CollectionPlan {
         collection_id: "scate-test-sync".into(),
         name: "01.[题材] 测试同步".into(),
@@ -3218,8 +3219,16 @@ async fn test_steam_native_sort_names_ns3_cleaning_whitelist_overrides_and_mcp()
         app_ids: vec![2358720, 47890],
         description: "test".into(),
     };
-    let ns1_res = writer.apply(&[col_plan], false, true, "test_sync").unwrap();
-    assert_eq!(ns1_res["modified_queued"], 1);
+    let ns1_local_res = writer.apply(&[col_plan.clone()], false, true, "test_local").unwrap();
+    assert_eq!(ns1_local_res["sync_to_cloud"], false);
+    assert_eq!(ns1_local_res["modified_queued"], 0);
+    assert!(!writer.cloud_ns1_modified_path.exists());
+
+    let ns1_sync_res = writer
+        .apply_with_hash_and_sync(&[col_plan], false, true, true, None, "test_sync")
+        .unwrap();
+    assert_eq!(ns1_sync_res["sync_to_cloud"], true);
+    assert_eq!(ns1_sync_res["modified_queued"], 1);
     let ns1_mod: Vec<String> =
         serde_json::from_str(&fs::read_to_string(&writer.cloud_ns1_modified_path).unwrap()).unwrap();
     assert_eq!(ns1_mod, vec!["user-collections.scate-test-sync".to_string()]);
@@ -3229,8 +3238,12 @@ async fn test_steam_native_sort_names_ns3_cleaning_whitelist_overrides_and_mcp()
     assert_eq!(preview["summary"]["preserve_manual"], 1); // 999000 preserved!
     assert_eq!(preview["summary"]["whitelisted"], 1); // 391220 whitelisted!
 
-    let (res, managed_ids) = writer.apply_sort_names(&games, &cfg, true, false).unwrap();
+    // Apply sort names with `sync_to_cloud = true` -> queues all 3 AppIDs in `.modified.json`
+    let (res, managed_ids) = writer
+        .apply_sort_names_with_sync(&games, &cfg, true, false, true)
+        .unwrap();
     assert_eq!(res["success"], true);
+    assert_eq!(res["sync_to_cloud"], true);
     assert_eq!(res["mutated_count"], 3);
     assert_eq!(res["modified_queued"], 3);
     assert_eq!(managed_ids, vec![47890, 203160, 2358720]);
@@ -3263,9 +3276,11 @@ async fn test_steam_native_sort_names_ns3_cleaning_whitelist_overrides_and_mcp()
     assert_eq!(preview_off["summary"]["create"], 0);
     assert_eq!(preview_off["summary"]["delete"], 0);
 
-    // Clear ONLY SteamFolio-managed sort names -> tombstones written, manual 999000 untouched, keys queued in `.modified.json`!
+    // Clear ONLY SteamFolio-managed sort names with `sync_to_cloud = true` -> tombstones written & queued!
     fs::write(&writer.cloud_ns3_modified_path, "[]").unwrap();
-    let (clr_res, managed_after_clr) = writer.apply_sort_names(&games, &cfg, true, true).unwrap();
+    let (clr_res, managed_after_clr) = writer
+        .apply_sort_names_with_sync(&games, &cfg, true, true, true)
+        .unwrap();
     assert_eq!(clr_res["mutated_count"], 3);
     assert!(managed_after_clr.is_empty());
 
@@ -3284,10 +3299,10 @@ async fn test_steam_native_sort_names_ns3_cleaning_whitelist_overrides_and_mcp()
     ns3_mod_clr.sort();
     assert_eq!(ns3_mod_clr, vec!["203160", "2358720", "47890"]);
 
-    // Rollback to pre-clear backup restores all 3 sort names AND queues them into `.modified.json`!
+    // Rollback with `sync_to_cloud = true` restores all 3 sort names AND queues them into `.modified.json`!
     fs::write(&writer.cloud_ns3_modified_path, "[]").unwrap();
     let bak_id = clr_res["backup"]["backup_id"].as_str().unwrap();
-    writer.rollback(bak_id, true).unwrap();
+    writer.rollback_with_sync(bak_id, true, true).unwrap();
     let (parsed_restored, _) = parse_cloud_sort_names(&writer.cloud_ns3_path).unwrap();
     assert_eq!(parsed_restored.get(&2358720).map(String::as_str), Some("Black Myth: Wukong"));
     let mut ns3_mod_rb: Vec<String> =

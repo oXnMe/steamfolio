@@ -15,6 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, IconName, Sizable as _};
 use gpui_kit::{
     div, prelude::*, px, rgb, rgba, uniform_list, Context, FontWeight, IntoElement, SharedString,
@@ -2530,6 +2531,31 @@ impl SteamFolioApp {
                                             .checked(self.force_write)
                                             .on_click(cx.listener(|this, checked, _, cx| {
                                                 this.force_write = *checked;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("sn-sync-cloud-wrap")
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .pl(px(6.0))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(lang.t(
+                                            "开启后将写入 .modified.json 待上传队列，重启 Steam 后自动同步至其他设备（默认关闭，仅本机生效）",
+                                            "開啟後將寫入 .modified.json 待上傳佇列，重啟 Steam 後自動同步至其他裝置（預設關閉，僅本機生效）",
+                                            "Queue .modified.json so Steam uploads changes to Steam Cloud across devices (off by default)",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .child(div().text_xs().text_color(subtle_color()).child(lang.t("云同步", "雲端同步", "Cloud Sync")))
+                                    .child(
+                                        Switch::new("sn-sync-cloud")
+                                            .small()
+                                            .checked(self.sync_to_cloud)
+                                            .on_click(cx.listener(|this, checked, _, cx| {
+                                                this.sync_to_cloud = *checked;
                                                 cx.notify();
                                             })),
                                     ),

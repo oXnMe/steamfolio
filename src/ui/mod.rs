@@ -905,6 +905,7 @@ pub struct SteamFolioApp {
     // Apply view state
     pub force_write: bool,
     pub replace_manual: bool,
+    pub sync_to_cloud: bool,
     pub diff: DiffSummaryData,
     pub backups: Vec<BackupItem>,
 
@@ -1157,6 +1158,7 @@ impl SteamFolioApp {
             diff_scroll: UniformListScrollHandle::new(),
             force_write: false,
             replace_manual: false,
+            sync_to_cloud: false,
             diff: DiffSummaryData::default(),
             backups: Vec::new(),
             rules_status_text: init_lang
@@ -3357,25 +3359,66 @@ impl SteamFolioApp {
             desc,
             confirm_lbl,
             move |app, window, cx| {
-                let res = app.service.apply_sort_names(app.force_write, clear_managed_only);
+                let res = app.service.apply_sort_names_with_sync(
+                    app.force_write,
+                    clear_managed_only,
+                    app.sync_to_cloud,
+                );
                 match res {
                     Ok(v) => {
                         let mutated = v["mutated_count"].as_u64().unwrap_or(0);
+                        let synced = v["sync_to_cloud"].as_bool().unwrap_or(false);
                         app.config = app.service.get_config();
                         app.refresh_library(cx);
                         app.refresh_sort_diff();
                         app.refresh_backups();
                         let ok_msg = if clear_managed_only {
                             match lang {
-                                UiLang::ZhCn => format!("已清除 {} 条托管排序名（已自动备份）", mutated),
-                                UiLang::ZhTw => format!("已清除 {} 條託管排序名稱（已自動備份）", mutated),
-                                UiLang::En => format!("Cleared {} managed sort name(s) (backup saved)", mutated),
+                                UiLang::ZhCn => {
+                                    if synced {
+                                        format!("已清除 {} 条托管排序名并加入云同步队列（已自动备份）", mutated)
+                                    } else {
+                                        format!("已清除 {} 条本地托管排序名（已自动备份）", mutated)
+                                    }
+                                }
+                                UiLang::ZhTw => {
+                                    if synced {
+                                        format!("已清除 {} 條託管排序名稱並加入雲端同步佇列（已自動備份）", mutated)
+                                    } else {
+                                        format!("已清除 {} 條本機託管排序名稱（已自動備份）", mutated)
+                                    }
+                                }
+                                UiLang::En => {
+                                    if synced {
+                                        format!("Cleared {} managed sort name(s) and queued cloud sync (backup saved)", mutated)
+                                    } else {
+                                        format!("Cleared {} managed sort name(s) locally (backup saved)", mutated)
+                                    }
+                                }
                             }
                         } else {
                             match lang {
-                                UiLang::ZhCn => format!("已成功写入 {} 条 Steam 排序名，重启 Steam 即可生效并云同步", mutated),
-                                UiLang::ZhTw => format!("已成功寫入 {} 條 Steam 排序名稱，重啟 Steam 即可生效並雲端同步", mutated),
-                                UiLang::En => format!("Wrote {} Steam sort name(s). Relaunch Steam to apply & sync.", mutated),
+                                UiLang::ZhCn => {
+                                    if synced {
+                                        format!("已写入 {} 条 Steam 排序名并加入云同步队列，重启 Steam 后将同步至其他设备", mutated)
+                                    } else {
+                                        format!("已写入 {} 条本地 Steam 排序名，重启 Steam 即可生效（未开启跨设备云同步）", mutated)
+                                    }
+                                }
+                                UiLang::ZhTw => {
+                                    if synced {
+                                        format!("已寫入 {} 條 Steam 排序名稱並加入雲端同步佇列，重啟 Steam 後將同步至其他裝置", mutated)
+                                    } else {
+                                        format!("已寫入 {} 條本機 Steam 排序名稱，重啟 Steam 即可生效（未開啟跨裝置雲端同步）", mutated)
+                                    }
+                                }
+                                UiLang::En => {
+                                    if synced {
+                                        format!("Wrote {} Steam sort name(s) & queued cloud sync. Relaunch Steam to upload.", mutated)
+                                    } else {
+                                        format!("Wrote {} Steam sort name(s) locally. Relaunch Steam to apply.", mutated)
+                                    }
+                                }
                             }
                         };
                         window.push_notification(Notification::success(ok_msg), cx);
