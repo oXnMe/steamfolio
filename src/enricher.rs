@@ -2157,6 +2157,23 @@ pub fn apply_store_browse_item(rec: &mut GameRecord, item: &Value) {
         }
     }
 
+    // Related items: parent_appid for mods / standalone expansions / RTX remasters
+    if rec.parent_app_id.is_none() {
+        if let Some(pid) = obj
+            .get("related_items")
+            .and_then(|v| v.get("parent_appid"))
+            .and_then(|v| v.as_u64())
+        {
+            if pid > 0
+                && pid != rec.app_id
+                && pid != 1289670
+                && rec.master_sub_app_id != Some(pid)
+            {
+                rec.parent_app_id = Some(pid);
+            }
+        }
+    }
+
     // Release timestamp
     if let Some(ts) = obj
         .get("release")
@@ -2601,6 +2618,35 @@ pub fn apply_steamcmd_payload(
             });
         if let Some(ms) = parsed_ms {
             rec.master_sub_app_id = Some(ms);
+        }
+    }
+
+    if rec.parent_app_id.is_none() {
+        let parsed_parent = common
+            .get("parent")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse::<u64>().ok()))
+            .or_else(|| {
+                let ext = data
+                    .get("data")
+                    .and_then(|d| d.get(&aid_str))
+                    .and_then(|a| a.get("extended"))
+                    .or_else(|| data.get("extended"))?;
+                ["mustownapptopurchase", "dlcforappid"]
+                    .iter()
+                    .find_map(|k| {
+                        ext.get(*k).and_then(|v| {
+                            v.as_u64().or_else(|| v.as_str()?.trim().parse::<u64>().ok())
+                        })
+                    })
+            });
+        if let Some(pid) = parsed_parent {
+            if pid > 0
+                && pid != rec.app_id
+                && pid != 1289670
+                && rec.master_sub_app_id != Some(pid)
+            {
+                rec.parent_app_id = Some(pid);
+            }
         }
     }
 

@@ -768,7 +768,7 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bfallout\b|^辐射(?:\s*[123476]|[：:]|避难所|新维加斯)",
+                pattern: r"(?i)\bfallout\b|異塵餘生|^辐射(?:\s*[123476]|[：:]|避难所|新维加斯|$)",
                 name: "辐射 / Fallout",
                 studios: &["bethesda", "obsidian", "interplay", "black isle", "behaviour"],
                 strict_studio: false,
@@ -792,7 +792,7 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)^doom(?:\s*(?:ii|2|3|64|eternal|vfr|the\s+dark\s+ages|\+\s*doom|\(1993\)|:\s*the\s+dark\s+ages))?$|\bdoom\s+(eternal|64|3|ii|vfr|the\s+dark\s+ages)\b|毁灭战士",
+                pattern: r"(?i)^doom(?:\s*(?:ii|2|3|64|eternal|vfr|the\s+dark\s+ages|\+\s*doom|\(1993\)|:\s*the\s+dark\s+ages))?$|\bdoom\s+(eternal|64|3|ii|vfr|the\s+dark\s+ages)\b|毁灭战士|毀滅戰士",
                 name: "毁灭战士 / DOOM",
                 studios: &["id software", "bethesda", "nightdive", "nerve"],
                 strict_studio: false,
@@ -804,9 +804,9 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)^portal(?:\s*[12]|\s+with\s+rtx|\s+stories|\s+reloaded|\s+revolution|\s+still\s+alive)?$|\bbridge\s+constructor\s+portal\b|^传送门(?:\s*[12])?$",
+                pattern: r"(?i)^portal(?:\s*[12]|\s+with\s+rtx|[:\s]+(?:stories|reloaded|revolution|still\s+alive|forbidden\s+testing\s+tracks|bagley|community\s+edition))?$|\bbridge\s+constructor\s+portal\b|\baperture\s+desk\s+job\b|^传送门(?:\s*[12])?$|^傳送門(?:\s*[12])?$",
                 name: "传送门 / Portal",
-                studios: &["valve", "prism studios", "clockstone", "headup", "lightsphere"],
+                studios: &["valve", "prism studios", "clockstone", "headup", "lightspeed", "nvidia"],
                 strict_studio: false,
             },
             KnownSeriesDef {
@@ -822,13 +822,13 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bmetro\s*(2033|last\s*light|exodus|redux|awakening)\b|^地铁[：:]",
+                pattern: r"(?i)^metro$|\bmetro\s*(2033|last\s*light|exodus|redux|awakening)\b|^地铁[：:]|^地鐵[：:]",
                 name: "地铁 / Metro",
                 studios: &["4a games", "deep silver", "vertigo games"],
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bthe\s*witcher\b|\bgwent\b|^巫师(?:\s*[123]|之|[：:])",
+                pattern: r"(?i)\bthe\s*witcher\b|\bgwent\b|^巫师(?:\s*[123]|之|[：:]|$)|^巫師(?:\s*[123]|之|[：:]|$)",
                 name: "巫师 / The Witcher",
                 studios: &["cd projekt", "spokko", "fool's theory", "atari"],
                 strict_studio: false,
@@ -864,9 +864,9 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bhitman\b|^杀手(?:\s*\d|[：:])",
+                pattern: r"(?i)\bhitman\b|刺客任務|^杀手(?:\s*\d|[：:]|$)",
                 name: "杀手 / Hitman",
-                studios: &["io interactive", "square enix", "eidos", "warner bros"],
+                studios: &["io interactive", "square enix", "eidos", "warner bros", "feral interactive"],
                 strict_studio: false,
             },
             KnownSeriesDef {
@@ -876,7 +876,7 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bdevil\s*may\s*cry\b|\bdmc:\s*devil\s*may\s*cry\b|鬼泣",
+                pattern: r"(?i)\bdevil\s*may\s*cry\b|\bdmc:\s*devil\s*may\s*cry\b|鬼泣|惡魔獵人",
                 name: "鬼泣 / Devil May Cry",
                 studios: &["capcom", "ninja theory"],
                 strict_studio: false,
@@ -1087,9 +1087,9 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bcall\s*of\s*duty\b|使命召唤",
+                pattern: r"(?i)\bcall\s*of\s*duty\b|使命召唤|決勝時刻",
                 name: "使命召唤 / Call of Duty",
-                studios: &["activision", "infinity ward", "treyarch", "sledgehammer", "raven"],
+                studios: &["activision", "infinity ward", "treyarch", "sledgehammer", "raven", "beenox", "high moon"],
                 strict_studio: false,
             },
             KnownSeriesDef {
@@ -1117,7 +1117,7 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bforza\b|极限竞速",
+                pattern: r"(?i)\bforza\b|极限竞速|極限競速",
                 name: "极限竞速 / Forza",
                 studios: &["playground games", "turn 10", "xbox game studios", "microsoft"],
                 strict_studio: false,
@@ -1141,7 +1141,7 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bs\.t\.a\.l\.k\.e\.r\.?\b|^潜行者(?:\s*2|[：:])",
+                pattern: r"(?i)\bs\.t\.a\.l\.k\.e\.r\.?\b|^潜行者(?:\s*2|[：:]|$)|^潛行者(?:\s*2|[：:]|$)",
                 name: "潜行者 / S.T.A.L.K.E.R.",
                 studios: &["gsc game world"],
                 strict_studio: false,
@@ -1153,13 +1153,13 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bsaints\s*row\b|黑道圣徒",
+                pattern: r"(?i)\bsaints\s*row\b|黑道圣徒|黑街聖徒",
                 name: "黑道圣徒 / Saints Row",
                 studios: &["volition", "deep silver", "plaion", "thq"],
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bjust\s*cause\b|正当防卫",
+                pattern: r"(?i)\bjust\s*cause\b|正当防卫|正當防衛",
                 name: "正当防卫 / Just Cause",
                 studios: &["avalanche studios", "square enix", "eidos"],
                 strict_studio: false,
@@ -1453,9 +1453,15 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bworms\b|百战天虫",
+                pattern: r"(?i)\bworms\b|百战天虫|百戰天蟲",
                 name: "百战天虫 / Worms",
                 studios: &["team17"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bstronghold\b|^要塞(?:\s*[123]|[：:]|$)",
+                name: "要塞 / Stronghold",
+                studios: &["firefly"],
                 strict_studio: false,
             },
             KnownSeriesDef {
@@ -1471,39 +1477,217 @@ fn match_known_series_checked(
 
     let studio_matches = |studios: &[&str]| -> bool {
         studios.iter().any(|st| {
-            creators_low
-                .iter()
-                .any(|c| c.contains(st))
+            let st_norm = normalize_studio_token(st);
+            creators_low.iter().any(|c| c.contains(&st_norm))
         })
     };
 
+    // When normalizing an authoritative bilingual label like "毀滅戰士 / Doom" or "刺客任務 / Hitman",
+    // test both the full label and each `/`-separated part so anchored patterns (`^doom$`, `^metro$`) match.
+    let mut segments: Vec<&str> = vec![text.trim()];
+    if is_authoritative_label && text.contains('/') {
+        for part in text.split('/') {
+            let p = part.trim();
+            if !p.is_empty() {
+                segments.push(p);
+            }
+        }
+    }
+
     let mut fallback_unverified: Option<&'static str> = None;
-    for idx in set.matches(text).into_iter() {
-        let def = &defs[idx];
-        if def.studios.is_empty() {
-            // Multi-publisher IP (LEGO, Star Wars, Warhammer, Touhou, etc.)
+    for seg in segments {
+        for idx in set.matches(seg).into_iter() {
+            let def = &defs[idx];
+            if def.studios.is_empty() {
+                // Multi-publisher IP (LEGO, Star Wars, Warhammer, Touhou, etc.)
+                if fallback_unverified.is_none() {
+                    fallback_unverified = Some(def.name);
+                }
+                continue;
+            }
+            if !creators_low.is_empty() {
+                if studio_matches(def.studios) {
+                    // Studio-verified match wins immediately!
+                    return Some(def.name);
+                }
+                // For authoritative franchise labels (e.g. Steam official "Half-Life" on a community VR mod),
+                // allow canonicalizing unambiguous labels (`!strict_studio`) while still gating strict ones ("Tales").
+                if is_authoritative_label && !def.strict_studio {
+                    if fallback_unverified.is_none() {
+                        fallback_unverified = Some(def.name);
+                    }
+                }
+                continue;
+            }
+            // No creator metadata on this game (e.g. offline/minimal record)
+            if def.strict_studio && !is_authoritative_label {
+                continue;
+            }
             if fallback_unverified.is_none() {
                 fallback_unverified = Some(def.name);
             }
-            continue;
-        }
-        if !creators_low.is_empty() {
-            if studio_matches(def.studios) {
-                // Studio-verified match wins immediately!
-                return Some(def.name);
-            }
-            // Known unrelated developer/publisher -> reject false positive!
-            continue;
-        }
-        // No creator metadata on this game (e.g. offline/minimal record)
-        if def.strict_studio && !is_authoritative_label {
-            continue;
-        }
-        if fallback_unverified.is_none() {
-            fallback_unverified = Some(def.name);
         }
     }
     fallback_unverified
+}
+
+/// Normalize developer/publisher strings for cross-check matching: lowercase + collapse punctuation/hyphens
+/// so `"Io-Interactive A/S"` matches `"io interactive"` and `"CD-PROJEKT RED"` matches `"cd projekt"`.
+fn normalize_studio_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_alphanumeric() || !low.is_ascii() {
+            out.push(low);
+            prev_space = false;
+        } else if !prev_space && !out.is_empty() {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Decode common HTML entities found in Steam/Wiki franchise labels (e.g. `Dungeons &amp; Dragons`).
+fn decode_series_label(raw: &str) -> String {
+    raw.trim()
+        .replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Strip common publisher/studio boilerplate suffixes to detect when a Steam `franchise` tag is
+/// actually just a publisher hub (e.g. `"505 Games Official"`, `"GrabTheGames Publishing"`, `"Team17 Digital"`).
+fn strip_publisher_suffixes(norm: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "official",
+        "publishing",
+        "published",
+        "presents",
+        "digital",
+        "interactive",
+        "entertainment",
+        "studios",
+        "studio",
+        "games",
+        "game",
+        "media",
+        "dev",
+        "inc",
+        "llc",
+        "ltd",
+        "corp",
+        "co",
+        "gmbh",
+        "s a",
+        "a s",
+        "network",
+        "游戏",
+        "官方",
+    ];
+    let mut parts: Vec<&str> = norm.split_whitespace().collect();
+    while parts.len() > 1 {
+        let last = *parts.last().unwrap();
+        if SUFFIXES.contains(&last) {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    let mut joined = parts.join(" ");
+    for sfx in ["游戏", "官方"] {
+        if joined.ends_with(sfx) && joined.len() > sfx.len() {
+            joined = joined.trim_end_matches(sfx).trim().to_string();
+        }
+    }
+    joined
+}
+
+/// Returns true if a Steam `franchise` label is actually a generic category or publisher hub
+/// (e.g. `"505 Games Official"`, `"Team17 Digital"`, `"Fulqrum"`, `"Simulation Games"`) rather than a game series.
+fn is_publisher_or_generic_steam_franchise(label: &str, rec: &GameRecord, creators_low: &[String]) -> bool {
+    const GENERIC_FRANCHISES: &[&str] = &[
+        "simulation games",
+        "hidden object",
+        "am hidden object games",
+        "indie games",
+        "action games",
+        "puzzle games",
+        "casual games",
+        "vr games",
+        "free games",
+        "strategy games",
+        "rpg games",
+        "adventure games",
+        "racing games",
+        "sports games",
+    ];
+    let norm = normalize_studio_token(label);
+    if norm.is_empty() || GENERIC_FRANCHISES.contains(&norm.as_str()) {
+        return true;
+    }
+
+    // If the game's own English or localized title already contains the franchise name
+    // (e.g. "Rusty Lake Hotel" -> "Rusty Lake", "Jackbox Party Pack" -> "Jackbox"), keep it as a true series!
+    let core = strip_publisher_suffixes(&norm);
+    let title_norm = normalize_studio_token(&format!("{} {}", rec.name, rec.localized_name));
+    if !core.is_empty() && core.chars().count() >= 3 && title_norm.contains(&core) {
+        return false;
+    }
+
+    // Obvious publisher-hub phrasing when NOT in game title
+    if norm.ends_with(" official")
+        || norm.ends_with(" publishing")
+        || norm.ends_with(" presents")
+        || norm.ends_with(" digital")
+        || norm.ends_with(" interactive")
+        || norm.ends_with(" media")
+        || norm.ends_with(" dev")
+        || norm.ends_with(" inc")
+        || norm.ends_with(" games")
+        || norm.ends_with("游戏")
+    {
+        for c in creators_low {
+            let c_core = strip_publisher_suffixes(c);
+            if !core.is_empty()
+                && !c_core.is_empty()
+                && (c.contains(&core) || core.contains(&c_core) || c_core == core)
+            {
+                return true;
+            }
+        }
+        // Publisher hub words like "505 Games Official", "GrabTheGames Publishing", "PsychoFlux Presents"
+        // are never genuine game series names when absent from the game's title.
+        if norm.ends_with(" official")
+            || norm.ends_with(" publishing")
+            || norm.ends_with(" presents")
+            || norm.ends_with(" digital")
+            || norm.ends_with(" interactive")
+            || norm.ends_with(" media")
+            || norm.ends_with(" dev")
+            || norm.ends_with(" inc")
+            || norm.ends_with("游戏")
+        {
+            return true;
+        }
+    }
+
+    // Exact match against any developer or publisher core (e.g. "Fulqrum" <-> "Fulqrum Publishing",
+    // "WB Games" <-> "WB Games" / "Warner Bros. Games") when not in title!
+    if !core.is_empty() && core.chars().count() >= 3 {
+        for c in creators_low {
+            let c_core = strip_publisher_suffixes(c);
+            if c == &norm || (!c_core.is_empty() && (c_core == core || c.starts_with(&format!("{} ", core)))) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn match_studio_alias(text: &str) -> Option<&'static str> {
@@ -2898,10 +3082,15 @@ impl CategorizationEngine {
             "iron", "blood", "soul", "ghost", "night", "dream", "legend", "tales", "chronicles",
             "story", "quest", "adventure", "simulator", "survival", "survivors", "fantasy",
             "warriors", "knights", "dungeon", "escape", "tales of", "legend of", "chronicles of",
-            "world of", "age of", "book of", "story of", "quest of",
+            "world of", "age of", "book of", "story of", "quest of", "world war",
         ];
 
         let mut buckets: HashMap<String, Vec<u64>> = HashMap::new();
+        // Pass 1 resolved series per app_id: (series_name, is_strong_source).
+        // `is_strong_source == true` for user alias / IGDB / Wikidata / curated known series / AI;
+        // `false` for raw un-normalized Steam franchise strings.
+        let mut pass1_matches: HashMap<u64, (String, bool)> = HashMap::new();
+        let mut eligible_ids: Vec<u64> = Vec::new();
 
         for rec in games.values() {
             let (is_nsfw, non_game_kind) = game_flags
@@ -2914,16 +3103,18 @@ impl CategorizationEngine {
             if is_nsfw && self.config.exclude_nsfw_from_general {
                 continue;
             }
+            eligible_ids.push(rec.app_id);
+
             let combined = format!("{} {}", rec.name, rec.localized_name);
             let combined_low = combined.to_lowercase();
             let creators_low: Vec<String> = rec
                 .developers
                 .iter()
                 .chain(rec.publishers.iter())
-                .map(|s| s.trim().to_lowercase())
+                .map(|s| normalize_studio_token(s))
                 .filter(|s| !s.is_empty())
                 .collect();
-            let mut matched: Option<String> = None;
+            let mut matched: Option<(String, bool)> = None;
 
             // 0. User-defined zero-regex Series Keyword Aliases (highest priority!)
             for alias in &self.config.series_aliases {
@@ -2935,7 +3126,7 @@ impl CategorizationEngine {
                     .iter()
                     .any(|kw| !kw.trim().is_empty() && combined_low.contains(&kw.trim().to_lowercase()))
                 {
-                    matched = Some(alias.series_name.trim().to_string());
+                    matched = Some((alias.series_name.trim().to_string(), true));
                     break;
                 }
             }
@@ -2949,32 +3140,37 @@ impl CategorizationEngine {
                     .first()
                     .or_else(|| rec.igdb_franchises.first())
                 {
-                    let trimmed = igdb_col.trim();
-                    if !trimmed.is_empty() {
-                        let dual = match_known_series_checked(trimmed, &creators_low, true)
+                    let cleaned = decode_series_label(igdb_col);
+                    if !cleaned.is_empty() {
+                        let dual = match_known_series_checked(&cleaned, &creators_low, true)
                             .map(|s| s.to_string());
-                        matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
+                        matched = Some((dual.unwrap_or(cleaned), true));
                     }
                 }
             }
             if matched.is_none() && self.config.open_wiki.prefer_wiki_series {
                 if let Some(wiki_s) = rec.wiki_series.first() {
-                    let trimmed = wiki_s.trim();
-                    if !trimmed.is_empty() {
-                        let dual = match_known_series_checked(trimmed, &creators_low, true)
+                    let cleaned = decode_series_label(wiki_s);
+                    if !cleaned.is_empty() {
+                        let dual = match_known_series_checked(&cleaned, &creators_low, true)
                             .map(|s| s.to_string());
-                        matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
+                        matched = Some((dual.unwrap_or(cleaned), true));
                     }
                 }
             }
             if matched.is_none() {
-                if let Some(franchise) = rec.steam_franchises.first() {
-                    let trimmed = franchise.trim();
-                    if !trimmed.is_empty() {
-                        let dual = match_known_series_checked(trimmed, &creators_low, true)
-                            .map(|s| s.to_string());
-                        matched = Some(dual.unwrap_or_else(|| trimmed.to_string()));
+                for franchise in &rec.steam_franchises {
+                    let cleaned = decode_series_label(franchise);
+                    if cleaned.is_empty()
+                        || is_publisher_or_generic_steam_franchise(&cleaned, rec, &creators_low)
+                    {
+                        continue;
                     }
+                    let dual = match_known_series_checked(&cleaned, &creators_low, true)
+                        .map(|s| s.to_string());
+                    let is_strong = dual.is_some();
+                    matched = Some((dual.unwrap_or(cleaned), is_strong));
+                    break;
                 }
             }
 
@@ -2987,7 +3183,7 @@ impl CategorizationEngine {
                         continue;
                     }
                     if let Some(sname) = match_known_series_checked(trimmed, &creators_low, false) {
-                        matched = Some(sname.to_string());
+                        matched = Some((sname.to_string(), true));
                         break;
                     }
                 }
@@ -2995,25 +3191,74 @@ impl CategorizationEngine {
 
             // 3. AI-detected series
             if matched.is_none() && !rec.ai_series.is_empty() {
-                matched = Some(rec.ai_series.clone());
+                matched = Some((rec.ai_series.clone(), true));
             }
 
-            // 4. Automatic normalized title-stem clustering
-            if matched.is_none() {
-                let raw_title = if !rec.name.is_empty() {
-                    &rec.name
-                } else {
-                    &rec.localized_name
-                };
-                let stem = extract_title_stem(raw_title);
-                let low = stem.to_lowercase();
-                if stem.chars().count() >= 4 && !BLACKLIST.contains(&low.as_str()) {
-                    matched = Some(format!("__stem__:{}", stem));
+            if let Some(pair) = matched {
+                pass1_matches.insert(rec.app_id, pair);
+            }
+        }
+
+        // 3.5. Steam Parent-AppID Series Inheritance (Pass 2, BEFORE min_series_size pruning):
+        //      Community mods (app_type == "mod", e.g. Portal: Revolution / Half-Life 2: VR Mod)
+        //      and standalone required-base remasters/packs (e.g. Portal with RTX / Sixense)
+        //      declare their base game via `parent_app_id` (common.parent / mustownapptopurchase / related_items).
+        //      Inheriting the base game's series groups official remasters & mods with the franchise
+        //      without loosening title keywords (so unrelated `Portal Knights` stays 100% excluded).
+        let mut inherited_matches: HashMap<u64, String> = HashMap::new();
+        for &aid in &eligible_ids {
+            let Some(rec) = games.get(&aid) else { continue };
+            let can_inherit = match pass1_matches.get(&aid) {
+                None => true,
+                Some((_, is_strong)) => rec.app_type == "mod" && !*is_strong,
+            };
+            if !can_inherit {
+                continue;
+            }
+            let mut cur_pid = rec.parent_app_id;
+            let mut cur_id = aid;
+            for _hop in 0..2 {
+                let Some(pid) = cur_pid else { break };
+                if pid == 0
+                    || pid == cur_id
+                    || pid == aid
+                    || pid == 1289670
+                    || rec.master_sub_app_id == Some(pid)
+                {
+                    break;
                 }
+                if let Some((parent_series, _)) = pass1_matches.get(&pid) {
+                    inherited_matches.insert(aid, parent_series.clone());
+                    break;
+                }
+                cur_id = pid;
+                cur_pid = games.get(&pid).and_then(|p| p.parent_app_id);
             }
+        }
+        for (aid, sname) in inherited_matches {
+            pass1_matches.insert(aid, (sname, true));
+        }
 
-            if let Some(key) = matched {
-                buckets.entry(key).or_default().push(rec.app_id);
+        // Populate buckets from Pass 1 + Pass 2, and fall back to Pass 3 (title-stem) for remaining games.
+        for &aid in &eligible_ids {
+            if let Some((sname, _)) = pass1_matches.get(&aid) {
+                buckets.entry(sname.clone()).or_default().push(aid);
+                continue;
+            }
+            let Some(rec) = games.get(&aid) else { continue };
+            // 4. Automatic normalized title-stem clustering
+            let raw_title = if !rec.name.is_empty() {
+                &rec.name
+            } else {
+                &rec.localized_name
+            };
+            let stem = extract_title_stem(raw_title);
+            let low = stem.to_lowercase();
+            if stem.chars().count() >= 4 && !BLACKLIST.contains(&low.as_str()) {
+                buckets
+                    .entry(format!("__stem__:{}", stem))
+                    .or_default()
+                    .push(aid);
             }
         }
 

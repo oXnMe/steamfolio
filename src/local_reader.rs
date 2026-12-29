@@ -1651,6 +1651,8 @@ pub fn apply_appinfo_to_record(rec: &mut GameRecord, info: &VdfValue) {
                 rec.developers.push(aname);
             } else if atype == "publisher" && !rec.publishers.contains(&aname) {
                 rec.publishers.push(aname);
+            } else if atype == "franchise" && !rec.steam_franchises.contains(&aname) {
+                rec.steam_franchises.push(aname);
             }
         }
     }
@@ -1666,6 +1668,22 @@ pub fn apply_appinfo_to_record(rec: &mut GameRecord, info: &VdfValue) {
         }
         if ci_get_str(ext, &["isfreeapp"]) == "1" {
             rec.is_free = true;
+        }
+        // Standalone mods / RTX remasters / licensed packs often declare required base game here
+        // (e.g. Portal with RTX -> 400, Portal 2 mods/packs -> 620). Exclude subscription vaults like EA Play (1289670).
+        if rec.parent_app_id.is_none() {
+            for key in ["mustownapptopurchase", "dlcforappid"] {
+                if let Some(pid) = ci_get_u64(ext, &[key]) {
+                    if pid > 0
+                        && pid != rec.app_id
+                        && pid != 1289670
+                        && rec.master_sub_app_id != Some(pid)
+                    {
+                        rec.parent_app_id = Some(pid);
+                        break;
+                    }
+                }
+            }
         }
     }
 

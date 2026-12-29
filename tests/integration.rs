@@ -3450,3 +3450,258 @@ fn test_series_precision_studio_crosscheck_and_no_false_positives() {
     // 7. Outlast: Red Barrels Outlast 1 & 2 ONLY; 密室逃生模拟 excluded!
     assert_eq!(find_series("逃生 / Outlast"), vec![238320, 414700]);
 }
+
+#[test]
+fn test_series_phase2_normalization_html_entities_and_publisher_hub_filtering() {
+    let mut cfg = AppConfig::default();
+    cfg.min_series_size = 2;
+    cfg.min_collection_size = 2;
+    for v in cfg.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg.dimensions.insert("series".into(), true);
+
+    let mk = |id: u64, en: &str, zh: &str, dev: &str, pub_: &str| -> GameRecord {
+        let mut r = GameRecord::new(id);
+        r.name = en.into();
+        r.localized_name = zh.into();
+        if !dev.is_empty() {
+            r.developers.push(dev.into());
+        }
+        if !pub_.is_empty() {
+            r.publishers.push(pub_.into());
+        }
+        r
+    };
+
+    let mut games = BTreeMap::new();
+
+    // 1. Hyphenated studio ("Io-Interactive A/S") + Traditional Chinese Wikidata label ("刺客任務 / Hitman")
+    //    must merge with "IO Interactive A/S" + "HITMAN 2" into "杀手 / Hitman".
+    let mut h1 = mk(203140, "Hitman: Absolution", "", "Io-Interactive A/S", "Io-Interactive A/S");
+    h1.wiki_series.push("刺客任務 / Hitman".into());
+    games.insert(203140, h1);
+    let mut h2 = mk(863550, "HITMAN™ 2", "", "IO Interactive A/S", "Warner Bros. Interactive Entertainment");
+    h2.wiki_series.push("杀手 / Hitman".into());
+    games.insert(863550, h2);
+
+    // 2. Traditional Chinese Wikidata labels & bare authoritative labels unify into canonical bilingual names
+    let mut cod1 = mk(42700, "Call of Duty: Black Ops", "", "Treyarch", "Activision");
+    cod1.wiki_series.push("決勝時刻".into());
+    games.insert(42700, cod1);
+    let mut cod2 = mk(1938090, "Call of Duty", "使命召唤", "Infinity Ward", "Activision");
+    cod2.steam_franchises.push("Call of Duty".into());
+    games.insert(1938090, cod2);
+
+    let mut m1 = mk(286690, "Metro 2033 Redux", "", "4A Games", "Deep Silver");
+    m1.steam_franchises.push("Metro".into());
+    games.insert(286690, m1);
+    let mut m2 = mk(412020, "Metro Exodus", "地铁：离去", "4A Games", "Deep Silver");
+    m2.wiki_series.push("Metro".into());
+    games.insert(412020, m2);
+
+    let mut s1 = mk(4500, "S.T.A.L.K.E.R.: Shadow of Chernobyl", "", "GSC Game World", "GSC Game World");
+    s1.wiki_series.push("潜行者".into());
+    games.insert(4500, s1);
+    let mut s2 = mk(1643320, "S.T.A.L.K.E.R. 2: Heart of Chornobyl", "", "GSC Game World", "GSC Game World");
+    s2.wiki_series.push("潜行者 / S.T.A.L.K.E.R.".into());
+    games.insert(1643320, s2);
+
+    // 3. Unambiguous authoritative Steam franchise ("Half-Life") on VR mod unifies with main Half-Life
+    let mut hl1 = mk(220, "Half-Life 2", "半衰期 2", "Valve", "Valve");
+    hl1.steam_franchises.push("Half-Life".into());
+    games.insert(220, hl1);
+    let mut hl_vr = mk(658920, "Half-Life 2: VR Mod", "", "Source VR Mod Team", "Source VR Mod Team");
+    hl_vr.steam_franchises.push("Half-Life".into());
+    games.insert(658920, hl_vr);
+
+    // 4. HTML entities in Steam franchises ("Dungeons &amp; Dragons") are decoded cleanly
+    let mut dnd1 = mk(228280, "Baldur's Gate: Enhanced Edition", "", "Beamdog", "Beamdog");
+    dnd1.steam_franchises.push("Dungeons &amp; Dragons".into());
+    games.insert(228280, dnd1);
+    let mut dnd2 = mk(321800, "Icewind Dale: Enhanced Edition", "", "Beamdog", "Beamdog");
+    dnd2.steam_franchises.push("Dungeons &amp; Dragons".into());
+    games.insert(321800, dnd2);
+
+    // 5. Publisher-hub & generic Steam franchises ("505 Games Official", "Fulqrum", "Simulation Games")
+    //    must be filtered out, while real studio-named series in game title ("Rusty Lake") are preserved!
+    let mut pub1 = mk(100001, "Control Ultimate Edition", "", "Remedy Entertainment", "505 Games");
+    pub1.steam_franchises.push("505 Games Official".into());
+    games.insert(100001, pub1);
+    let mut pub2 = mk(100002, "Ghostrunner", "", "One More Level", "505 Games");
+    pub2.steam_franchises.push("505 Games Official".into());
+    games.insert(100002, pub2);
+
+    let mut fulq1 = mk(100003, "Forgive Me Father", "", "Byte Barrel", "Fulqrum Publishing");
+    fulq1.steam_franchises.push("Fulqrum".into());
+    games.insert(100003, fulq1);
+    let mut fulq2 = mk(100004, "Dread Templar", "", "T19 Games", "Fulqrum Publishing");
+    fulq2.steam_franchises.push("Fulqrum".into());
+    games.insert(100004, fulq2);
+
+    let mut sim1 = mk(100005, "PowerWash Simulator", "", "FuturLab", "Square Enix");
+    sim1.steam_franchises.push("Simulation Games".into());
+    games.insert(100005, sim1);
+    let mut sim2 = mk(100006, "Lawn Mowing Simulator", "", "Skyhook Games", "Curve Games");
+    sim2.steam_franchises.push("Simulation Games".into());
+    games.insert(100006, sim2);
+
+    let mut rl1 = mk(435120, "Rusty Lake Hotel", "", "Rusty Lake", "Rusty Lake");
+    rl1.steam_franchises.push("Rusty Lake".into());
+    games.insert(435120, rl1);
+    let mut rl2 = mk(532110, "Rusty Lake: Roots", "", "Rusty Lake", "Rusty Lake");
+    rl2.steam_franchises.push("Rusty Lake".into());
+    games.insert(532110, rl2);
+
+    let engine = CategorizationEngine::new(cfg);
+    let plans = engine.categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans
+        .into_iter()
+        .map(|p| (p.name, p.app_ids))
+        .collect();
+
+    let find_series = |needle: &str| -> Vec<u64> {
+        by_name
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    assert_eq!(find_series("杀手 / Hitman"), vec![203140, 863550]);
+    assert!(find_series("刺客任務").is_empty());
+    assert_eq!(find_series("使命召唤 / Call of Duty"), vec![42700, 1938090]);
+    assert!(find_series("決勝時刻").is_empty());
+    assert_eq!(find_series("地铁 / Metro"), vec![286690, 412020]);
+    assert_eq!(find_series("潜行者 / S.T.A.L.K.E.R."), vec![4500, 1643320]);
+    assert_eq!(find_series("半衰期 / Half-Life"), vec![220, 658920]);
+    assert_eq!(find_series("Dungeons & Dragons"), vec![228280, 321800]);
+    assert!(find_series("&amp;").is_empty());
+    assert!(find_series("505 Games").is_empty());
+    assert!(find_series("Fulqrum").is_empty());
+    assert!(find_series("Simulation Games").is_empty());
+    assert_eq!(find_series("Rusty Lake"), vec![435120, 532110]);
+}
+
+#[test]
+fn test_series_parent_appid_inheritance_for_mods_and_rtx_remasters() {
+    let mut cfg = AppConfig::default();
+    cfg.min_series_size = 3; // Realistic default where Portal 1 + 2 alone (2 games) wouldn't qualify
+    cfg.min_collection_size = 2;
+    for v in cfg.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg.dimensions.insert("series".into(), true);
+
+    let mk = |id: u64, en: &str, dev: &str, pub_: &str| -> GameRecord {
+        let mut r = GameRecord::new(id);
+        r.name = en.into();
+        if !dev.is_empty() {
+            r.developers.push(dev.into());
+        }
+        if !pub_.is_empty() {
+            r.publishers.push(pub_.into());
+        }
+        r
+    };
+
+    let mut games = BTreeMap::new();
+
+    // Base Valve games with Traditional Chinese Wikidata label ("傳送門 / Portal")
+    let mut p1 = mk(400, "Portal", "Valve", "Valve");
+    p1.wiki_series.push("傳送門 / Portal".into());
+    games.insert(400, p1);
+
+    let mut p2 = mk(620, "Portal 2", "Valve", "Valve");
+    p2.wiki_series.push("傳送門 / Portal".into());
+    games.insert(620, p2);
+
+    // Official third-party NVIDIA RTX remaster (via parent_app_id = 400 + curated studios)
+    let mut rtx = mk(2012840, "Portal with RTX", "Lightspeed Studios", "NVIDIA");
+    rtx.parent_app_id = Some(400);
+    games.insert(2012840, rtx);
+
+    // Community mods & licensed pack linked via parent_app_id = 620
+    let mut rev = mk(601360, "Portal: Revolution", "Second Face Software", "Second Face Software");
+    rev.app_type = "mod".into();
+    rev.parent_app_id = Some(620);
+    games.insert(601360, rev);
+
+    let mut rel = mk(1255980, "Portal Reloaded", "PORTANIS", "PORTANIS");
+    rel.app_type = "mod".into();
+    rel.steam_franchises.push("Portal 2".into());
+    rel.parent_app_id = Some(620);
+    games.insert(1255980, rel);
+
+    let mut six = mk(247120, "Portal 2 Sixense Perceptual Pack", "Sixense Entertainment", "Sixense Entertainment");
+    six.parent_app_id = Some(620);
+    games.insert(247120, six);
+
+    let mut ftt = mk(1636310, "Portal: Forbidden Testing Tracks", "Community Author", "Community Author");
+    ftt.app_type = "mod".into();
+    ftt.parent_app_id = Some(620);
+    games.insert(1636310, ftt);
+
+    // Non-games with parent_app_id = 620 must STAY excluded from series
+    let mut tool = mk(629, "Portal 2 Authoring Tools", "Valve", "Valve");
+    tool.app_type = "tool".into();
+    tool.parent_app_id = Some(620);
+    games.insert(629, tool);
+
+    let mut ost = mk(323180, "Portal 2 Soundtrack", "Valve", "Valve");
+    ost.app_type = "music".into();
+    ost.parent_app_id = Some(620);
+    games.insert(323180, ost);
+
+    // Unrelated games sharing the word "Portal" (no parent_app_id) must STAY excluded
+    let mut pk = mk(374040, "Portal Knights", "Keen Games", "505 Games");
+    pk.steam_franchises.push("505 Games Official".into());
+    games.insert(374040, pk);
+
+    games.insert(2879030, mk(2879030, "AX : PORTAL SLAYERS", "Indie", "Indie"));
+
+    // Verify store browse parser extracts related_items.parent_appid and ignores EA Play (1289670)
+    let mut mod_browse = GameRecord::new(999100);
+    apply_store_browse_item(
+        &mut mod_browse,
+        &serde_json::json!({
+            "id": 999100,
+            "name": "Half-Life 2: VR Mod",
+            "related_items": { "parent_appid": 220 }
+        }),
+    );
+    assert_eq!(mod_browse.parent_app_id, Some(220));
+
+    let mut ea_browse = GameRecord::new(999101);
+    apply_store_browse_item(
+        &mut ea_browse,
+        &serde_json::json!({
+            "id": 999101,
+            "name": "EA Vault Game",
+            "related_items": { "parent_appid": 1289670 }
+        }),
+    );
+    assert_eq!(ea_browse.parent_app_id, None);
+
+    let engine = CategorizationEngine::new(cfg);
+    let plans = engine.categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans
+        .into_iter()
+        .map(|p| (p.name, p.app_ids))
+        .collect();
+
+    let find_series = |needle: &str| -> Vec<u64> {
+        by_name
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    assert_eq!(
+        find_series("传送门 / Portal"),
+        vec![400, 620, 247120, 601360, 1255980, 1636310, 2012840]
+    );
+    assert!(find_series("Portal 2").is_empty());
+    assert!(find_series("505 Games").is_empty());
+}
