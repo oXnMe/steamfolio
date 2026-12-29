@@ -2,6 +2,13 @@
 
 本文档仅记录 SteamFolio 桌面应用与内置 MCP Server 的功能变更与问题修复。
 
+## [v1.0.9] - 2026-12-29
+
+### 修复与优化
+- **系列匹配优先级重构与厂商交叉校验**：调整系列归类顺序为「用户别名 → IGDB → Wikidata / PCGamingWiki → Steam 官方系列 → 内置词典 → 标题词干」，为内置系列词典引入开发商 / 发行商交叉校验并分离英文名与中文名匹配，解决仅凭标题关键词导致《英雄连：勇气传说》《旅人日记》《亡灵巫师》《传送门骑士》等无关游戏误入「传说系列 / Tales of」「巫师 / The Witcher」「传送门 / Portal」等系列的问题。
+- **社区 Mod 与衍生重制版自动继承本体系列**：从本地 `appinfo.vdf`（`common.parent`、`extended.mustownapptopurchase`、`dlcforappid`、`associations[franchise]`）、`IStoreBrowseService`（`related_items.parent_appid`）与 `steamcmd` PICS 完整采集父级依赖 AppID，在系列阈值过滤前自动将社区 Mod（如 `Portal: Revolution`、`Portal Reloaded`、`Half-Life 2: VR Mod`）及依赖本体的衍生重制版（如 `Portal with RTX`）归入本体所属系列，兼顾完整聚合与零误判。
+- **系列标签归一、HTML 实体解码与发行商假系列过滤**：标准化连字符厂商名（如 `Io-Interactive A/S`）与 Wikidata 繁简体/双语标签（如 `決勝時刻`、`刺客任務 / Hitman`、`傳送門 / Portal`、`異塵餘生`、`惡魔獵人`、`Metro`、`潜行者`、`要塞 / Stronghold`），消除同一系列因繁简/缩写分裂的现象；自动过滤 `505 Games Official`、`Fulqrum`、`Team17 Digital`、`Simulation Games` 等 Steam 发行商主页与通用题材假系列；自动解码 `Dungeons &amp; Dragons` 等系列名中的 HTML 实体。
+
 ## [v1.0.8] - 2026-12-28
 
 ### 修复与优化
