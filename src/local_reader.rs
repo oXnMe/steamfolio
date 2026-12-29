@@ -1658,12 +1658,15 @@ pub fn apply_appinfo_to_record(rec: &mut GameRecord, info: &VdfValue) {
     }
 
     if let Some(ext) = ci_get(info, &["extended"]) {
+        // Only fall back to legacy single-string `extended.developer` / `extended.publisher` when
+        // `common.associations` didn't already populate them (avoids mixing stale pre-transfer
+        // publishers like old `Gearbox Publishing` with updated `2K`).
         let dev = ci_get_str(ext, &["developer"]).trim().to_string();
         let pub_name = ci_get_str(ext, &["publisher"]).trim().to_string();
-        if !dev.is_empty() && !rec.developers.contains(&dev) {
+        if rec.developers.is_empty() && !dev.is_empty() {
             rec.developers.push(dev);
         }
-        if !pub_name.is_empty() && !rec.publishers.contains(&pub_name) {
+        if rec.publishers.is_empty() && !pub_name.is_empty() {
             rec.publishers.push(pub_name);
         }
         if ci_get_str(ext, &["isfreeapp"]) == "1" {

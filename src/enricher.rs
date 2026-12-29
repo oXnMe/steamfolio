@@ -2138,10 +2138,19 @@ pub fn apply_store_browse_item(rec: &mut GameRecord, item: &Value) {
             }
         }
         if let Some(pubs) = bi.get("publishers").and_then(|v| v.as_array()) {
-            for p in pubs {
-                if let Some(s) = p.get("name").and_then(|v| v.as_str()).map(|x| x.trim()) {
-                    if !s.is_empty() && !rec.publishers.iter().any(|x| x == s) {
-                        rec.publishers.push(s.to_string());
+            let store_pubs: Vec<String> = pubs
+                .iter()
+                .filter_map(|p| p.get("name").and_then(|v| v.as_str()).map(|x| x.trim()))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if !store_pubs.is_empty() {
+                // Live Steam Store publishers supersede stale local `appinfo.vdf` publisher strings
+                // (e.g. after IP/publisher transfer like Gearbox Publishing -> 2K).
+                rec.publishers.clear();
+                for s in store_pubs {
+                    if !rec.publishers.iter().any(|x| x == &s) {
+                        rec.publishers.push(s);
                     }
                 }
             }

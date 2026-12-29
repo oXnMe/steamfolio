@@ -601,8 +601,12 @@ impl SteamFolioApp {
                 .justify_between()
                 .gap(px(10.0))
                 .py(px(3.0))
-                .child(div().flex_1().text_xs().text_color(text_color()).child(label))
-                .child(Switch::new(id).small().checked(checked).on_click(on_toggle))
+                .child(div().flex_1().min_w_0().text_xs().text_color(text_color()).child(label))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(Switch::new(id).small().checked(checked).on_click(on_toggle)),
+                )
         };
 
         let right_col = v_flex()
@@ -733,9 +737,9 @@ impl SteamFolioApp {
                             .child(iso_row(
                                 "sw-sep-sub-studios",
                                 lang.t(
-                                    "旗下工作室单独列出（关闭时默认归并至母公司，如 Firaxis → 2K、id/Arkane → B社、DICE/BioWare → EA）",
-                                    "旗下工作室單獨列出（關閉時預設歸併至母公司，如 Firaxis → 2K、id/Arkane → B社、DICE/BioWare → EA）",
-                                    "List subsidiary studios separately (when off, roll up into parent group e.g. Firaxis → 2K, id/Arkane → Bethesda)",
+                                    "旗下工作室单独列出（关闭时默认归并至母公司）",
+                                    "旗下工作室單獨列出（關閉時預設歸併至母公司）",
+                                    "List subsidiary studios separately (off = roll up to parent)",
                                 ),
                                 self.config.separate_subsidiary_studios,
                                 Box::new(cx.listener(|this, checked, window, cx| {

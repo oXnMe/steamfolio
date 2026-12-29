@@ -926,7 +926,7 @@ impl SteamFolioApp {
                                     h_flex()
                                         .id(("game-row", idx))
                                         .group(row_grp.clone())
-                                        .h(px(64.0))
+                                        .h(px(66.0))
                                         .w_full()
                                         .items_center()
                                         .gap(px(12.0))
@@ -1031,9 +1031,10 @@ impl SteamFolioApp {
                                                 .min_w_0()
                                                 .flex_wrap()
                                                 .items_center()
-                                                .gap(px(5.0))
+                                                .gap_x(px(5.0))
+                                                .gap_y(px(4.0))
                                                 .overflow_hidden()
-                                                .max_h(px(48.0))
+                                                .max_h(px(56.0))
                                                 .children(cat_pills)
                                                 .when(extra_cats > 0, |el| {
                                                     let tip = all_cats_tooltip.clone();
