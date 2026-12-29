@@ -1734,8 +1734,14 @@ fn match_studio_alias(text: &str) -> Option<&'static str> {
             (r"(?i)\bannapurna\b", "Annapurna Interactive"),
             (r"(?i)\bplaystation\b|sony\s*interactive", "PlayStation Studios"),
             (r"(?i)\bxbox\s*game\s*studios\b", "Xbox Game Studios"),
-            (r"(?i)\belectronic\s*arts\b", "EA"),
-            (r"(?i)\b2k\b|firaxis", "2K / Firaxis"),
+            (r"(?i)\belectronic\s*arts\b|^ea\s+(?:sports|games|originals|motive)\b", "EA"),
+            (r"(?i)\b2k\b", "2K"),
+            (r"(?i)\bfiraxis\b", "Firaxis Games"),
+            (r"(?i)\bhangar\s*13\b", "Hangar 13"),
+            (r"(?i)\bvisual\s*concepts\b", "Visual Concepts"),
+            (r"(?i)\birrational\s*games\b", "Irrational Games"),
+            (r"(?i)\bactivision\b", "Activision / 动视"),
+            (r"(?i)\bwarner\s*bros\.?\b|\bwb\s+games\b", "Warner Bros. / 华纳"),
             (r"(?i)\bkonami\b", "Konami / 科乐美"),
             (r"(?i)\bteam17\b", "Team17"),
             (r"(?i)\bhooded\s*horse\b", "Hooded Horse"),
@@ -1752,9 +1758,37 @@ fn match_studio_alias(text: &str) -> Option<&'static str> {
             (r"(?i)\bcoffee\s*stain\b", "Coffee Stain"),
             (r"(?i)\bio[\s\-]*interactive\b", "IO Interactive"),
             (r"(?i)\bsoftstar\b|软星科技|軟星科技|大宇资讯|大宇資訊", "大宇资讯 / Softstar"),
+            (r"(?i)\bdomo\b", "DOMO"),
             (r"(?i)\btraveller'?s\s+tales\b|\btt\s+(games|fusion|odyssey)\b", "TT Games / Traveller's Tales"),
             (r"(?i)\bferal\s+interactive\b", "Feral Interactive"),
             (r"(?i)\baspyr\b", "Aspyr"),
+            (r"(?i)\b(?:ea\s+)?dice\b", "DICE"),
+            (r"(?i)\bbioware\b", "BioWare"),
+            (r"(?i)\brespawn\b", "Respawn Entertainment"),
+            (r"(?i)\bmaxis\b", "Maxis"),
+            (r"(?i)\bpopcap\b", "PopCap"),
+            (r"(?i)\bmachinegames\b", "MachineGames"),
+            (r"(?i)\btango\s*gameworks\b", "Tango Gameworks"),
+            (r"(?i)\binfinity\s*ward\b", "Infinity Ward"),
+            (r"(?i)\btreyarch\b", "Treyarch"),
+            (r"(?i)\bsledgehammer\b", "Sledgehammer Games"),
+            (r"(?i)\braven\s*software\b", "Raven Software"),
+            (r"(?i)\b(?:ryu\s+ga\s+gotoku|rgg)\s+studio\b", "RGG Studio"),
+            (r"(?i)\bnaughty\s*dog\b", "Naughty Dog"),
+            (r"(?i)\binsomniac\s*games\b", "Insomniac Games"),
+            (r"(?i)\bsanta\s*monica\s*studio\b", "Santa Monica Studio"),
+            (r"(?i)\bplayground\s*games\b", "Playground Games"),
+            (r"(?i)\bturn\s*10\b", "Turn 10"),
+            (r"(?i)\brocksteady\b", "Rocksteady"),
+            (r"(?i)\bnetherrealm\b", "NetherRealm"),
+            (r"(?i)\bmonolith\s*productions\b", "Monolith Productions"),
+            (r"(?i)\bgearbox\s*software\b", "Gearbox Software"),
+            (r"(?i)\bcodemasters\b", "Codemasters"),
+            (r"(?i)\bhumble\s*games\b", "Humble Games"),
+            (r"(?i)\bcurve\s*(games|digital)\b", "Curve Games"),
+            (r"(?i)\bnacon\b", "Nacon"),
+            (r"(?i)\bkalypso\s*media\b", "Kalypso Media"),
+            (r"(?i)\btinybuild\b", "tinyBuild"),
         ];
         let pats: Vec<&str> = defs.iter().map(|(p, _)| *p).collect();
         let names: Vec<&'static str> = defs.iter().map(|(_, n)| *n).collect();
@@ -2015,6 +2049,67 @@ pub fn normalize_studio(name: &str) -> String {
         cleaned
     } else {
         candidate.to_string()
+    }
+}
+
+/// Returns true when a Steam developer/publisher entry is explicitly tagged as a platform port
+/// (e.g. `"Feral Interactive (Mac)"`, `"Aspyr (Linux)"`, `"Virtual Programming (Linux)"`).
+fn is_platform_port_studio(raw: &str) -> bool {
+    static PORT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PORT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\((?:mac|macos|linux|windows|steamos)\)\s*$").unwrap()
+    });
+    re.is_match(raw.trim())
+}
+
+/// First-party / internal subsidiary studios that roll up into their parent group by default
+/// when `separate_subsidiary_studios == false`.
+fn subsidiary_parent_group(norm_studio: &str) -> Option<&'static str> {
+    match norm_studio {
+        "Firaxis Games" | "Hangar 13" | "Visual Concepts" | "Irrational Games" | "Cat Daddy Games" => {
+            Some("2K")
+        }
+        "DICE" | "BioWare" | "Respawn Entertainment" | "Maxis" | "PopCap" | "Criterion"
+        | "Criterion Games" | "Motive" | "Ghost Games" | "Visceral Games" => Some("EA"),
+        "id Software" | "Arkane Studios" | "MachineGames" | "Tango Gameworks"
+        | "ZeniMax Online" | "ZeniMax Online Studios" => Some("Bethesda / B社"),
+        "Infinity Ward" | "Treyarch" | "Sledgehammer Games" | "Raven Software" | "Beenox"
+        | "High Moon Studios" | "Toys for Bob" | "Vicarious Visions" => Some("Activision / 动视"),
+        "Creative Assembly" | "RGG Studio" | "ATLUS" | "Two Point Studios"
+        | "Sports Interactive" => Some("SEGA / 世嘉"),
+        "Naughty Dog" | "Insomniac Games" | "Santa Monica Studio" | "Guerrilla"
+        | "Guerrilla Games" | "Sucker Punch" | "Sucker Punch Productions" | "Bend Studio"
+        | "Housemarque" | "Nixxes" | "Nixxes Software" | "Polyphony Digital"
+        | "Bluepoint Games" => Some("PlayStation Studios"),
+        "Playground Games" | "Turn 10" | "Ninja Theory" | "Undead Labs" | "Compulsion Games"
+        | "343 Industries" | "Halo Studios" | "The Coalition" | "Mojang" | "Mojang Studios" => {
+            Some("Xbox Game Studios")
+        }
+        "Rocksteady" | "NetherRealm" | "Monolith Productions"
+        | "TT Games / Traveller's Tales" | "Avalanche Software" => Some("Warner Bros. / 华纳"),
+        "Massive Entertainment" | "RedLynx" | "Blue Byte" | "Nadeo" | "Ivory Tower" => {
+            Some("Ubisoft / 育碧")
+        }
+        "DOMO" => Some("大宇资讯 / Softstar"),
+        _ => None,
+    }
+}
+
+/// Studios acquired later in their history (with earlier titles published independently or by
+/// other publishers): roll up into the parent group ONLY on games actually published by that parent.
+fn contextual_subsidiary_parent(norm_studio: &str, pub_norms: &[String]) -> Option<&'static str> {
+    let target: &'static str = match norm_studio {
+        "Codemasters" => "EA",
+        "Obsidian / 黑曜石" | "inXile" | "inXile entertainment" | "Double Fine"
+        | "Double Fine Productions" => "Xbox Game Studios",
+        "Relic" | "Relic Entertainment" | "AMPLITUDE" | "Amplitude Studios" => "SEGA / 世嘉",
+        "Crystal Dynamics" | "Eidos-Montréal" | "Eidos-Montreal" => "Square Enix",
+        _ => return None,
+    };
+    if pub_norms.iter().any(|p| p == target) {
+        Some(target)
+    } else {
+        None
     }
 }
 
@@ -3653,20 +3748,37 @@ impl CategorizationEngine {
             if is_nsfw && self.config.exclude_nsfw_from_general {
                 continue;
             }
-            let creators = if !rec.developers.is_empty() {
-                &rec.developers
-            } else {
-                &rec.publishers
-            };
+            // Skip platform-tagged porting entries (e.g. `Feral Interactive (Mac)`, `Aspyr (Linux)`)
+            // whenever the game already has non-porting primary studios/publishers.
+            fn filter_ports(list: &[String]) -> Vec<&String> {
+                let has_primary = list.iter().any(|s| !is_platform_port_studio(s));
+                list.iter()
+                    .filter(|s| !has_primary || !is_platform_port_studio(s))
+                    .collect()
+            }
+            let effective_devs = filter_ports(&rec.developers);
+            let effective_pubs = filter_ports(&rec.publishers);
+            let pub_norms: Vec<String> = effective_pubs
+                .iter()
+                .map(|raw| normalize_studio(raw))
+                .filter(|s| !s.is_empty())
+                .collect();
+
             let mut seen_keys = HashSet::new();
-            for raw in creators {
-                let norm = normalize_studio(raw);
+            let mut register_studio = |mut norm: String| {
                 if norm.is_empty() {
-                    continue;
+                    return;
+                }
+                if !self.config.separate_subsidiary_studios {
+                    if let Some(parent) = subsidiary_parent_group(&norm)
+                        .or_else(|| contextual_subsidiary_parent(&norm, &pub_norms))
+                    {
+                        norm = parent.to_string();
+                    }
                 }
                 let key = canonical_studio_key(&norm);
                 if key.is_empty() {
-                    continue;
+                    return;
                 }
                 if seen_keys.insert(key.clone()) {
                     studio_apps.entry(key.clone()).or_default().insert(rec.app_id);
@@ -3676,6 +3788,13 @@ impl CategorizationEngine {
                         .entry(norm)
                         .or_insert(0) += 1;
                 }
+            };
+
+            for raw in effective_devs {
+                register_studio(normalize_studio(raw));
+            }
+            for norm_pub in pub_norms.clone() {
+                register_studio(norm_pub);
             }
         }
 

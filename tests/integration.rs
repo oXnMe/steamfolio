@@ -3959,7 +3959,9 @@ async fn test_developer_dedup_t2s_rules_and_bidirectional_search() {
     assert_eq!(find_col("[厂商] Feral Interactive"), vec![3013, 3014]);
     assert!(find_col("(Mac)").is_empty());
     assert!(find_col("(Linux)").is_empty());
-    assert_eq!(find_col("[厂商] TT Games / Traveller's Tales"), vec![3015, 3016]);
+    // Default `separate_subsidiary_studios = false` rolls TT Games / Traveller's Tales up into Warner Bros. / 华纳
+    assert_eq!(find_col("[厂商] Warner Bros. / 华纳"), vec![3015, 3016]);
+    assert!(find_col("TT Games").is_empty());
     assert_eq!(find_col("[厂商] GSC Game World"), vec![3017, 3018]);
     assert_eq!(find_col("[厂商] The Game Kitchen"), vec![3019, 3020]);
     assert_eq!(find_col("[系列] YOU DON'T KNOW JACK"), vec![3021, 3022]);
@@ -3968,9 +3970,10 @@ async fn test_developer_dedup_t2s_rules_and_bidirectional_search() {
     assert_eq!(find_col("[系列] Beholder"), vec![3001, 3002]);
     assert_eq!(find_col("[系列] 轩辕剑外传"), vec![3003, 3004]);
 
-    // Traditional publisher-hub Steam franchise filtered out
-    assert!(find_col("熱脈").is_empty());
-    assert!(find_col("热脉").is_empty());
+    // Traditional publisher-hub Steam franchise filtered out of `[系列]`, while properly grouped under `[厂商]` in Simplified!
+    assert!(find_col("[系列] 熱脈").is_empty());
+    assert!(find_col("[系列] 热脉").is_empty());
+    assert_eq!(find_col("[厂商] 热脉游戏"), vec![3009, 3010]);
 
     // Simplified series_aliases & custom_rules matched Traditional games
     assert_eq!(find_col("经典武侠自定义"), vec![3011, 3012]);
@@ -4017,4 +4020,175 @@ async fn test_developer_dedup_t2s_rules_and_bidirectional_search() {
     let ctxt = r_cols["result"]["content"][0]["text"].as_str().unwrap();
     let cpayload: serde_json::Value = serde_json::from_str(ctxt).unwrap();
     assert_eq!(cpayload["total"], 1);
+}
+
+#[test]
+fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
+    let mk = |id: u64, name: &str, devs: &[&str], pubs: &[&str]| -> GameRecord {
+        let mut r = GameRecord::new(id);
+        r.name = name.into();
+        r.developers = devs.iter().map(|s| s.to_string()).collect();
+        r.publishers = pubs.iter().map(|s| s.to_string()).collect();
+        r
+    };
+
+    let build_games = || {
+        let mut games = BTreeMap::new();
+        // 2K games across Firaxis (subsidiary), Hangar 13 (subsidiary), Gearbox (independent),
+        // Visual Concepts (subsidiary), Irrational (subsidiary), plus Mac/Linux port-house noise!
+        games.insert(
+            289070,
+            mk(
+                289070,
+                "Sid Meier's Civilization VI",
+                &["Firaxis Games", "Aspyr (Mac)", "Aspyr (Linux)"],
+                &["2K", "Aspyr (Mac)", "Aspyr (Linux)"],
+            ),
+        );
+        games.insert(
+            268500,
+            mk(
+                268500,
+                "XCOM 2",
+                &["Firaxis Games", "Feral Interactive (Mac)", "Feral Interactive (Linux)"],
+                &["2K", "Feral Interactive (Mac)"],
+            ),
+        );
+        games.insert(
+            397540,
+            mk(397540, "Borderlands 3", &["Gearbox Software"], &["2K"]),
+        );
+        games.insert(
+            49520,
+            mk(
+                49520,
+                "Borderlands 2",
+                &["Gearbox Software", "Aspyr (Mac)", "Aspyr (Linux)"],
+                &["2K", "Aspyr (Mac)"],
+            ),
+        );
+        games.insert(
+            1030840,
+            mk(1030840, "Mafia: Definitive Edition", &["Hangar 13"], &["2K"]),
+        );
+        games.insert(
+            8870,
+            mk(
+                8870,
+                "BioShock Infinite",
+                &["Irrational Games", "Virtual Programming (Linux)"],
+                &["2K"],
+            ),
+        );
+        games.insert(
+            1942660,
+            mk(1942660, "WWE 2K23", &["Visual Concepts"], &["2K"]),
+        );
+
+        // Bethesda subsidiaries: id Software + Arkane Studios
+        games.insert(
+            782330,
+            mk(782330, "DOOM Eternal", &["id Software"], &["Bethesda Softworks"]),
+        );
+        games.insert(
+            379720,
+            mk(379720, "DOOM", &["id Software"], &["Bethesda Softworks"]),
+        );
+        games.insert(
+            403640,
+            mk(403640, "Dishonored 2", &["Arkane Studios"], &["Bethesda Softworks"]),
+        );
+
+        // Contextual subsidiary (Codemasters): pre-EA DiRT stays Codemasters; EA-published F1 rolls up to EA!
+        games.insert(
+            421020,
+            mk(
+                421020,
+                "DiRT 4",
+                &["Codemasters", "Feral Interactive (Mac)", "Feral Interactive (Linux)"],
+                &["Codemasters", "Feral Interactive (Mac)"],
+            ),
+        );
+        games.insert(
+            310560,
+            mk(
+                310560,
+                "DiRT Rally",
+                &["Codemasters", "Feral Interactive (Mac)"],
+                &["Codemasters"],
+            ),
+        );
+        games.insert(
+            2488620,
+            mk(2488620, "F1 24", &["Codemasters"], &["Electronic Arts"]),
+        );
+        games.insert(
+            1238810,
+            mk(1238810, "Battlefield V", &["DICE"], &["Electronic Arts"]),
+        );
+        games
+    };
+
+    let run = |separate: bool| -> BTreeMap<String, Vec<u64>> {
+        let mut cfg = AppConfig::default();
+        cfg.min_developer_games = 2;
+        cfg.min_collection_size = 2;
+        cfg.separate_subsidiary_studios = separate;
+        for v in cfg.dimensions.values_mut() {
+            *v = false;
+        }
+        cfg.dimensions.insert("developer".into(), true);
+        let mut g = build_games();
+        CategorizationEngine::new(cfg)
+            .categorize(&mut g)
+            .into_iter()
+            .map(|p| (p.name, p.app_ids))
+            .collect()
+    };
+
+    // Mode 1: Default (`separate_subsidiary_studios = false`) — subsidiaries roll up cleanly into parent!
+    let collapsed = run(false);
+    let find = |map: &BTreeMap<String, Vec<u64>>, needle: &str| -> Vec<u64> {
+        map.iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    // ALL 7 2K games (including Borderlands 2/3, Mafia DE, BioShock Infinite, WWE 2K23, Civ VI, XCOM 2) are in `2K`!
+    assert_eq!(
+        find(&collapsed, "[厂商] 2K"),
+        vec![8870, 49520, 268500, 289070, 397540, 1030840, 1942660]
+    );
+    // Firaxis Games rolled up into 2K by default (not a separate collection)
+    assert!(find(&collapsed, "Firaxis").is_empty());
+    // Independent Gearbox Software STILL gets its own collection alongside 2K!
+    assert_eq!(find(&collapsed, "[厂商] Gearbox Software"), vec![49520, 397540]);
+    // Bethesda collects id Software + Arkane Studios cleanly
+    assert_eq!(
+        find(&collapsed, "[厂商] Bethesda / B社"),
+        vec![379720, 403640, 782330]
+    );
+    assert!(find(&collapsed, "id Software").is_empty());
+    // Codemasters: pre-EA DiRT stays Codemasters, EA-published F1 24 + Battlefield V roll up to EA!
+    assert_eq!(find(&collapsed, "[厂商] Codemasters"), vec![310560, 421020]);
+    assert_eq!(find(&collapsed, "[厂商] EA"), vec![1238810, 2488620]);
+    // Platform-port noise (Feral Mac/Linux, Aspyr Mac/Linux, Virtual Programming Linux) filtered out!
+    assert!(find(&collapsed, "Feral").is_empty());
+    assert!(find(&collapsed, "Aspyr").is_empty());
+    assert!(find(&collapsed, "Virtual Programming").is_empty());
+
+    // Mode 2: `separate_subsidiary_studios = true` — subsidiaries ALSO listed separately!
+    let separated = run(true);
+    assert_eq!(
+        find(&separated, "[厂商] 2K"),
+        vec![8870, 49520, 268500, 289070, 397540, 1030840, 1942660]
+    );
+    assert_eq!(find(&separated, "[厂商] Firaxis Games"), vec![268500, 289070]);
+    assert_eq!(find(&separated, "[厂商] id Software"), vec![379720, 782330]);
+    assert_eq!(find(&separated, "[厂商] Codemasters"), vec![310560, 421020, 2488620]);
+    assert_eq!(find(&separated, "[厂商] EA"), vec![1238810, 2488620]);
+    // Platform-port noise is STILL filtered out!
+    assert!(find(&separated, "Feral").is_empty());
+    assert!(find(&separated, "Aspyr").is_empty());
 }

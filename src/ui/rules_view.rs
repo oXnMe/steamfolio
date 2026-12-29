@@ -731,6 +731,23 @@ impl SteamFolioApp {
                         v_flex()
                             .gap(px(6.0))
                             .child(iso_row(
+                                "sw-sep-sub-studios",
+                                lang.t(
+                                    "旗下工作室单独列出（关闭时默认归并至母公司，如 Firaxis → 2K、id/Arkane → B社、DICE/BioWare → EA）",
+                                    "旗下工作室單獨列出（關閉時預設歸併至母公司，如 Firaxis → 2K、id/Arkane → B社、DICE/BioWare → EA）",
+                                    "List subsidiary studios separately (when off, roll up into parent group e.g. Firaxis → 2K, id/Arkane → Bethesda)",
+                                ),
+                                self.config.separate_subsidiary_studios,
+                                Box::new(cx.listener(|this, checked, window, cx| {
+                                    this.apply_config_patch(
+                                        json!({"separate_subsidiary_studios": *checked}),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            ))
+                            .child(iso_row(
                                 "sw-ex-nsfw",
                                 lang.t(
                                     "成人 / R18 游戏独立隔离（不混入常规题材，不误伤主流大作）",
