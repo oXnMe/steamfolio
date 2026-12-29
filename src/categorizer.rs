@@ -1531,15 +1531,18 @@ fn match_known_series_checked(
     fallback_unverified
 }
 
-/// Normalize developer/publisher strings for cross-check matching: lowercase + collapse punctuation/hyphens
-/// so `"Io-Interactive A/S"` matches `"io interactive"` and `"CD-PROJEKT RED"` matches `"cd projekt"`.
+/// Normalize developer/publisher strings for cross-check matching: decode HTML entities,
+/// fold Traditional -> Simplified Chinese, lowercase, and collapse punctuation/hyphens
+/// so `"Io-Interactive A/S"` matches `"io interactive"`, `"大宇資訊"` matches `"大宇资讯"`,
+/// and `"熱脈遊戲"` matches `"热脉游戏"`.
 fn normalize_studio_token(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let decoded = decode_series_label(raw);
+    let mut out = String::with_capacity(decoded.len());
     let mut prev_space = false;
-    for ch in raw.chars() {
-        let low = ch.to_ascii_lowercase();
-        if low.is_alphanumeric() || !low.is_ascii() {
-            out.push(low);
+    for ch in decoded.chars() {
+        let folded = crate::zh_conv::to_simplified_char(ch).to_ascii_lowercase();
+        if folded.is_alphanumeric() || !folded.is_ascii() {
+            out.push(folded);
             prev_space = false;
         } else if !prev_space && !out.is_empty() {
             out.push(' ');
@@ -1734,6 +1737,7 @@ fn match_studio_alias(text: &str) -> Option<&'static str> {
             (r"(?i)\bgamera\s*games\b", "Gamera Games"),
             (r"(?i)\b505\s*games\b", "505 Games"),
             (r"(?i)\bcoffee\s*stain\b", "Coffee Stain"),
+            (r"(?i)\bio[\s\-]*interactive\b", "IO Interactive"),
         ];
         let pats: Vec<&str> = defs.iter().map(|(p, _)| *p).collect();
         let names: Vec<&'static str> = defs.iter().map(|(_, n)| *n).collect();
@@ -1916,6 +1920,7 @@ pub fn extract_title_stem(name: &str) -> String {
     static EDITION_RE: OnceLock<Regex> = OnceLock::new();
     static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
     static TAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static CJK_TAIL_RE: OnceLock<Regex> = OnceLock::new();
     static NUM_RE: OnceLock<Regex> = OnceLock::new();
     static WS_RE: OnceLock<Regex> = OnceLock::new();
 
@@ -1925,6 +1930,9 @@ pub fn extract_title_stem(name: &str) -> String {
     let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"\s*[:：]\s*|\s+[–—-]\s+").unwrap());
     let tail_re = TAIL_RE.get_or_init(|| {
         Regex::new(r"(?i)\s+(?:[IVX]{1,4}|\d{1,2}|zero|origins?|returns?|reborn|reloaded)$").unwrap()
+    });
+    let cjk_tail_re = CJK_TAIL_RE.get_or_init(|| {
+        Regex::new(r"(?i)([\p{Han}]{2,})(?:\s*(?:\d{1,2}|[IVX]{1,4}|SP|XX))$").unwrap()
     });
     let num_re = NUM_RE.get_or_init(|| Regex::new(r"\s+\d+$").unwrap());
     let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s+").unwrap());
@@ -1939,6 +1947,7 @@ pub fn extract_title_stem(name: &str) -> String {
         s = parts[0].trim().to_string();
     }
     s = tail_re.replace_all(&s, "").trim().to_string();
+    s = cjk_tail_re.replace(&s, "$1").trim().to_string();
     s = num_re.replace_all(&s, "").trim().to_string();
     s = ws_re.replace_all(&s, " ").trim_matches(|c| matches!(c, ' ' | '-' | ':' | '_')).to_string();
     s
@@ -1950,7 +1959,8 @@ pub fn normalize_studio(name: &str) -> String {
         Regex::new(r"(?i),?\s*\b(inc\.?|ltd\.?|llc\.?|corp\.?|co\.?,?\s*ltd\.?|gmbh|s\.a\.|interactive|entertainment|studios?|games?)\b\.?").unwrap()
     });
 
-    let raw = name.trim();
+    let decoded = decode_series_label(name);
+    let raw = decoded.trim();
     if raw.is_empty() {
         return String::new();
     }
@@ -1966,6 +1976,15 @@ pub fn normalize_studio(name: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+/// Script-, case-, and punctuation-insensitive merge key for studio/developer clustering
+/// and same-creator validation (`"ALAWAR"` == `"Alawar"`, `"大宇資訊"` == `"大宇资讯"`,
+/// `"Io-Interactive A/S"` == `"IO Interactive A/S"`).
+fn canonical_studio_key(raw: &str) -> String {
+    let norm = normalize_studio(raw);
+    let tok = normalize_studio_token(&norm);
+    strip_publisher_suffixes(&tok)
 }
 
 pub struct CategorizationEngine {
@@ -2061,8 +2080,16 @@ impl CategorizationEngine {
                         regex,
                         tags_any_low: rule.tags_any.iter().map(|s| s.to_lowercase()).collect(),
                         tags_all_low: rule.tags_all.iter().map(|s| s.to_lowercase()).collect(),
-                        devs_any_low: rule.developers_any.iter().map(|s| s.to_lowercase()).collect(),
-                        pubs_any_low: rule.publishers_any.iter().map(|s| s.to_lowercase()).collect(),
+                        devs_any_low: rule
+                            .developers_any
+                            .iter()
+                            .map(|s| crate::zh_conv::fold_search_text(s))
+                            .collect(),
+                        pubs_any_low: rule
+                            .publishers_any
+                            .iter()
+                            .map(|s| crate::zh_conv::fold_search_text(s))
+                            .collect(),
                     }
                 })
                 .collect()
@@ -3106,7 +3133,7 @@ impl CategorizationEngine {
             eligible_ids.push(rec.app_id);
 
             let combined = format!("{} {}", rec.name, rec.localized_name);
-            let combined_low = combined.to_lowercase();
+            let combined_folded = crate::zh_conv::fold_search_text(&combined);
             let creators_low: Vec<String> = rec
                 .developers
                 .iter()
@@ -3116,16 +3143,15 @@ impl CategorizationEngine {
                 .collect();
             let mut matched: Option<(String, bool)> = None;
 
-            // 0. User-defined zero-regex Series Keyword Aliases (highest priority!)
+            // 0. User-defined zero-regex Series Keyword Aliases (highest priority, T2S + case-insensitive!)
             for alias in &self.config.series_aliases {
                 if alias.series_name.trim().is_empty() || alias.keywords.is_empty() {
                     continue;
                 }
-                if alias
-                    .keywords
-                    .iter()
-                    .any(|kw| !kw.trim().is_empty() && combined_low.contains(&kw.trim().to_lowercase()))
-                {
+                if alias.keywords.iter().any(|kw| {
+                    let kw_f = crate::zh_conv::fold_search_text(kw.trim());
+                    !kw_f.is_empty() && combined_folded.contains(&kw_f)
+                }) {
                     matched = Some((alias.series_name.trim().to_string(), true));
                     break;
                 }
@@ -3288,7 +3314,7 @@ impl CategorizationEngine {
                                 .developers
                                 .first()
                                 .or_else(|| first_rec.publishers.first())
-                                .map(|d| normalize_studio(d).to_lowercase())
+                                .map(|d| canonical_studio_key(d))
                                 .unwrap_or_default();
                             if !studio.is_empty() {
                                 prefix_groups
@@ -3323,6 +3349,195 @@ impl CategorizationEngine {
             }
         }
 
+        // 5.5. Global Traditional/Simplified Chinese & case-insensitive series bucket consolidation!
+        //      Automatically merges script variants like `風色幻想` + `风色幻想`, `軒轅劍` + `轩辕剑`,
+        //      or `Dungeons & Dragons` + `dungeons & dragons` across Steam/Wiki/stem sources.
+        let prefer_trad =
+            crate::i18n::UiLang::from_code(&self.config.language) == crate::i18n::UiLang::ZhTw;
+
+        let bucket_creators = |ids: &[u64]| -> HashSet<String> {
+            let mut set = HashSet::new();
+            for aid in ids {
+                if let Some(r) = games.get(aid) {
+                    for d in r.developers.iter().chain(r.publishers.iter()) {
+                        let norm = normalize_studio_token(d);
+                        if !norm.is_empty() {
+                            set.insert(norm);
+                        }
+                    }
+                }
+            }
+            set
+        };
+
+        let mut folded_groups: HashMap<String, Vec<(String, bool, Vec<u64>)>> = HashMap::new();
+        for (raw_key, ids) in buckets {
+            let (is_stem, display) = if let Some(s) = raw_key.strip_prefix("__stem__:") {
+                (true, s.to_string())
+            } else {
+                (false, raw_key)
+            };
+            let mkey = crate::zh_conv::canonical_series_merge_key(&display);
+            if mkey.is_empty() {
+                continue;
+            }
+            folded_groups
+                .entry(mkey)
+                .or_default()
+                .push((display, is_stem, ids));
+        }
+
+        let pick_best_display = |entries: &[(String, bool, Vec<u64>)]| -> String {
+            entries
+                .iter()
+                .min_by(|(da, sa, ia), (db, sb, ib)| {
+                    let ta = crate::zh_conv::traditional_char_count(da);
+                    let tb = crate::zh_conv::traditional_char_count(db);
+                    let script_ord = if prefer_trad { tb.cmp(&ta) } else { ta.cmp(&tb) };
+                    script_ord
+                        .then_with(|| sa.cmp(sb)) // authoritative (false) before stem (true)
+                        .then_with(|| ib.len().cmp(&ia.len()))
+                        .then_with(|| da.cmp(db))
+                })
+                .map(|(d, _, _)| d.clone())
+                .unwrap_or_default()
+        };
+
+        let mut merged_buckets: HashMap<String, Vec<u64>> = HashMap::new();
+        for (mkey, entries) in folded_groups {
+            let (auth_entries, stem_entries): (Vec<_>, Vec<_>) =
+                entries.into_iter().partition(|(_, is_stem, _)| !*is_stem);
+
+            if auth_entries.is_empty() {
+                // Pure stem buckets: merge all T2S/case variants into one `__stem__:` bucket
+                let best_name = pick_best_display(&stem_entries);
+                let mut all_ids: Vec<u64> =
+                    stem_entries.into_iter().flat_map(|(_, _, ids)| ids).collect();
+                all_ids.sort_unstable();
+                all_ids.dedup();
+                merged_buckets.insert(format!("__stem__:{}", best_name), all_ids);
+            } else if stem_entries.is_empty() {
+                // Pure authoritative buckets: merge all T2S/case variants
+                let best_name = pick_best_display(&auth_entries);
+                let mut all_ids: Vec<u64> =
+                    auth_entries.into_iter().flat_map(|(_, _, ids)| ids).collect();
+                all_ids.sort_unstable();
+                all_ids.dedup();
+                merged_buckets.insert(best_name, all_ids);
+            } else {
+                // Mixed authoritative + stem buckets sharing the same folded key:
+                // merge stem entries that share a creator with the authoritative bucket OR have >= 3 CJK chars.
+                let mut auth_ids: Vec<u64> =
+                    auth_entries.iter().flat_map(|(_, _, ids)| ids.iter().copied()).collect();
+                let auth_creators = bucket_creators(&auth_ids);
+                let is_distinct_cjk = crate::zh_conv::cjk_char_count(&mkey) >= 3;
+
+                let mut merged_display_pool = auth_entries;
+                let mut leftover_stems: Vec<(String, bool, Vec<u64>)> = Vec::new();
+                for (disp, is_stem, ids) in stem_entries {
+                    let s_creators = bucket_creators(&ids);
+                    let shares_creator = !auth_creators.is_empty()
+                        && auth_creators.iter().any(|c| s_creators.contains(c));
+                    if shares_creator || is_distinct_cjk {
+                        auth_ids.extend(ids.iter().copied());
+                        merged_display_pool.push((disp, is_stem, ids));
+                    } else {
+                        leftover_stems.push((disp, is_stem, ids));
+                    }
+                }
+                let best_auth = pick_best_display(&merged_display_pool);
+                auth_ids.sort_unstable();
+                auth_ids.dedup();
+                merged_buckets.insert(best_auth, auth_ids);
+
+                if !leftover_stems.is_empty() {
+                    let best_stem = pick_best_display(&leftover_stems);
+                    let mut stem_ids: Vec<u64> = leftover_stems
+                        .into_iter()
+                        .flat_map(|(_, _, ids)| ids)
+                        .collect();
+                    stem_ids.sort_unstable();
+                    stem_ids.dedup();
+                    merged_buckets.insert(format!("__stem__:{}", best_stem), stem_ids);
+                }
+            }
+        }
+
+        // 5.6. Merge monolingual buckets into matching bilingual `Chinese / English` authoritative buckets
+        //      when they share a creator (e.g. `風色幻想` + `风色幻想 / Wind Fantasy`), and upgrade
+        //      the bilingual side's script if the absorbed monolingual bucket matches the active UI language better.
+        let mut bilingual_targets: Vec<(String, String, String, HashSet<String>)> = merged_buckets
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__stem__:") && k.contains(" / "))
+            .filter_map(|(k, ids)| {
+                let (left, right) = k.split_once(" / ")?;
+                let lk = crate::zh_conv::canonical_series_merge_key(left);
+                let rk = crate::zh_conv::canonical_series_merge_key(right);
+                Some((k.clone(), lk, rk, bucket_creators(ids)))
+            })
+            .collect();
+
+        let all_keys: Vec<String> = merged_buckets.keys().cloned().collect();
+        for key in all_keys {
+            if key.contains(" / ") {
+                continue;
+            }
+            let disp = key.strip_prefix("__stem__:").unwrap_or(&key).to_string();
+            let mkey = crate::zh_conv::canonical_series_merge_key(&disp);
+            let is_cjk3 = crate::zh_conv::cjk_char_count(&mkey) >= 3;
+            let is_long = mkey.chars().count() >= 5;
+            if !is_cjk3 && !is_long {
+                continue;
+            }
+            let Some(ids) = merged_buckets.get(&key) else { continue };
+            let src_creators = bucket_creators(ids);
+            let target_idx = bilingual_targets.iter().position(|(tk, lk, rk, t_creators)| {
+                tk != &key
+                    && (mkey == *lk || mkey == *rk)
+                    && (is_cjk3
+                        || (!src_creators.is_empty()
+                            && src_creators.iter().any(|c| t_creators.contains(c))))
+            });
+            if let Some(idx) = target_idx {
+                let (target_key, lk, _, _) = &bilingual_targets[idx];
+                let old_key = target_key.clone();
+                let matched_left = mkey == *lk;
+                if let Some(moved_ids) = merged_buckets.remove(&key) {
+                    if let Some(mut dst_ids) = merged_buckets.remove(&old_key) {
+                        dst_ids.extend(moved_ids);
+                        dst_ids.sort_unstable();
+                        dst_ids.dedup();
+
+                        // Prefer active UI language's script on the matched side of `left / right`
+                        let mut final_key = old_key.clone();
+                        if matched_left {
+                            if let Some((left, right)) = old_key.split_once(" / ") {
+                                let t_old = crate::zh_conv::traditional_char_count(left);
+                                let t_new = crate::zh_conv::traditional_char_count(&disp);
+                                let upgrade = if prefer_trad {
+                                    t_new > t_old
+                                } else {
+                                    t_new < t_old
+                                };
+                                if upgrade {
+                                    final_key = format!("{} / {}", disp, right);
+                                }
+                            }
+                        }
+                        if final_key != old_key {
+                            bilingual_targets[idx].0 = final_key.clone();
+                        }
+                        let entry = merged_buckets.entry(final_key).or_default();
+                        entry.extend(dst_ids);
+                        entry.sort_unstable();
+                        entry.dedup();
+                    }
+                }
+            }
+        }
+
+        let buckets = merged_buckets;
+
         let min_size = self.config.min_series_size.max(2);
         let mut out = HashMap::new();
 
@@ -3338,9 +3553,9 @@ impl CategorizationEngine {
                     if let Some(r) = games.get(aid) {
                         let mut per_game: HashSet<String> = HashSet::new();
                         for d in r.developers.iter().chain(r.publishers.iter()) {
-                            let norm = normalize_studio(d);
-                            if !norm.is_empty() && per_game.insert(norm.clone()) {
-                                if !seen_creators.insert(norm) {
+                            let ckey = canonical_studio_key(d);
+                            if !ckey.is_empty() && per_game.insert(ckey.clone()) {
+                                if !seen_creators.insert(ckey) {
                                     shared_creator = true;
                                 }
                             }
@@ -3372,7 +3587,13 @@ impl CategorizationEngine {
         games: &BTreeMap<u64, GameRecord>,
         game_flags: &HashMap<u64, (bool, Option<&'static str>)>,
     ) -> HashMap<u64, Vec<String>> {
+        let prefer_trad =
+            crate::i18n::UiLang::from_code(&self.config.language) == crate::i18n::UiLang::ZhTw;
+        // Group studios by script-, case-, and punctuation-insensitive `canonical_studio_key`
+        // so `ALAWAR` + `Alawar`, `大宇資訊` + `大宇资讯`, and `Io-Interactive A/S` + `IO Interactive A/S`
+        // unify cleanly into one developer collection!
         let mut studio_apps: HashMap<String, HashSet<u64>> = HashMap::new();
+        let mut display_votes: HashMap<String, HashMap<String, usize>> = HashMap::new();
         for rec in games.values() {
             let (is_nsfw, non_game_kind) = game_flags
                 .get(&rec.app_id)
@@ -3389,21 +3610,64 @@ impl CategorizationEngine {
             } else {
                 &rec.publishers
             };
-            let mut seen = HashSet::new();
+            let mut seen_keys = HashSet::new();
             for raw in creators {
                 let norm = normalize_studio(raw);
-                if !norm.is_empty() && seen.insert(norm.clone()) {
-                    studio_apps.entry(norm).or_default().insert(rec.app_id);
+                if norm.is_empty() {
+                    continue;
+                }
+                let key = canonical_studio_key(&norm);
+                if key.is_empty() {
+                    continue;
+                }
+                if seen_keys.insert(key.clone()) {
+                    studio_apps.entry(key.clone()).or_default().insert(rec.app_id);
+                    *display_votes
+                        .entry(key)
+                        .or_default()
+                        .entry(norm)
+                        .or_insert(0) += 1;
                 }
             }
         }
 
+        let is_all_caps_ascii = |s: &str| -> bool {
+            let mut has_alpha = false;
+            for c in s.chars() {
+                if c.is_ascii_alphabetic() {
+                    has_alpha = true;
+                    if c.is_ascii_lowercase() {
+                        return false;
+                    }
+                }
+            }
+            has_alpha
+        };
+
         let min_cnt = self.config.min_developer_games.max(2);
         let mut out: HashMap<u64, Vec<String>> = HashMap::new();
-        for (studio, aids) in studio_apps {
+        for (key, aids) in studio_apps {
             if aids.len() >= min_cnt {
+                let best_display = display_votes
+                    .get(&key)
+                    .and_then(|votes| {
+                        votes
+                            .iter()
+                            .min_by(|(da, ca), (db, cb)| {
+                                let ta = crate::zh_conv::traditional_char_count(da);
+                                let tb = crate::zh_conv::traditional_char_count(db);
+                                let script_ord =
+                                    if prefer_trad { tb.cmp(&ta) } else { ta.cmp(&tb) };
+                                script_ord
+                                    .then_with(|| is_all_caps_ascii(da).cmp(&is_all_caps_ascii(db)))
+                                    .then_with(|| cb.cmp(ca))
+                                    .then_with(|| da.cmp(db))
+                            })
+                            .map(|(d, _)| d.clone())
+                    })
+                    .unwrap_or(key);
                 for aid in aids {
-                    out.entry(aid).or_default().push(studio.clone());
+                    out.entry(aid).or_default().push(best_display.clone());
                 }
             }
         }
@@ -3472,7 +3736,8 @@ impl CategorizationEngine {
                 return false;
             };
             let hay = format!("{} {}", rec.name, rec.localized_name);
-            if !re.is_match(&hay) {
+            let hay_simp = crate::zh_conv::to_simplified(&hay);
+            if !re.is_match(&hay) && !re.is_match(&hay_simp) {
                 return false;
             }
         }
@@ -3503,16 +3768,16 @@ impl CategorizationEngine {
 
         if !crule.devs_any_low.is_empty() {
             has_any = true;
-            let devs_low = rec.developers.join(" ").to_lowercase();
-            if !crule.devs_any_low.iter().any(|d| devs_low.contains(d.as_str())) {
+            let devs_folded = crate::zh_conv::fold_search_text(&rec.developers.join(" "));
+            if !crule.devs_any_low.iter().any(|d| devs_folded.contains(d.as_str())) {
                 return false;
             }
         }
 
         if !crule.pubs_any_low.is_empty() {
             has_any = true;
-            let pubs_low = rec.publishers.join(" ").to_lowercase();
-            if !crule.pubs_any_low.iter().any(|p| pubs_low.contains(p.as_str())) {
+            let pubs_folded = crate::zh_conv::fold_search_text(&rec.publishers.join(" "));
+            if !crule.pubs_any_low.iter().any(|p| pubs_folded.contains(p.as_str())) {
                 return false;
             }
         }

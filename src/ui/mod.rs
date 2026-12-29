@@ -2746,33 +2746,34 @@ impl SteamFolioApp {
         let mut col_idx: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.all_collections.len());
         for (i, g) in games.iter().enumerate() {
             let disp_low = g.display_name_for(&lang_code).to_lowercase();
-            let mut primary = String::with_capacity(disp_low.len() + g.name.len() + 20);
-            primary.push_str(&disp_low);
+            let disp_folded = crate::zh_conv::fold_search_text(&disp_low);
+            let mut primary = String::with_capacity(disp_folded.len() + g.name.len() + 20);
+            primary.push_str(&disp_folded);
             primary.push('\x1f');
             if !g.name.is_empty() {
-                primary.push_str(&g.name.to_lowercase());
+                primary.push_str(&crate::zh_conv::fold_search_text(&g.name));
                 primary.push('\x1f');
             }
             if !g.localized_name.is_empty() {
-                primary.push_str(&g.localized_name.to_lowercase());
+                primary.push_str(&crate::zh_conv::fold_search_text(&g.localized_name));
                 primary.push('\x1f');
             }
             primary.push_str(&g.app_id.to_string());
 
             let mut secondary = String::with_capacity(64);
             for d in &g.developers {
-                secondary.push_str(&d.to_lowercase());
+                secondary.push_str(&crate::zh_conv::fold_search_text(d));
                 secondary.push('\x1f');
             }
             for c in &g.assigned_categories {
-                secondary.push_str(&c.to_lowercase());
+                secondary.push_str(&crate::zh_conv::fold_search_text(c));
                 secondary.push('\x1f');
                 col_idx.entry(c.clone()).or_default().push(i);
             }
 
             let mut tags = String::with_capacity(64);
             for t in g.tags.keys() {
-                tags.push_str(&t.to_lowercase());
+                tags.push_str(&crate::zh_conv::fold_search_text(t));
                 tags.push('\x1f');
             }
 
@@ -2815,27 +2816,17 @@ impl SteamFolioApp {
     }
 
     pub fn rebuild_filtered_collections(&mut self, cx: &App) {
-        let q = self
-            .col_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let q = crate::zh_conv::fold_search_text(self.col_search_input.read(cx).value().trim());
         self.filtered_collections = self
             .all_collections
             .iter()
-            .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q))
+            .filter(|c| q.is_empty() || crate::zh_conv::fold_search_text(&c.name).contains(&q))
             .cloned()
             .collect();
     }
 
     pub fn rebuild_filtered_games(&mut self, cx: &App) {
-        let q = self
-            .game_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let q = crate::zh_conv::fold_search_text(self.game_search_input.read(cx).value().trim());
         let flt = self.game_filter;
         let sort_field = self.game_sort_field;
         let sort_asc = self.game_sort_asc;
@@ -4455,7 +4446,7 @@ impl SteamFolioApp {
             let entity = entity.clone();
             let query_inp = query_inp.clone();
             let mode = mode.clone();
-            let q = query_inp.read(cx).value().trim().to_lowercase();
+            let q = crate::zh_conv::fold_search_text(query_inp.read(cx).value().trim());
 
             let app = entity.read(cx);
             let live_lang = app.ui_lang();
@@ -4492,7 +4483,7 @@ impl SteamFolioApp {
                 })
                 .filter(|c| {
                     q.is_empty()
-                        || c.name.to_lowercase().contains(&q)
+                        || crate::zh_conv::fold_search_text(&c.name).contains(&q)
                         || c.dimension.to_lowercase().contains(&q)
                 })
                 .map(|c| {
@@ -5303,12 +5294,9 @@ impl SteamFolioApp {
             .get(&app_key)
             .map(|v| v.iter().map(|s| s.as_str()).collect())
             .unwrap_or_default();
-        let existing_query = self
-            .inspector_existing_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let existing_query = crate::zh_conv::fold_search_text(
+            self.inspector_existing_search_input.read(cx).value().trim(),
+        );
         let total_unassigned_existing = self
             .all_collections
             .iter()
@@ -5320,7 +5308,7 @@ impl SteamFolioApp {
             .filter(|c| !assigned_set.contains(c.name.as_str()))
             .filter(|c| {
                 existing_query.is_empty()
-                    || c.name.to_lowercase().contains(&existing_query)
+                    || crate::zh_conv::fold_search_text(&c.name).contains(&existing_query)
                     || c.dimension.to_lowercase().contains(&existing_query)
             })
             .map(|c| {
@@ -6568,7 +6556,7 @@ impl SteamFolioApp {
         window.open_dialog(cx, move |dialog, _window, cx| {
             let entity = entity.clone();
             let query_inp = query_inp.clone();
-            let q = query_inp.read(cx).value().trim().to_lowercase();
+            let q = crate::zh_conv::fold_search_text(query_inp.read(cx).value().trim());
             let live_lang = entity.read(cx).ui_lang();
 
             enum CmdAction {
@@ -6602,8 +6590,8 @@ impl SteamFolioApp {
 
             for (icon, title, meta, kw, act) in base_cmds {
                 if q.is_empty()
-                    || title.to_lowercase().contains(&q)
-                    || kw.to_lowercase().contains(&q)
+                    || crate::zh_conv::fold_search_text(title).contains(&q)
+                    || crate::zh_conv::fold_search_text(kw).contains(&q)
                 {
                     results.push((icon, title.into(), meta.into(), act));
                 }
@@ -6615,7 +6603,7 @@ impl SteamFolioApp {
                 for col in app
                     .all_collections
                     .iter()
-                    .filter(|c| c.name.to_lowercase().contains(&q))
+                    .filter(|c| crate::zh_conv::fold_search_text(&c.name).contains(&q))
                     .take(6)
                 {
                     results.push((

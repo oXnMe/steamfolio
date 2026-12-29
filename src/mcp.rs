@@ -477,18 +477,18 @@ async fn execute_tool(
 
         "query_games" => {
             let filter = args.get("filter").and_then(|v| v.as_str()).unwrap_or("all");
-            let col_filter = args
-                .get("collection")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let search = args
-                .get("search")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
+            let col_filter = crate::zh_conv::fold_search_text(
+                args.get("collection")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim(),
+            );
+            let search = crate::zh_conv::fold_search_text(
+                args.get("search")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim(),
+            );
             let sort_by = args
                 .get("sort_by")
                 .and_then(|v| v.as_str())
@@ -526,26 +526,35 @@ async fn execute_tool(
                     && !g
                         .assigned_categories
                         .iter()
-                        .any(|c| c.to_lowercase().contains(&col_filter))
+                        .any(|c| crate::zh_conv::fold_search_text(c).contains(&col_filter))
                 {
                     continue;
                 }
                 let tier = if search.is_empty() {
                     0u8
-                } else if g.display_name().to_lowercase().contains(&search)
-                    || g.name.to_lowercase().contains(&search)
-                    || g.localized_name.to_lowercase().contains(&search)
+                } else if crate::zh_conv::fold_search_text(&g.display_name()).contains(&search)
+                    || crate::zh_conv::fold_search_text(&g.name).contains(&search)
+                    || crate::zh_conv::fold_search_text(&g.localized_name).contains(&search)
                     || g.app_id.to_string().contains(&search)
                 {
                     0u8
-                } else if g.developers.iter().any(|d| d.to_lowercase().contains(&search))
-                    || g.publishers.iter().any(|p| p.to_lowercase().contains(&search))
+                } else if g
+                    .developers
+                    .iter()
+                    .any(|d| crate::zh_conv::fold_search_text(d).contains(&search))
+                    || g.publishers
+                        .iter()
+                        .any(|p| crate::zh_conv::fold_search_text(p).contains(&search))
                     || g.assigned_categories
                         .iter()
-                        .any(|c| c.to_lowercase().contains(&search))
+                        .any(|c| crate::zh_conv::fold_search_text(c).contains(&search))
                 {
                     1u8
-                } else if g.tags.keys().any(|t| t.to_lowercase().contains(&search)) {
+                } else if g
+                    .tags
+                    .keys()
+                    .any(|t| crate::zh_conv::fold_search_text(t).contains(&search))
+                {
                     2u8
                 } else {
                     continue;
@@ -638,12 +647,12 @@ async fn execute_tool(
                 .unwrap_or("")
                 .trim();
             let max_count = args.get("max_count").and_then(|v| v.as_u64()).map(|n| n as usize);
-            let search = args
-                .get("search")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
+            let search = crate::zh_conv::fold_search_text(
+                args.get("search")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim(),
+            );
 
             let st = service.state.read().unwrap();
             let list: Vec<Value> = st
@@ -651,7 +660,7 @@ async fn execute_tool(
                 .iter()
                 .filter(|p| dim.is_empty() || p.dimension == dim)
                 .filter(|p| max_count.map(|m| p.app_ids.len() <= m).unwrap_or(true))
-                .filter(|p| search.is_empty() || p.name.to_lowercase().contains(&search))
+                .filter(|p| search.is_empty() || crate::zh_conv::fold_search_text(&p.name).contains(&search))
                 .map(|p| {
                     let sample_names: Vec<String> = p
                         .app_ids

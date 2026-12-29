@@ -3079,7 +3079,11 @@ pub fn apply_wiki_payload(rec: &mut GameRecord, data: &Value) {
     };
 
     let series_en = get_str_vec("series");
-    let series_zh = get_str_vec("series_zh");
+    let mut series_zh = get_str_vec("series_zh");
+
+    // Prefer Simplified Chinese Wikidata labels (zh-hans / zh-cn) ahead of Traditional (zh)
+    // since GROUP_CONCAT returns language variants in arbitrary order.
+    series_zh.sort_by_key(|s| crate::zh_conv::traditional_char_count(s));
 
     // Combine Chinese + English series labels cleanly so unknown series still display in Chinese!
     if !series_en.is_empty() && !series_zh.is_empty() {
@@ -3094,7 +3098,7 @@ pub fn apply_wiki_payload(rec: &mut GameRecord, data: &Value) {
             rec.wiki_series.push(combined);
         }
     }
-    for s in series_en.into_iter().chain(series_zh.into_iter()) {
+    for s in series_zh.into_iter().chain(series_en.into_iter()) {
         if !rec.wiki_series.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
             rec.wiki_series.push(s);
         }

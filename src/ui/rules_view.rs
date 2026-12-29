@@ -2253,12 +2253,9 @@ impl SteamFolioApp {
             );
 
         // Right Column: Live Dry-Run Diff Preview + Safe Apply / Clear Managed
-        let q = self
-            .sort_diff_search_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let q = crate::zh_conv::fold_search_text(
+            self.sort_diff_search_input.read(cx).value().trim(),
+        );
         let filtered_indices: Vec<usize> = self
             .sort_diff
             .items
@@ -2266,10 +2263,10 @@ impl SteamFolioApp {
             .enumerate()
             .filter(|(_, it)| {
                 q.is_empty()
-                    || it.display_name.to_lowercase().contains(&q)
-                    || it.english_name.to_lowercase().contains(&q)
-                    || it.new_sort_as.to_lowercase().contains(&q)
-                    || it.old_sort_as.to_lowercase().contains(&q)
+                    || crate::zh_conv::fold_search_text(&it.display_name).contains(&q)
+                    || crate::zh_conv::fold_search_text(&it.english_name).contains(&q)
+                    || crate::zh_conv::fold_search_text(&it.new_sort_as).contains(&q)
+                    || crate::zh_conv::fold_search_text(&it.old_sort_as).contains(&q)
                     || it.app_id.to_string().contains(&q)
             })
             .map(|(i, _)| i)

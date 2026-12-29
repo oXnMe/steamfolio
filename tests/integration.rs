@@ -3705,3 +3705,265 @@ fn test_series_parent_appid_inheritance_for_mods_and_rtx_remasters() {
     assert!(find_series("Portal 2").is_empty());
     assert!(find_series("505 Games").is_empty());
 }
+
+#[test]
+fn test_series_global_traditional_simplified_chinese_consolidation() {
+    let mk = |id: u64, en: &str, zh: &str, dev: &str| -> GameRecord {
+        let mut r = GameRecord::new(id);
+        r.name = en.into();
+        r.localized_name = zh.into();
+        if !dev.is_empty() {
+            r.developers.push(dev.into());
+        }
+        r
+    };
+
+    let build_games = || {
+        let mut games = BTreeMap::new();
+        // 1. Exact user scenario: 風色幻想 (2, Traditional) + 风色幻想 (6, Simplified) -> 8 unified!
+        let mut wf1 = mk(1985010, "風色幻想SP", "風色幻想SP", "弘煜科技");
+        wf1.steam_franchises.push("風色幻想".into());
+        games.insert(1985010, wf1);
+        let mut wf2 = mk(1985020, "風色幻想XX", "風色幻想XX", "弘煜科技");
+        wf2.steam_franchises.push("風色幻想".into());
+        games.insert(1985020, wf2);
+        for (idx, id) in [1985030u64, 1985040, 1985050, 1985060, 1985070, 1985080]
+            .into_iter()
+            .enumerate()
+        {
+            let title = format!("风色幻想{}", idx + 1);
+            games.insert(id, mk(id, &title, &title, "弘煜科技"));
+        }
+
+        // 2. Bilingual + monolingual T2S merge: 幻想三國誌 / Fantasia Sango + 幻想三国志
+        let mut fs1 = mk(2000101, "Fantasia Sango 1", "幻想三国志1", "UserJoy");
+        fs1.wiki_series.push("幻想三國誌 / Fantasia Sango".into());
+        games.insert(2000101, fs1);
+        let mut fs2 = mk(2000102, "Fantasia Sango 2", "幻想三国志2", "UserJoy");
+        fs2.wiki_series.push("幻想三国志".into());
+        games.insert(2000102, fs2);
+
+        // 3. Standalone pure-Traditional / Japanese title with NO Simplified sibling must NOT be mutated
+        let mut jp1 = mk(2000201, "龍が如く 極", "", "RGG Studio");
+        jp1.steam_franchises.push("龍が如く".into());
+        games.insert(2000201, jp1);
+        let mut jp2 = mk(2000202, "龍が如く 極2", "", "RGG Studio");
+        jp2.steam_franchises.push("龍が如く".into());
+        games.insert(2000202, jp2);
+
+        games
+    };
+
+    // Case A: zh-CN prefers Simplified display name ("风色幻想") and merges all 8 games
+    let mut cfg_cn = AppConfig::default();
+    cfg_cn.language = "zh-CN".into();
+    cfg_cn.min_series_size = 2;
+    cfg_cn.min_collection_size = 2;
+    for v in cfg_cn.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg_cn.dimensions.insert("series".into(), true);
+
+    let mut games_cn = build_games();
+    let plans_cn = CategorizationEngine::new(cfg_cn).categorize(&mut games_cn);
+    let by_name_cn: BTreeMap<String, Vec<u64>> =
+        plans_cn.into_iter().map(|p| (p.name, p.app_ids)).collect();
+    let find_cn = |needle: &str| -> Vec<u64> {
+        by_name_cn
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(find_cn("风色幻想").len(), 8);
+    assert!(find_cn("風色幻想").is_empty());
+    // Bilingual bucket upgrades left side to Simplified under zh-CN when absorbing Simplified sibling!
+    assert_eq!(find_cn("幻想三国志 / Fantasia Sango"), vec![2000101, 2000102]);
+    assert!(find_cn("幻想三國誌").is_empty());
+    // Pure Japanese Kanji title preserved untouched!
+    assert_eq!(find_cn("龍が如く"), vec![2000201, 2000202]);
+
+    // Case B: zh-TW prefers Traditional display name ("風色幻想") and keeps Traditional bilingual side
+    let mut cfg_tw = AppConfig::default();
+    cfg_tw.language = "zh-TW".into();
+    cfg_tw.min_series_size = 2;
+    cfg_tw.min_collection_size = 2;
+    for v in cfg_tw.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg_tw.dimensions.insert("series".into(), true);
+
+    let mut games_tw = build_games();
+    let plans_tw = CategorizationEngine::new(cfg_tw).categorize(&mut games_tw);
+    let by_name_tw: BTreeMap<String, Vec<u64>> =
+        plans_tw.into_iter().map(|p| (p.name, p.app_ids)).collect();
+    let find_tw = |needle: &str| -> Vec<u64> {
+        by_name_tw
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(find_tw("風色幻想").len(), 8);
+    assert!(find_tw("风色幻想").is_empty());
+    assert_eq!(find_tw("幻想三國誌 / Fantasia Sango"), vec![2000101, 2000102]);
+
+    // Case C: apply_wiki_payload prefers Simplified label over Traditional regardless of order
+    let mut wiki_rec = GameRecord::new(2000301);
+    apply_wiki_payload(
+        &mut wiki_rec,
+        &serde_json::json!({
+            "providers": ["wikidata"],
+            "series": ["Wind Fantasy"],
+            "series_zh": ["風色幻想", "风色幻想"]
+        }),
+    );
+    assert_eq!(
+        wiki_rec.wiki_series.first().map(|s| s.as_str()),
+        Some("风色幻想 / Wind Fantasy")
+    );
+}
+
+#[tokio::test]
+async fn test_developer_dedup_t2s_rules_and_bidirectional_search() {
+    use steamfolio::mcp::handle_mcp_jsonrpc;
+
+    let mut cfg = AppConfig::default();
+    cfg.language = "zh-CN".into();
+    cfg.min_series_size = 2;
+    cfg.min_developer_games = 2;
+    cfg.min_collection_size = 2;
+    for v in cfg.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg.dimensions.insert("series".into(), true);
+    cfg.dimensions.insert("developer".into(), true);
+    cfg.dimensions.insert("custom".into(), true);
+    // Simplified alias keyword must match Traditional title
+    cfg.series_aliases.push(SeriesAliasRule {
+        id: "alias_jinyong".into(),
+        series_name: "经典武侠自定义".into(),
+        keywords: vec!["金庸群侠".into()],
+    });
+    // Simplified custom rule developer + regex must match Traditional developer + title
+    cfg.custom_rules.push(CustomRule {
+        id: "r_softstar".into(),
+        name: "大宇收藏".into(),
+        dimension: "custom".into(),
+        enabled: true,
+        exclude_non_games: true,
+        developers_any: vec!["大宇资讯".into()],
+        name_regex: "轩辕".into(),
+        ..Default::default()
+    });
+
+    let mk = |id: u64, en: &str, zh: &str, dev: &str, pub_: &str| -> GameRecord {
+        let mut r = GameRecord::new(id);
+        r.name = en.into();
+        r.localized_name = zh.into();
+        if !dev.is_empty() {
+            r.developers.push(dev.into());
+        }
+        if !pub_.is_empty() {
+            r.publishers.push(pub_.into());
+        }
+        r
+    };
+
+    let mut games = BTreeMap::new();
+    // 1. Developer case + T2S + hyphen + HTML entity dedup & shared_creator stem safety
+    games.insert(3001, mk(3001, "Beholder 1", "", "ALAWAR", "ALAWAR"));
+    games.insert(3002, mk(3002, "Beholder 2", "", "Alawar", "Alawar"));
+    games.insert(3003, mk(3003, "軒轅劍外傳1", "軒轅劍外傳1", "大宇資訊", "大宇資訊"));
+    games.insert(3004, mk(3004, "轩辕剑外传2", "轩辕剑外传2", "大宇资讯", "大宇资讯"));
+    games.insert(3005, mk(3005, "Alpha", "", "Io-Interactive A/S", "Io-Interactive A/S"));
+    games.insert(3006, mk(3006, "Beta", "", "IO Interactive A/S", "IO Interactive A/S"));
+    games.insert(3007, mk(3007, "Gamma", "", "Sun &amp; Moon", "Sun &amp; Moon"));
+    games.insert(3008, mk(3008, "Delta", "", "Sun & Moon", "Sun & Moon"));
+
+    // 2. Traditional publisher-hub Steam franchise (`熱脈遊戲`) must be rejected
+    let mut tpub1 = mk(3009, "Random Indie A", "", "Studio A", "熱脈遊戲");
+    tpub1.steam_franchises.push("熱脈遊戲".into());
+    games.insert(3009, tpub1);
+    let mut tpub2 = mk(3010, "Random Indie B", "", "Studio B", "熱脈遊戲");
+    tpub2.steam_franchises.push("熱脈遊戲".into());
+    games.insert(3010, tpub2);
+
+    // 3. Traditional titles matched by Simplified series_aliases ("金庸群侠")
+    games.insert(3011, mk(3011, "金庸群俠傳1", "金庸群俠傳1", "河洛", "河洛"));
+    games.insert(3012, mk(3012, "金庸群俠傳2", "金庸群俠傳2", "河洛", "河洛"));
+
+    let engine = CategorizationEngine::new(cfg.clone());
+    let plans = engine.categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> = plans.iter().map(|p| (p.name.clone(), p.app_ids.clone())).collect();
+    let find_col = |needle: &str| -> Vec<u64> {
+        by_name
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    // Developer buckets unified cleanly (no ALL-CAPS/Traditional/hyphen/HTML-entity split)
+    assert_eq!(find_col("[厂商] Alawar"), vec![3001, 3002]);
+    assert!(find_col("[厂商] ALAWAR").is_empty());
+    assert_eq!(find_col("[厂商] 大宇资讯"), vec![3003, 3004]);
+    assert!(find_col("[厂商] 大宇資訊").is_empty());
+    assert_eq!(find_col("[厂商] IO Interactive"), vec![3005, 3006]);
+    assert_eq!(find_col("[厂商] Sun & Moon"), vec![3007, 3008]);
+    assert!(find_col("&amp;").is_empty());
+
+    // shared_creator stem clusters NOT dropped despite ALAWAR/Alawar and 大宇資訊/大宇资讯 variance!
+    assert_eq!(find_col("[系列] Beholder"), vec![3001, 3002]);
+    assert_eq!(find_col("[系列] 轩辕剑外传"), vec![3003, 3004]);
+
+    // Traditional publisher-hub Steam franchise filtered out
+    assert!(find_col("熱脈").is_empty());
+    assert!(find_col("热脉").is_empty());
+
+    // Simplified series_aliases & custom_rules matched Traditional games
+    assert_eq!(find_col("经典武侠自定义"), vec![3011, 3012]);
+    assert_eq!(find_col("大宇收藏"), vec![3003, 3004]);
+
+    // MCP bidirectional Simplified <-> Traditional search (`query_games` & `list_collections`)
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = Arc::new(SteamCateService::new(Some(tmp.path())).unwrap());
+    {
+        let mut st = svc.state.write().unwrap();
+        st.config = cfg;
+        st.games = games;
+        st.plans = plans;
+    }
+
+    // Simplified query "金庸群侠" finds Traditional "金庸群俠傳1" & "金庸群俠傳2"
+    let r_games = handle_mcp_jsonrpc(
+        &svc,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "query_games", "arguments": { "search": "金庸群侠" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let txt = r_games["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(txt).unwrap();
+    assert_eq!(payload["total_matched"], 2);
+
+    // Traditional query "軒轅劍" finds Simplified collection "[系列] 轩辕剑外传"
+    let r_cols = handle_mcp_jsonrpc(
+        &svc,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_collections", "arguments": { "search": "軒轅劍" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let ctxt = r_cols["result"]["content"][0]["text"].as_str().unwrap();
+    let cpayload: serde_json::Value = serde_json::from_str(ctxt).unwrap();
+    assert_eq!(cpayload["total"], 1);
+}

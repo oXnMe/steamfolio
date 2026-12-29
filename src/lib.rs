@@ -14,3 +14,4 @@ pub mod ui;
 pub mod updater;
 pub mod vdf_parser;
 pub mod web;
+pub mod zh_conv;
