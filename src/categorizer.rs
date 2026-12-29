@@ -798,9 +798,15 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bhalf[\s\-]*life\b|半衰期|半条命",
+                pattern: r"(?i)\bhalf[\s\-]*life\b|半衰期|半条命|戰慄時空|战栗时空",
                 name: "半衰期 / Half-Life",
                 studios: &["valve", "gearbox", "crowbar collective"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
+                pattern: r"(?i)\bf\.e\.a\.r\.?\b|极度恐慌|極度恐慌|戰慄突擊|战栗突击",
+                name: "极度恐慌 / F.E.A.R.",
+                studios: &["monolith", "warner", "day 1", "sierra", "timegate", "vivendi"],
                 strict_studio: false,
             },
             KnownSeriesDef {
@@ -1087,7 +1093,7 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
-                pattern: r"(?i)\bcall\s*of\s*duty\b|使命召唤|決勝時刻",
+                pattern: r"(?i)\bcall\s*of\s*duty\b|^modern\s+warfare$|使命召唤|決勝時刻",
                 name: "使命召唤 / Call of Duty",
                 studios: &["activision", "infinity ward", "treyarch", "sledgehammer", "raven", "beenox", "high moon"],
                 strict_studio: false,
@@ -1465,6 +1471,12 @@ fn match_known_series_checked(
                 strict_studio: false,
             },
             KnownSeriesDef {
+                pattern: r"(?i)\byou\s+don'?t\s+know\s+jack\b",
+                name: "YOU DON'T KNOW JACK",
+                studios: &["jackbox", "jellyvision"],
+                strict_studio: false,
+            },
+            KnownSeriesDef {
                 pattern: r"(?i)\bsakura\s+(swim|spirit|angels|beach|fantasy|santa|dungeon|shrine|space|nova|magical|sadist|gamer|cupid|knight|mmo|succubus|forest|alien|gym)\b",
                 name: "Sakura 视觉小说系列",
                 studios: &[],
@@ -1628,6 +1640,7 @@ fn is_publisher_or_generic_steam_franchise(label: &str, rec: &GameRecord, creato
         "adventure games",
         "racing games",
         "sports games",
+        "wb games",
     ];
     let norm = normalize_studio_token(label);
     if norm.is_empty() || GENERIC_FRANCHISES.contains(&norm.as_str()) {
@@ -1738,6 +1751,10 @@ fn match_studio_alias(text: &str) -> Option<&'static str> {
             (r"(?i)\b505\s*games\b", "505 Games"),
             (r"(?i)\bcoffee\s*stain\b", "Coffee Stain"),
             (r"(?i)\bio[\s\-]*interactive\b", "IO Interactive"),
+            (r"(?i)\bsoftstar\b|软星科技|軟星科技|大宇资讯|大宇資訊", "大宇资讯 / Softstar"),
+            (r"(?i)\btraveller'?s\s+tales\b|\btt\s+(games|fusion|odyssey)\b", "TT Games / Traveller's Tales"),
+            (r"(?i)\bferal\s+interactive\b", "Feral Interactive"),
+            (r"(?i)\baspyr\b", "Aspyr"),
         ];
         let pats: Vec<&str> = defs.iter().map(|(p, _)| *p).collect();
         let names: Vec<&'static str> = defs.iter().map(|(_, n)| *n).collect();
@@ -1954,9 +1971,19 @@ pub fn extract_title_stem(name: &str) -> String {
 }
 
 pub fn normalize_studio(name: &str) -> String {
-    static SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let suffix_re = SUFFIX_RE.get_or_init(|| {
-        Regex::new(r"(?i),?\s*\b(inc\.?|ltd\.?|llc\.?|corp\.?|co\.?,?\s*ltd\.?|gmbh|s\.a\.|interactive|entertainment|studios?|games?)\b\.?").unwrap()
+    static PLATFORM_RE: OnceLock<Regex> = OnceLock::new();
+    static LEGAL_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+    // Strip platform porting tags like "(Mac)", "(Linux)", "(Windows)" at end of studio name
+    let platform_re = PLATFORM_RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*\((?:mac|macos|linux|windows|steamos|pc)\)\s*$").unwrap()
+    });
+    // Strip ONLY trailing corporate/legal boilerplate (anchored at `$`) so middle words in
+    // studio names like "GSC Game World", "The Game Kitchen", "11 bit studios" are NEVER mangled!
+    let legal_re = LEGAL_SUFFIX_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:,\s*|\s+)(?:co\.?,?\s*ltd\.?|sp\.?\s*z\s*o\.?o\.?|s\.r\.l\.?|s\.a\.?|a/s|b\.v\.|k\.k\.|gmbh|llc|inc\.?|ltd\.?|corp\.?|corporation|limited|pty\.?\s*ltd\.?)\s*$",
+        )
+        .unwrap()
     });
 
     let decoded = decode_series_label(name);
@@ -1964,17 +1991,30 @@ pub fn normalize_studio(name: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    if let Some(canonical) = match_studio_alias(raw) {
+    let without_plat = platform_re.replace(raw, "").trim().to_string();
+    let candidate = if without_plat.is_empty() {
+        raw
+    } else {
+        without_plat.as_str()
+    };
+    if let Some(canonical) = match_studio_alias(candidate) {
         return canonical.to_string();
     }
-    let cleaned = suffix_re
-        .replace_all(raw, "")
-        .trim_matches(|c| matches!(c, ' ' | ',' | '.' | '-'))
-        .to_string();
+    let mut cleaned = candidate.to_string();
+    for _ in 0..3 {
+        let next = legal_re
+            .replace(&cleaned, "")
+            .trim_matches(|c| matches!(c, ' ' | ',' | '.' | '-'))
+            .to_string();
+        if next == cleaned || next.chars().count() < 2 {
+            break;
+        }
+        cleaned = next;
+    }
     if cleaned.chars().count() >= 2 {
         cleaned
     } else {
-        raw.to_string()
+        candidate.to_string()
     }
 }
 
@@ -3109,7 +3149,7 @@ impl CategorizationEngine {
             "iron", "blood", "soul", "ghost", "night", "dream", "legend", "tales", "chronicles",
             "story", "quest", "adventure", "simulator", "survival", "survivors", "fantasy",
             "warriors", "knights", "dungeon", "escape", "tales of", "legend of", "chronicles of",
-            "world of", "age of", "book of", "story of", "quest of", "world war",
+            "world of", "age of", "book of", "story of", "quest of", "world war", "hidden object",
         ];
 
         let mut buckets: HashMap<String, Vec<u64>> = HashMap::new();
@@ -3538,6 +3578,8 @@ impl CategorizationEngine {
 
         let buckets = merged_buckets;
 
+        let is_zh_cn =
+            crate::i18n::UiLang::from_code(&self.config.language) == crate::i18n::UiLang::ZhCn;
         let min_size = self.config.min_series_size.max(2);
         let mut out = HashMap::new();
 
@@ -3545,7 +3587,7 @@ impl CategorizationEngine {
             if app_ids.len() < min_size {
                 continue;
             }
-            let display = if let Some(stem_name) = key.strip_prefix("__stem__:") {
+            let raw_display = if let Some(stem_name) = key.strip_prefix("__stem__:") {
                 let mut seen_creators: HashSet<String> = HashSet::new();
                 let mut shared_creator = false;
                 let mut games_with_creators = 0usize;
@@ -3574,6 +3616,11 @@ impl CategorizationEngine {
             } else {
                 key
             };
+            let display = if is_zh_cn {
+                crate::zh_conv::display_for_zh_cn(&raw_display)
+            } else {
+                raw_display
+            };
 
             for aid in app_ids {
                 out.insert(aid, display.clone());
@@ -3587,8 +3634,9 @@ impl CategorizationEngine {
         games: &BTreeMap<u64, GameRecord>,
         game_flags: &HashMap<u64, (bool, Option<&'static str>)>,
     ) -> HashMap<u64, Vec<String>> {
-        let prefer_trad =
-            crate::i18n::UiLang::from_code(&self.config.language) == crate::i18n::UiLang::ZhTw;
+        let ui_lang = crate::i18n::UiLang::from_code(&self.config.language);
+        let prefer_trad = ui_lang == crate::i18n::UiLang::ZhTw;
+        let is_zh_cn = ui_lang == crate::i18n::UiLang::ZhCn;
         // Group studios by script-, case-, and punctuation-insensitive `canonical_studio_key`
         // so `ALAWAR` + `Alawar`, `大宇資訊` + `大宇资讯`, and `Io-Interactive A/S` + `IO Interactive A/S`
         // unify cleanly into one developer collection!
@@ -3666,8 +3714,13 @@ impl CategorizationEngine {
                             .map(|(d, _)| d.clone())
                     })
                     .unwrap_or(key);
+                let final_display = if is_zh_cn {
+                    crate::zh_conv::display_for_zh_cn(&best_display)
+                } else {
+                    best_display
+                };
                 for aid in aids {
-                    out.entry(aid).or_default().push(best_display.clone());
+                    out.entry(aid).or_default().push(final_display.clone());
                 }
             }
         }

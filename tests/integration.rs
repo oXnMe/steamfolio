@@ -3743,7 +3743,31 @@ fn test_series_global_traditional_simplified_chinese_consolidation() {
         fs2.wiki_series.push("幻想三国志".into());
         games.insert(2000102, fs2);
 
-        // 3. Standalone pure-Traditional / Japanese title with NO Simplified sibling must NOT be mutated
+        // 3. Standalone Traditional Chinese series (no Kana) auto-converts to Simplified under zh-CN,
+        //    while Japanese title with Kana (`龍が如く`) is preserved untouched!
+        let mut xys1 = mk(2000151, "Xuan-Yuan Sword 1", "轩辕剑1", "DOMO");
+        xys1.wiki_series.push("軒轅劍 / Xuan-Yuan Sword".into());
+        games.insert(2000151, xys1);
+        let mut xys2 = mk(2000152, "Xuan-Yuan Sword 2", "轩辕剑2", "DOMO");
+        xys2.wiki_series.push("軒轅劍 / Xuan-Yuan Sword".into());
+        games.insert(2000152, xys2);
+
+        // 4. Taiwanese regional Wikidata series labels (`戰慄時空`, `戰慄突擊`) normalize to canonical series
+        let mut hl1 = mk(220, "Half-Life 2", "", "Valve");
+        hl1.wiki_series.push("戰慄時空".into());
+        games.insert(220, hl1);
+        let mut hl2 = mk(320, "Half-Life 2: Deathmatch", "", "Valve");
+        hl2.wiki_series.push("戰慄時空".into());
+        games.insert(320, hl2);
+
+        let mut fear1 = mk(21090, "F.E.A.R.", "", "Monolith Productions");
+        fear1.wiki_series.push("戰慄突擊".into());
+        games.insert(21090, fear1);
+        let mut fear2 = mk(16450, "F.E.A.R. 2: Project Origin", "", "Monolith Productions");
+        fear2.wiki_series.push("戰慄突擊".into());
+        games.insert(16450, fear2);
+
+        // 5. Standalone pure-Traditional / Japanese title with Kana must NOT be mutated
         let mut jp1 = mk(2000201, "龍が如く 極", "", "RGG Studio");
         jp1.steam_franchises.push("龍が如く".into());
         games.insert(2000201, jp1);
@@ -3780,7 +3804,14 @@ fn test_series_global_traditional_simplified_chinese_consolidation() {
     // Bilingual bucket upgrades left side to Simplified under zh-CN when absorbing Simplified sibling!
     assert_eq!(find_cn("幻想三国志 / Fantasia Sango"), vec![2000101, 2000102]);
     assert!(find_cn("幻想三國誌").is_empty());
-    // Pure Japanese Kanji title preserved untouched!
+    // Standalone Traditional Chinese series converts cleanly under zh-CN; Taiwanese labels canonicalize!
+    assert_eq!(find_cn("轩辕剑 / Xuan-Yuan Sword"), vec![2000151, 2000152]);
+    assert!(find_cn("軒轅劍").is_empty());
+    assert_eq!(find_cn("半衰期 / Half-Life"), vec![220, 320]);
+    assert!(find_cn("戰慄時空").is_empty());
+    assert_eq!(find_cn("极度恐慌 / F.E.A.R."), vec![16450, 21090]);
+    assert!(find_cn("戰慄突擊").is_empty());
+    // Pure Japanese Kanji+Kana title preserved untouched!
     assert_eq!(find_cn("龍が如く"), vec![2000201, 2000202]);
 
     // Case B: zh-TW prefers Traditional display name ("風色幻想") and keeps Traditional bilingual side
@@ -3871,15 +3902,27 @@ async fn test_developer_dedup_t2s_rules_and_bidirectional_search() {
     };
 
     let mut games = BTreeMap::new();
-    // 1. Developer case + T2S + hyphen + HTML entity dedup & shared_creator stem safety
+    // 1. Developer case + T2S + hyphen + HTML entity + platform-tag + middle-word preservation
     games.insert(3001, mk(3001, "Beholder 1", "", "ALAWAR", "ALAWAR"));
     games.insert(3002, mk(3002, "Beholder 2", "", "Alawar", "Alawar"));
     games.insert(3003, mk(3003, "軒轅劍外傳1", "軒轅劍外傳1", "大宇資訊", "大宇資訊"));
     games.insert(3004, mk(3004, "轩辕剑外传2", "轩辕剑外传2", "大宇资讯", "大宇资讯"));
+    games.insert(3023, mk(3023, "Paladin A", "", "SOFTSTAR", "SOFTSTAR"));
+    games.insert(3024, mk(3024, "Paladin B", "", "软星科技(SoftStarlight)", "SOFTSTAR"));
     games.insert(3005, mk(3005, "Alpha", "", "Io-Interactive A/S", "Io-Interactive A/S"));
     games.insert(3006, mk(3006, "Beta", "", "IO Interactive A/S", "IO Interactive A/S"));
     games.insert(3007, mk(3007, "Gamma", "", "Sun &amp; Moon", "Sun &amp; Moon"));
     games.insert(3008, mk(3008, "Delta", "", "Sun & Moon", "Sun & Moon"));
+    games.insert(3013, mk(3013, "Port A", "", "Feral Interactive (Mac)", "Feral Interactive (Mac)"));
+    games.insert(3014, mk(3014, "Port B", "", "Feral Interactive (Linux)", "Feral Interactive (Linux)"));
+    games.insert(3015, mk(3015, "Lego A", "", "TT Games", "WB Games"));
+    games.insert(3016, mk(3016, "Lego B", "", "Traveller's Tales", "WB Games"));
+    games.insert(3017, mk(3017, "Zone A", "", "GSC Game World", "GSC Game World"));
+    games.insert(3018, mk(3018, "Zone B", "", "GSC Game World", "GSC Game World"));
+    games.insert(3019, mk(3019, "Penitent 1", "", "The Game Kitchen", "Team17"));
+    games.insert(3020, mk(3020, "Penitent 2", "", "The Game Kitchen", "Team17"));
+    games.insert(3021, mk(3021, "YOU DON'T KNOW JACK Vol. 1", "", "Jackbox Games", "Jackbox Games"));
+    games.insert(3022, mk(3022, "YOU DON'T KNOW JACK Vol. 2", "", "Jackbox Games", "Jackbox Games"));
 
     // 2. Traditional publisher-hub Steam franchise (`熱脈遊戲`) must be rejected
     let mut tpub1 = mk(3009, "Random Indie A", "", "Studio A", "熱脈遊戲");
@@ -3904,14 +3947,22 @@ async fn test_developer_dedup_t2s_rules_and_bidirectional_search() {
             .unwrap_or_default()
     };
 
-    // Developer buckets unified cleanly (no ALL-CAPS/Traditional/hyphen/HTML-entity split)
+    // Developer buckets unified cleanly (no ALL-CAPS/Traditional/Softstar/platform-tag/middle-word bugs)
     assert_eq!(find_col("[厂商] Alawar"), vec![3001, 3002]);
     assert!(find_col("[厂商] ALAWAR").is_empty());
-    assert_eq!(find_col("[厂商] 大宇资讯"), vec![3003, 3004]);
-    assert!(find_col("[厂商] 大宇資訊").is_empty());
+    assert_eq!(find_col("[厂商] 大宇资讯 / Softstar"), vec![3003, 3004, 3023, 3024]);
+    assert!(find_col("[厂商] SOFTSTAR").is_empty());
+    assert!(find_col("SoftStarlight").is_empty());
     assert_eq!(find_col("[厂商] IO Interactive"), vec![3005, 3006]);
     assert_eq!(find_col("[厂商] Sun & Moon"), vec![3007, 3008]);
     assert!(find_col("&amp;").is_empty());
+    assert_eq!(find_col("[厂商] Feral Interactive"), vec![3013, 3014]);
+    assert!(find_col("(Mac)").is_empty());
+    assert!(find_col("(Linux)").is_empty());
+    assert_eq!(find_col("[厂商] TT Games / Traveller's Tales"), vec![3015, 3016]);
+    assert_eq!(find_col("[厂商] GSC Game World"), vec![3017, 3018]);
+    assert_eq!(find_col("[厂商] The Game Kitchen"), vec![3019, 3020]);
+    assert_eq!(find_col("[系列] YOU DON'T KNOW JACK"), vec![3021, 3022]);
 
     // shared_creator stem clusters NOT dropped despite ALAWAR/Alawar and 大宇資訊/大宇资讯 variance!
     assert_eq!(find_col("[系列] Beholder"), vec![3001, 3002]);

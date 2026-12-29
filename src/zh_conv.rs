@@ -53,6 +53,22 @@ pub fn fold_search_text(s: &str) -> String {
         .collect()
 }
 
+/// Returns true if `s` contains any Japanese Hiragana or Katakana character.
+pub fn contains_japanese_kana(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{3040}'..='\u{309F}').contains(&c) || ('\u{30A0}'..='\u{30FF}').contains(&c))
+}
+
+/// Convert standalone Traditional Chinese display labels to Simplified Chinese when UI is `zh-CN`,
+/// while leaving Japanese titles containing Kana (e.g. `龍が如く`) untouched.
+pub fn display_for_zh_cn(s: &str) -> String {
+    if contains_japanese_kana(s) {
+        s.to_string()
+    } else {
+        to_simplified(s)
+    }
+}
+
 /// Count CJK Unified Ideographs in a string.
 pub fn cjk_char_count(s: &str) -> usize {
     s.chars()
