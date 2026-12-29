@@ -2,6 +2,19 @@
 
 本文档仅记录 SteamFolio 桌面应用与内置 MCP Server 的功能变更与问题修复。
 
+## [v1.0.10] - 2026-12-29
+
+### 新增与优化
+- **厂商聚合模式三选一与「旗下工作室单独列出」开关**：在「分类规则 → 基础分类」与 MCP `update_categorization_config` 中新增「厂商聚合模式」（`developer_aggregation_mode`）三档切换：
+  - **仅知名厂牌（默认推荐）**：同时统计开发商与发行商，仅聚合内置 120+ 家主流大厂与精品独立厂牌（覆盖 `2K`、`EA`、`Bethesda / B社`、`Sony PlayStation / 索尼`、`Xbox / 微软`、`Activision / 动视`、`Warner Bros. / 华纳`、`大宇资讯 / Softstar` 等新旧发行商名），大幅精简大库厂商分类并过滤个人/喜加一小厂。
+  - **仅开发商** / **开发商 + 发行商**：支持按需切换全量聚合粒度。
+  - 新增「旗下工作室单独列出」（`separate_subsidiary_studios`，默认关闭）：关闭时第一方子工作室（如 `Firaxis` / `Hangar 13` → `2K`、`id Software` / `Arkane` → `Bethesda / B社`、`DICE` / `BioWare` → `EA`、`DOMO` → `大宇资讯 / Softstar`）自动归并至母公司，开启后单独列出；同时自动过滤 `Feral Interactive (Mac)`、`Aspyr (Linux)` 等跨平台移植商挂名。
+- **全局繁简归一与双向繁简互搜**：内置 3,048 字 Unicode CLDR 繁→简映射表，彻底解决同系列/同厂商因繁简混用分裂成两个分类（如 `風色幻想` + `风色幻想`、`大宇資訊` + `大宇资讯`）的问题；简体中文模式下自动将纯繁体 Wikidata 系列/厂商名转为简体并保留含日文假名原标题（如 `龍が如く`），同步归并台译异名（`戰慄時空` → `半衰期 / Half-Life`、`戰慄突擊` → `极度恐慌 / F.E.A.R.`）；系列别名、自定义规则、界面全端搜索框及 MCP `query_games` / `list_collections` 全面支持简繁双向互搜。
+
+### 修复
+- **厂商去重、中间词保留与过期发行商修复**：修复 `normalize_studio` 误删 `GSC Game World` / `The Game Kitchen` 中间词 `Game` 以及全大写/连字符/HTML 实体导致厂商分裂的问题；修复本地 `appinfo.vdf` 过期 `extended.publisher` 与最新商店发行商叠加（如转交 2K 后残留旧 `Gearbox Publishing`）的问题；修复无空格中文续作名（如 `风色幻想3`、`三国志14`）词干提取遗漏。
+- **界面细节修复**：修复「预览与整理」列表分类徽章 2 行显示时第二行底部被裁切的问题，并修复「分类规则」页长文案开关项的右侧对齐错位。
+
 ## [v1.0.9] - 2026-12-29
 
 ### 修复与优化
