@@ -4127,6 +4127,27 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
             1238810,
             mk(1238810, "Battlefield V", &["DICE"], &["Electronic Arts"]),
         );
+        // Sony / PlayStation & Microsoft / Xbox (including legacy publisher names & first-party studios)
+        games.insert(
+            1593500,
+            mk(1593500, "God of War", &["Santa Monica Studio"], &["PlayStation Publishing LLC"]),
+        );
+        games.insert(
+            1151640,
+            mk(1151640, "Horizon Zero Dawn", &["Guerrilla"], &["PlayStation PC LLC"]),
+        );
+        games.insert(
+            1817070,
+            mk(1817070, "Marvel's Spider-Man Remastered", &["Insomniac Games", "Nixxes Software"], &["Sony Interactive Entertainment"]),
+        );
+        games.insert(
+            261570,
+            mk(261570, "Ori and the Blind Forest", &["Moon Studios"], &["Microsoft Studios"]),
+        );
+        games.insert(
+            1551360,
+            mk(1551360, "Forza Horizon 5", &["Playground Games"], &["Xbox Game Studios"]),
+        );
         // Shovelware / unknown personal developer + publisher (must be filtered in `curated` mode!)
         games.insert(
             1473050,
@@ -4185,6 +4206,14 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
     // Codemasters: pre-EA DiRT stays Codemasters, EA-published F1 24 + Battlefield V roll up to EA!
     assert_eq!(find(&collapsed, "[厂商] Codemasters"), vec![310560, 421020]);
     assert_eq!(find(&collapsed, "[厂商] EA"), vec![1238810, 2488620]);
+    // Sony PlayStation & Xbox / Microsoft unify all current + legacy publisher names and first-party studios!
+    assert_eq!(
+        find(&collapsed, "[厂商] Sony PlayStation / 索尼"),
+        vec![1151640, 1593500, 1817070]
+    );
+    assert!(find(&collapsed, "Guerrilla").is_empty());
+    assert_eq!(find(&collapsed, "[厂商] Xbox / 微软"), vec![261570, 1551360]);
+    assert!(find(&collapsed, "Playground Games").is_empty());
     // Platform-port noise AND non-curated personal devs filtered out in `curated` mode!
     assert!(find(&collapsed, "Feral").is_empty());
     assert!(find(&collapsed, "Aspyr").is_empty());

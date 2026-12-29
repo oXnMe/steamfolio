@@ -1732,8 +1732,8 @@ fn match_studio_alias(text: &str) -> Option<&'static str> {
             (r"(?i)\b(nihon\s*)?falcom\b", "Nihon Falcom"),
             (r"(?i)\bspike\s*chunsoft\b", "Spike Chunsoft"),
             (r"(?i)\bannapurna\b", "Annapurna Interactive"),
-            (r"(?i)\bplaystation\b|sony\s*interactive", "PlayStation Studios"),
-            (r"(?i)\bxbox\s*game\s*studios\b", "Xbox Game Studios"),
+            (r"(?i)\bplaystation\b|\bsony\s*(?:interactive|computer|online)\s*entertainment\b", "Sony PlayStation / 索尼"),
+            (r"(?i)\bxbox\s*game\s*studios\b|\bmicrosoft\s*(?:game\s*)?studios\b", "Xbox / 微软"),
             (r"(?i)\belectronic\s*arts\b|^ea\s+(?:sports|games|originals|motive)\b", "EA"),
             (r"(?i)\b2k\b", "2K"),
             (r"(?i)\bfiraxis\b", "Firaxis Games"),
@@ -1777,8 +1777,21 @@ fn match_studio_alias(text: &str) -> Option<&'static str> {
             (r"(?i)\bnaughty\s*dog\b", "Naughty Dog"),
             (r"(?i)\binsomniac\s*games\b", "Insomniac Games"),
             (r"(?i)\bsanta\s*monica\s*studio\b", "Santa Monica Studio"),
+            (r"(?i)\bguerrilla(?:\s+games)?\b", "Guerrilla Games"),
+            (r"(?i)\bsucker\s*punch\b", "Sucker Punch"),
+            (r"(?i)\bbend\s*studio\b", "Bend Studio"),
+            (r"(?i)\bhousemarque\b", "Housemarque"),
+            (r"(?i)\bnixxes\b", "Nixxes Software"),
+            (r"(?i)\bpolyphony\s*digital\b", "Polyphony Digital"),
+            (r"(?i)\bbluepoint\s*games\b", "Bluepoint Games"),
             (r"(?i)\bplayground\s*games\b", "Playground Games"),
             (r"(?i)\bturn\s*10\b", "Turn 10"),
+            (r"(?i)\bninja\s*theory\b", "Ninja Theory"),
+            (r"(?i)\bundead\s*labs\b", "Undead Labs"),
+            (r"(?i)\bcompulsion\s*games\b", "Compulsion Games"),
+            (r"(?i)\b(?:343\s*industries|halo\s*studios)\b", "343 Industries"),
+            (r"(?i)\bthe\s*coalition\b", "The Coalition"),
+            (r"(?i)\bmojang\b", "Mojang Studios"),
             (r"(?i)\brocksteady\b", "Rocksteady"),
             (r"(?i)\bnetherrealm\b", "NetherRealm"),
             (r"(?i)\bmonolith\s*productions\b", "Monolith Productions"),
@@ -2161,10 +2174,10 @@ fn subsidiary_parent_group(norm_studio: &str) -> Option<&'static str> {
         "Naughty Dog" | "Insomniac Games" | "Santa Monica Studio" | "Guerrilla"
         | "Guerrilla Games" | "Sucker Punch" | "Sucker Punch Productions" | "Bend Studio"
         | "Housemarque" | "Nixxes" | "Nixxes Software" | "Polyphony Digital"
-        | "Bluepoint Games" => Some("PlayStation Studios"),
+        | "Bluepoint Games" => Some("Sony PlayStation / 索尼"),
         "Playground Games" | "Turn 10" | "Ninja Theory" | "Undead Labs" | "Compulsion Games"
         | "343 Industries" | "Halo Studios" | "The Coalition" | "Mojang" | "Mojang Studios" => {
-            Some("Xbox Game Studios")
+            Some("Xbox / 微软")
         }
         "Rocksteady" | "NetherRealm" | "Monolith Productions"
         | "TT Games / Traveller's Tales" | "Avalanche Software" => Some("Warner Bros. / 华纳"),
@@ -2182,7 +2195,7 @@ fn contextual_subsidiary_parent(norm_studio: &str, pub_norms: &[String]) -> Opti
     let target: &'static str = match norm_studio {
         "Codemasters" => "EA",
         "Obsidian / 黑曜石" | "inXile" | "inXile entertainment" | "Double Fine"
-        | "Double Fine Productions" => "Xbox Game Studios",
+        | "Double Fine Productions" => "Xbox / 微软",
         "Relic" | "Relic Entertainment" | "AMPLITUDE" | "Amplitude Studios" => "SEGA / 世嘉",
         "Crystal Dynamics" | "Eidos-Montréal" | "Eidos-Montreal" => "Square Enix",
         _ => return None,
