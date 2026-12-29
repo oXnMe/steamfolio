@@ -181,6 +181,11 @@ pub fn mcp_tool_definitions() -> Value {
                     "max_genres_per_game": { "type": "integer" },
                     "min_series_size": { "type": "integer" },
                     "min_developer_games": { "type": "integer" },
+                    "developer_aggregation_mode": {
+                        "type": "string",
+                        "enum": ["curated", "developers_only", "all"],
+                        "description": "厂商聚合模式：curated（仅知名厂牌，默认）/ developers_only（仅开发商）/ all（开发商+发行商全量）"
+                    },
                     "separate_subsidiary_studios": { "type": "boolean", "description": "是否将旗下子工作室（如 Firaxis、id Software、DICE）从母公司单独列出，默认 false 归并到母公司" },
                     "min_collection_size": { "type": "integer" },
                     "exclude_nsfw_from_general": { "type": "boolean" },
@@ -1025,6 +1030,7 @@ async fn execute_tool(
                 "max_genres_per_game",
                 "min_series_size",
                 "min_developer_games",
+                "developer_aggregation_mode",
                 "separate_subsidiary_studios",
                 "min_collection_size",
                 "exclude_nsfw_from_general",

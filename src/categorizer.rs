@@ -1789,6 +1789,87 @@ fn match_studio_alias(text: &str) -> Option<&'static str> {
             (r"(?i)\bnacon\b", "Nacon"),
             (r"(?i)\bkalypso\s*media\b", "Kalypso Media"),
             (r"(?i)\btinybuild\b", "tinyBuild"),
+            // Additional curated AAA, classic & boutique indie studios/labels
+            (r"(?i)\bblizzard\b", "Blizzard Entertainment"),
+            (r"(?i)\bdeep\s+silver\b", "Deep Silver"),
+            (r"(?i)\brebellion\b", "Rebellion"),
+            (r"(?i)\btechland\b", "Techland"),
+            (r"(?i)\bcrytek\b", "Crytek"),
+            (r"(?i)\bgsc\s+game\s+world\b", "GSC Game World"),
+            (r"(?i)\b4a\s+games\b", "4A Games"),
+            (r"(?i)\bbohemia\s+interactive\b", "Bohemia Interactive"),
+            (r"(?i)\bfrontier\s+developments\b", "Frontier Developments"),
+            (r"(?i)\brelic\s+entertainment\b", "Relic Entertainment"),
+            (r"(?i)\bdouble\s+fine\b", "Double Fine"),
+            (r"(?i)\binxile\b", "inXile"),
+            (r"(?i)\bnightdive\b", "Nightdive Studios"),
+            (r"(?i)\bpiranha\s+bytes\b", "Piranha Bytes"),
+            (r"(?i)\bflying\s+wild\s+hog\b", "Flying Wild Hog"),
+            (r"(?i)\bsupermassive\b", "Supermassive Games"),
+            (r"(?i)\bdontnod\b|\bdon'?t\s+nod\b", "DON'T NOD"),
+            (r"(?i)\btelltale\b", "Telltale"),
+            (r"(?i)\bsaber\s+interactive\b", "Saber Interactive"),
+            (r"(?i)\btripwire\b", "Tripwire Interactive"),
+            (r"(?i)\bcrystal\s+dynamics\b", "Crystal Dynamics"),
+            (r"(?i)\beidos[\s\-]*montr[eé]al\b", "Eidos-Montréal"),
+            (r"(?i)\bbeamdog\b", "Beamdog"),
+            (r"(?i)\bdovetail\b", "Dovetail Games"),
+            (r"(?i)\bstardock\b", "Stardock"),
+            (r"(?i)\bmicroids\b", "Microids"),
+            (r"(?i)\bdaedalic\b", "Daedalic Entertainment"),
+            (r"(?i)\bdotemu\b", "Dotemu"),
+            (r"(?i)\bprivate\s+division\b", "Private Division"),
+            (r"(?i)\bastragon\b", "astragon"),
+            (r"(?i)\b11\s*bit\s*studios\b", "11 bit studios"),
+            (r"(?i)\bfrictional\s+games\b", "Frictional Games"),
+            (r"(?i)\bfrozenbyte\b", "Frozenbyte"),
+            (r"(?i)\bfirefly\s+studios\b", "Firefly Studios"),
+            (r"(?i)\bavalanche\s+studios\b", "Avalanche Studios"),
+            (r"(?i)\bred\s+barrels\b", "Red Barrels"),
+            (r"(?i)\bwargaming\b", "Wargaming"),
+            (r"(?i)\barc\s+system\s+works\b", "Arc System Works"),
+            (r"(?i)\bsnk\b", "SNK"),
+            (r"(?i)\bkairosoft\b|开罗|開羅", "Kairosoft / 开罗"),
+            (r"(?i)\bmarvelous\b", "Marvelous"),
+            (r"(?i)\bnis\s+america\b|nippon\s+ichi", "NIS America / 日本一"),
+            (r"(?i)\bidea\s+factory\b|\bcompile\s+heart\b", "Idea Factory / Compile Heart"),
+            (r"(?i)\bplayism\b", "PLAYISM"),
+            (r"(?i)\bvisualarts/key\b", "Key / VisualArts"),
+            (r"(?i)方块游戏|方塊遊戲|\bcubegame\b", "方块游戏 / CubeGame"),
+            (r"(?i)\bpathea\b|帕斯亚|帕斯亞", "帕斯亚科技 / Pathea"),
+            (r"(?i)\bxd\s+network\b|\bx\.d\.\s*network\b|心动网络|心動網絡", "心动 / XD"),
+            (r"(?i)\baurogon\b|烛龙|燭龍", "烛龙 / Aurogon"),
+            (r"(?i)\bindieark\b", "IndieArk"),
+            (r"(?i)\b2p\s+games\b", "2P Games"),
+            (r"(?i)\bastrolabe\s+games\b", "Astrolabe Games"),
+            (r"(?i)\bspiral\s+up\s+games\b", "Spiral Up Games"),
+            (r"(?i)\bgamirror\b", "Gamirror Games"),
+            (r"(?i)\brusty\s+lake\b", "Rusty Lake / 绣湖"),
+            (r"(?i)\bzachtronics\b", "Zachtronics"),
+            (r"(?i)\bamanita\s+design\b", "Amanita Design"),
+            (r"(?i)\bjackbox\b", "Jackbox Games"),
+            (r"(?i)\bedmund\s+mcmillen\b", "Edmund McMillen"),
+            (r"(?i)\blandfall\b", "Landfall"),
+            (r"(?i)\bartifex\s+mundi\b", "Artifex Mundi"),
+            (r"(?i)\bnew\s+blood\b", "New Blood Interactive"),
+            (r"(?i)\bfellow\s+traveller\b", "Fellow Traveller"),
+            (r"(?i)\bkepler\s+interactive\b", "Kepler Interactive"),
+            (r"(?i)\bno\s+more\s+robots\b", "No More Robots"),
+            (r"(?i)\bfinji\b", "Finji"),
+            (r"(?i)\bplaystack\b", "Playstack"),
+            (r"(?i)\bgood\s+shepherd\b", "Good Shepherd"),
+            (r"(?i)\barmor\s+games\b", "Armor Games"),
+            (r"(?i)\bmotion\s+twin\b", "Motion Twin"),
+            (r"(?i)\bre[\s\-]*logic\b", "Re-Logic"),
+            (r"(?i)\bconcernedape\b", "ConcernedApe"),
+            (r"(?i)\bteam\s+cherry\b", "Team Cherry"),
+            (r"(?i)\bwube\s+software\b", "Wube Software"),
+            (r"(?i)\bghost\s+ship\b", "Ghost Ship Games"),
+            (r"(?i)\biron\s+gate\b", "Iron Gate"),
+            (r"(?i)\bmega\s+crit\b", "Mega Crit"),
+            (r"(?i)\bmimimi\b", "Mimimi Games"),
+            (r"(?i)\bthe\s+game\s+kitchen\b", "The Game Kitchen"),
+            (r"(?i)\bcotton\s*game\b|胖布丁", "Cotton Game / 胖布丁"),
         ];
         let pats: Vec<&str> = defs.iter().map(|(p, _)| *p).collect();
         let names: Vec<&'static str> = defs.iter().map(|(_, n)| *n).collect();
@@ -3732,6 +3813,9 @@ impl CategorizationEngine {
         let ui_lang = crate::i18n::UiLang::from_code(&self.config.language);
         let prefer_trad = ui_lang == crate::i18n::UiLang::ZhTw;
         let is_zh_cn = ui_lang == crate::i18n::UiLang::ZhCn;
+        let mode = self.config.developer_aggregation_mode.trim().to_lowercase();
+        let curated_only = mode.is_empty() || mode == "curated";
+        let developers_only = mode == "developers_only";
         // Group studios by script-, case-, and punctuation-insensitive `canonical_studio_key`
         // so `ALAWAR` + `Alawar`, `大宇資訊` + `大宇资讯`, and `Io-Interactive A/S` + `IO Interactive A/S`
         // unify cleanly into one developer collection!
@@ -3765,9 +3849,20 @@ impl CategorizationEngine {
                 .collect();
 
             let mut seen_keys = HashSet::new();
-            let mut register_studio = |mut norm: String| {
+            let mut register_studio = |raw_for_check: &str, mut norm: String| {
                 if norm.is_empty() {
                     return;
+                }
+                if curated_only {
+                    // Only keep curated AAA / boutique studios (excluding porting houses Feral & Aspyr)
+                    let is_curated = match_studio_alias(raw_for_check).is_some()
+                        || match_studio_alias(&norm).is_some();
+                    if !is_curated
+                        || norm == "Feral Interactive"
+                        || norm == "Aspyr"
+                    {
+                        return;
+                    }
                 }
                 if !self.config.separate_subsidiary_studios {
                     if let Some(parent) = subsidiary_parent_group(&norm)
@@ -3790,11 +3885,27 @@ impl CategorizationEngine {
                 }
             };
 
-            for raw in effective_devs {
-                register_studio(normalize_studio(raw));
-            }
-            for norm_pub in pub_norms.clone() {
-                register_studio(norm_pub);
+            if developers_only {
+                if !effective_devs.is_empty() {
+                    for raw in effective_devs {
+                        register_studio(raw, normalize_studio(raw));
+                    }
+                } else {
+                    for raw in effective_pubs {
+                        register_studio(raw, normalize_studio(raw));
+                    }
+                }
+            } else {
+                for raw in effective_devs {
+                    register_studio(raw, normalize_studio(raw));
+                }
+                for (raw, norm_pub) in effective_pubs
+                    .iter()
+                    .map(|r| (*r, normalize_studio(r)))
+                    .filter(|(_, s)| !s.is_empty())
+                {
+                    register_studio(raw, norm_pub);
+                }
             }
         }
 

@@ -3863,6 +3863,7 @@ async fn test_developer_dedup_t2s_rules_and_bidirectional_search() {
     cfg.language = "zh-CN".into();
     cfg.min_series_size = 2;
     cfg.min_developer_games = 2;
+    cfg.developer_aggregation_mode = "all".into();
     cfg.min_collection_size = 2;
     for v in cfg.dimensions.values_mut() {
         *v = false;
@@ -4126,13 +4127,23 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
             1238810,
             mk(1238810, "Battlefield V", &["DICE"], &["Electronic Arts"]),
         );
+        // Shovelware / unknown personal developer + publisher (must be filtered in `curated` mode!)
+        games.insert(
+            1473050,
+            mk(1473050, "100 hidden birds", &["Аlexandr Telminov"], &["Anatoliy Loginovskikh"]),
+        );
+        games.insert(
+            1766790,
+            mk(1766790, "100 hidden birds 2", &["Аlexandr Telminov"], &["Anatoliy Loginovskikh"]),
+        );
         games
     };
 
-    let run = |separate: bool| -> BTreeMap<String, Vec<u64>> {
+    let run = |mode: &str, separate: bool| -> BTreeMap<String, Vec<u64>> {
         let mut cfg = AppConfig::default();
         cfg.min_developer_games = 2;
         cfg.min_collection_size = 2;
+        cfg.developer_aggregation_mode = mode.into();
         cfg.separate_subsidiary_studios = separate;
         for v in cfg.dimensions.values_mut() {
             *v = false;
@@ -4146,8 +4157,9 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
             .collect()
     };
 
-    // Mode 1: Default (`separate_subsidiary_studios = false`) — subsidiaries roll up cleanly into parent!
-    let collapsed = run(false);
+    // Mode 1: Default (`curated` + `separate_subsidiary_studios = false`)
+    // — subsidiaries roll up into parent, AND shovelware/unknown personal devs are excluded!
+    let collapsed = run("curated", false);
     let find = |map: &BTreeMap<String, Vec<u64>>, needle: &str| -> Vec<u64> {
         map.iter()
             .find(|(k, _)| k.contains(needle))
@@ -4162,7 +4174,7 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
     );
     // Firaxis Games rolled up into 2K by default (not a separate collection)
     assert!(find(&collapsed, "Firaxis").is_empty());
-    // Independent Gearbox Software STILL gets its own collection alongside 2K!
+    // Independent curated Gearbox Software STILL gets its own collection alongside 2K!
     assert_eq!(find(&collapsed, "[厂商] Gearbox Software"), vec![49520, 397540]);
     // Bethesda collects id Software + Arkane Studios cleanly
     assert_eq!(
@@ -4173,13 +4185,15 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
     // Codemasters: pre-EA DiRT stays Codemasters, EA-published F1 24 + Battlefield V roll up to EA!
     assert_eq!(find(&collapsed, "[厂商] Codemasters"), vec![310560, 421020]);
     assert_eq!(find(&collapsed, "[厂商] EA"), vec![1238810, 2488620]);
-    // Platform-port noise (Feral Mac/Linux, Aspyr Mac/Linux, Virtual Programming Linux) filtered out!
+    // Platform-port noise AND non-curated personal devs filtered out in `curated` mode!
     assert!(find(&collapsed, "Feral").is_empty());
     assert!(find(&collapsed, "Aspyr").is_empty());
     assert!(find(&collapsed, "Virtual Programming").is_empty());
+    assert!(find(&collapsed, "Telminov").is_empty());
+    assert!(find(&collapsed, "Loginovskikh").is_empty());
 
-    // Mode 2: `separate_subsidiary_studios = true` — subsidiaries ALSO listed separately!
-    let separated = run(true);
+    // Mode 2: `curated` + `separate_subsidiary_studios = true` — subsidiaries ALSO listed separately!
+    let separated = run("curated", true);
     assert_eq!(
         find(&separated, "[厂商] 2K"),
         vec![8870, 49520, 268500, 289070, 397540, 1030840, 1942660]
@@ -4188,7 +4202,15 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
     assert_eq!(find(&separated, "[厂商] id Software"), vec![379720, 782330]);
     assert_eq!(find(&separated, "[厂商] Codemasters"), vec![310560, 421020, 2488620]);
     assert_eq!(find(&separated, "[厂商] EA"), vec![1238810, 2488620]);
-    // Platform-port noise is STILL filtered out!
-    assert!(find(&separated, "Feral").is_empty());
-    assert!(find(&separated, "Aspyr").is_empty());
+    assert!(find(&separated, "Telminov").is_empty());
+
+    // Mode 3: `developers_only` — all developers included, publishers excluded (so Telminov appears, Loginovskikh doesn't!)
+    let devs_only = run("developers_only", false);
+    assert_eq!(find(&devs_only, "Telminov"), vec![1473050, 1766790]);
+    assert!(find(&devs_only, "Loginovskikh").is_empty());
+
+    // Mode 4: `all` — both developers & publishers included for everything!
+    let all_mode = run("all", false);
+    assert_eq!(find(&all_mode, "Telminov"), vec![1473050, 1766790]);
+    assert_eq!(find(&all_mode, "Loginovskikh"), vec![1473050, 1766790]);
 }

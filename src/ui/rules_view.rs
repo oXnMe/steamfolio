@@ -720,6 +720,82 @@ impl SteamFolioApp {
                         50,
                         cx,
                     ))
+                    .child({
+                        let cur_mode = self.config.developer_aggregation_mode.trim().to_lowercase();
+                        let active_mode = if cur_mode == "developers_only" || cur_mode == "all" {
+                            cur_mode.as_str()
+                        } else {
+                            "curated"
+                        };
+                        let mode_hint = match active_mode {
+                            "developers_only" => lang.t(
+                                "仅按游戏开发商全量聚合（不包含发行商）",
+                                "僅依遊戲開發商全量聚合（不包含發行商）",
+                                "Group all developers only (excludes publishers)",
+                            ),
+                            "all" => lang.t(
+                                "全量同时聚合所有开发商与发行商（大库分类较多）",
+                                "全量同時聚合所有開發商與發行商（大庫分類較多）",
+                                "Group all developers & publishers (large libraries may produce many collections)",
+                            ),
+                            _ => lang.t(
+                                "仅聚合主流大厂与精品独立厂牌（同时查开发商+发行商，过滤喜加一小厂）",
+                                "僅聚合主流大廠與精品獨立廠牌（同時查開發商+發行商，過濾喜加一小廠）",
+                                "Curated major publishers & boutique studios only (cleanest for large libraries)",
+                            ),
+                        };
+                        let modes: [(&str, &str); 3] = [
+                            ("curated", lang.t("仅知名厂牌", "僅知名廠牌", "Curated")),
+                            ("developers_only", lang.t("仅开发商", "僅開發商", "Devs Only")),
+                            ("all", lang.t("开发商 + 发行商", "開發商 + 發行商", "Devs + Pubs")),
+                        ];
+                        let mut seg = h_flex().flex_wrap().gap(px(4.0));
+                        for (idx, (key, lbl)) in modes.iter().enumerate() {
+                            let selected = active_mode == *key;
+                            let k = (*key).to_string();
+                            let btn = Button::new(("dev-mode", idx))
+                                .xsmall()
+                                .label(*lbl)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_config_patch(
+                                        json!({"developer_aggregation_mode": k}),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }));
+                            seg = seg.child(if selected { btn.primary() } else { btn.secondary() });
+                        }
+                        v_flex()
+                            .w_full()
+                            .gap(px(8.0))
+                            .p(px(10.0))
+                            .rounded(RADIUS_MD)
+                            .bg(rgba(0x070b13b8))
+                            .border_1()
+                            .border_color(hairline())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(text_color())
+                                            .child(lang.t(
+                                                "厂商聚合模式",
+                                                "廠商聚合模式",
+                                                "Studio Aggregation Mode",
+                                            )),
+                                    )
+                                    .child(div().flex_shrink_0().child(seg)),
+                            )
+                            .child(div().text_xs().text_color(muted_color()).child(mode_hint))
+                    })
                     .child(stepper(
                         "st-mincol",
                         lang.t("单个分类最少几款游戏才保留", "單個分類最少幾款遊戲才保留", "Min games to keep a collection"),
