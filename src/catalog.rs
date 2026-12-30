@@ -47,10 +47,35 @@ pub struct CatalogData {
     pub appid_overrides: BTreeMap<String, AppIdOverride>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LocalizedNames {
+    pub zh_cn: String,
+    pub zh_tw: String,
+    pub en: String,
+}
+
+impl LocalizedNames {
+    pub fn for_lang(&self, lang: crate::i18n::UiLang) -> Option<&str> {
+        let pick = match lang {
+            crate::i18n::UiLang::ZhCn => self.zh_cn.trim(),
+            crate::i18n::UiLang::ZhTw => self.zh_tw.trim(),
+            crate::i18n::UiLang::En => self.en.trim(),
+        };
+        if pick.is_empty() {
+            None
+        } else {
+            Some(pick)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeriesEntry {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub i18n: Option<LocalizedNames>,
     #[serde(default)]
     pub pattern: String,
     #[serde(default)]
@@ -67,6 +92,8 @@ pub struct SeriesEntry {
 pub struct StudioEntry {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub i18n: Option<LocalizedNames>,
     #[serde(default)]
     pub pattern: String,
     #[serde(default)]
@@ -146,9 +173,11 @@ pub struct CompiledCatalog {
     pub status: CatalogStatus,
     pub series_set: RegexSet,
     pub series_defs: Vec<CompiledSeriesDef>,
+    pub series_i18n: HashMap<String, LocalizedNames>,
     pub priority_prefix_rules: Vec<(Regex, String)>,
     pub studio_set: RegexSet,
     pub studio_defs: Vec<CompiledStudioDef>,
+    pub studio_i18n: HashMap<String, LocalizedNames>,
     pub studio_curated_map: HashMap<String, bool>,
     pub unconditional_subsidiaries: HashMap<String, String>,
     pub contextual_subsidiaries: HashMap<String, String>,
@@ -209,11 +238,15 @@ impl CompiledCatalog {
 
         let mut series_pats: Vec<String> = Vec::with_capacity(data.series.len());
         let mut series_defs: Vec<CompiledSeriesDef> = Vec::with_capacity(data.series.len());
+        let mut series_i18n: HashMap<String, LocalizedNames> = HashMap::new();
         let mut priority_prefix_rules: Vec<(Regex, String)> = Vec::new();
 
         for entry in &data.series {
             if entry.name.trim().is_empty() {
                 continue;
+            }
+            if let Some(ref loc) = entry.i18n {
+                series_i18n.insert(entry.name.trim().to_lowercase(), loc.clone());
             }
             if let Some(pat) = build_combined_pattern(&entry.pattern, &entry.aliases) {
                 // Validate individual regex syntax so we get a clear error on a bad pattern
@@ -258,10 +291,14 @@ impl CompiledCatalog {
 
         let mut studio_pats: Vec<String> = Vec::with_capacity(data.studios.len());
         let mut studio_defs: Vec<CompiledStudioDef> = Vec::with_capacity(data.studios.len());
+        let mut studio_i18n: HashMap<String, LocalizedNames> = HashMap::new();
         let mut studio_curated_map: HashMap<String, bool> = HashMap::new();
         for entry in &data.studios {
             if entry.name.trim().is_empty() {
                 continue;
+            }
+            if let Some(ref loc) = entry.i18n {
+                studio_i18n.insert(entry.name.trim().to_lowercase(), loc.clone());
             }
             if let Some(pat) = build_combined_pattern(&entry.pattern, &entry.aliases) {
                 Regex::new(&pat)
@@ -327,9 +364,11 @@ impl CompiledCatalog {
             status,
             series_set,
             series_defs,
+            series_i18n,
             priority_prefix_rules,
             studio_set,
             studio_defs,
+            studio_i18n,
             studio_curated_map,
             unconditional_subsidiaries,
             contextual_subsidiaries,
@@ -362,6 +401,24 @@ impl CompiledCatalog {
 
     pub fn appid_override(&self, app_id: u64) -> Option<&AppIdOverride> {
         self.appid_overrides.get(&app_id)
+    }
+
+    pub fn localize_series_name(&self, canonical: &str, lang: crate::i18n::UiLang) -> String {
+        if let Some(loc) = self.series_i18n.get(&canonical.trim().to_lowercase()) {
+            if let Some(v) = loc.for_lang(lang) {
+                return v.to_string();
+            }
+        }
+        canonical.to_string()
+    }
+
+    pub fn localize_studio_name(&self, canonical: &str, lang: crate::i18n::UiLang) -> String {
+        if let Some(loc) = self.studio_i18n.get(&canonical.trim().to_lowercase()) {
+            if let Some(v) = loc.for_lang(lang) {
+                return v.to_string();
+            }
+        }
+        canonical.to_string()
     }
 }
 

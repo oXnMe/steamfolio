@@ -2779,8 +2779,8 @@ impl CategorizationEngine {
 
         let buckets = merged_buckets;
 
-        let is_zh_cn =
-            crate::i18n::UiLang::from_code(&self.config.language) == crate::i18n::UiLang::ZhCn;
+        let ui_lang = crate::i18n::UiLang::from_code(&self.config.language);
+        let is_zh_cn = ui_lang == crate::i18n::UiLang::ZhCn;
         let min_size = self.config.min_series_size.max(2);
         let mut out = HashMap::new();
 
@@ -2817,10 +2817,11 @@ impl CategorizationEngine {
             } else {
                 key
             };
+            let localized = cat.localize_series_name(&raw_display, ui_lang);
             let display = if is_zh_cn {
-                crate::zh_conv::display_for_zh_cn(&raw_display)
+                crate::zh_conv::display_for_zh_cn(&localized)
             } else {
-                raw_display
+                localized
             };
 
             for aid in app_ids {
@@ -2974,10 +2975,11 @@ impl CategorizationEngine {
                             .map(|(d, _)| d.clone())
                     })
                     .unwrap_or(key);
+                let localized = cat.localize_studio_name(&best_display, ui_lang);
                 let final_display = if is_zh_cn {
-                    crate::zh_conv::display_for_zh_cn(&best_display)
+                    crate::zh_conv::display_for_zh_cn(&localized)
                 } else {
-                    best_display
+                    localized
                 };
                 for aid in aids {
                     out.entry(aid).or_default().push(final_display.clone());

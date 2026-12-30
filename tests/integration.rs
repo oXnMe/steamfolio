@@ -4468,3 +4468,45 @@ fn test_vndb_release_parsing_and_studio_enrichment() {
     assert!(rec.wiki_genres.iter().any(|g| g == "Visual Novel"));
     assert!(rec.sources.iter().any(|s| s == "vndb"));
 }
+
+#[test]
+fn test_catalog_i18n_trilingual_series_and_studio_display() {
+    let mut games = BTreeMap::new();
+    for (aid, name) in [(418370u64, "Resident Evil 7 Biohazard"), (883710, "Resident Evil 2")] {
+        let mut r = GameRecord::new(aid);
+        r.name = name.into();
+        r.developers.push("CAPCOM Co., Ltd.".into());
+        r.publishers.push("CAPCOM Co., Ltd.".into());
+        games.insert(aid, r);
+    }
+
+    let run_with_lang = |lang_code: &str| -> Vec<String> {
+        let mut cfg = AppConfig::default();
+        cfg.language = lang_code.into();
+        cfg.naming_style = "clean".into();
+        cfg.min_developer_games = 2;
+        for v in cfg.dimensions.values_mut() {
+            *v = false;
+        }
+        cfg.dimensions.insert("series".into(), true);
+        cfg.dimensions.insert("developer".into(), true);
+        let mut g = games.clone();
+        CategorizationEngine::new(cfg)
+            .categorize(&mut g)
+            .into_iter()
+            .map(|p| p.name)
+            .collect()
+    };
+
+    let cn = run_with_lang("schinese");
+    assert!(cn.iter().any(|n| n.contains("生化危机 / Resident Evil")), "cn={:?}", cn);
+    assert!(cn.iter().any(|n| n.contains("Capcom / 卡普空")), "cn={:?}", cn);
+
+    let tw = run_with_lang("tchinese");
+    assert!(tw.iter().any(|n| n.contains("惡靈古堡 / Resident Evil")), "tw={:?}", tw);
+    assert!(tw.iter().any(|n| n.contains("Capcom / 卡普空")), "tw={:?}", tw);
+
+    let en = run_with_lang("english");
+    assert!(en.iter().any(|n| n.ends_with("Resident Evil") && !n.contains("生化危机")), "en={:?}", en);
+    assert!(en.iter().any(|n| n.ends_with("Capcom") && !n.contains("卡普空")), "en={:?}", en);
+}
