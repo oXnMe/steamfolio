@@ -2,6 +2,21 @@
 
 本文档仅记录 SteamFolio 桌面应用与内置 MCP Server 的功能变更与问题修复。
 
+## [v1.1.0] - 2026-12-30
+
+### 新增与优化
+- **社区分类规则库解耦与启动自动热更新**：将内置系列词典、精选厂牌表、母子公司族谱、假系列/词干黑名单及单作 AppID 精准纠偏解耦为独立规则库（[db.pixsky.net](https://db.pixsky.net/) / [oXnMe/steamfolio-catalog](https://github.com/oXnMe/steamfolio-catalog)）：
+  - 客户端内嵌离线基线保证断网可用，启动或手动检查时自动按 `db.pixsky.net → GitHub Raw → jsDelivr → gh-proxy` 路线拉取最新规则并校验 `schema_version`、SHA-1 与正则编译后原子热替换，无需等待客户端发版即可生效。
+  - 在「扫描游戏库」、「分类规则 → 系列归并 & 自定义规则」与「设置」三处提供规则库状态说明、手动热更新及一键跳转在线规则库与判定诊断台入口，支持玩家使用 Steam 登录零代码提交系列、厂牌或 AppID 纠偏。
+- **接入免密钥 VNDB 视觉小说 / Galgame 数据源**：内置 VNDB Kana API v2 批量查询（默认开启，SQLite 缓存 30 天），按视觉小说/动漫标签、已知 VN 发行商与日文标题精准筛选候选作品，自动补全原厂社团（如 `Yuzusoft`、`Key`、`Frontwing` 等）与 `Visual Novel` 题材，并内置请求频率控制与 `Retry-After` 限流退避；扫描页「测试连通性」与设置页「免密钥权威库」同步接入 `VNDB` 探测与独立开关。
+- **Galgame / 视觉小说分类与系列归并精细化**：
+  - 全年龄 Steam 视觉小说不再仅因 Wikidata 标注 `eroge` 被强行隔离至 R18（仅以 Steam 官方成人描述符与强 R18 信号为准），正常参与 `[厂商]` 与常规分类；新增收录柚子社（`Yuzusoft / 柚子社`）等 20+ 家 VN 社团并防止厂商名串入 `[系列]`。
+  - 增强标题词干版本后缀清洗（支持空格分隔的 `DIRECTOR'S CUT`、`Special Edition`、`导演剪辑版` 等）并收录 `死亡搁浅 / Death Stranding`，准确合并原版与导演剪辑版。
+  - 新增系列「标题前缀联名优先（`priority_prefix`）」机制，`LEGO Batman` / `LEGO Star Wars` 等乐高联名作优先归入 `乐高 / LEGO`，避免被外部交叉标签拆散，同时 `Batman: Arkham` 系列仍准确保留在 `蝙蝠侠 / Batman`。
+
+### 修复
+- **设置页 MCP 工具数同步**：改为从内置 MCP 工具定义动态读取列表与数量（当前正确显示 `内置 11 工具`），避免文案与实际工具数不一致。
+
 ## [v1.0.10] - 2026-12-29
 
 ### 新增与优化
