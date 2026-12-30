@@ -922,6 +922,10 @@ pub struct SteamFolioApp {
     pub update_check_done: bool,
     pub update_install: Arc<Mutex<UpdateInstallProgress>>,
 
+    // Community knowledge catalog hot-update state
+    pub catalog_checking: bool,
+    pub catalog_status_msg: String,
+
     // Persistent GPUI InputState entities
     pub col_search_input: Entity<InputState>,
     pub game_search_input: Entity<InputState>,
@@ -1174,6 +1178,8 @@ impl SteamFolioApp {
             update_checking: false,
             update_check_done: false,
             update_install: Arc::new(Mutex::new(UpdateInstallProgress::default())),
+            catalog_checking: false,
+            catalog_status_msg: String::new(),
             col_search_input,
             game_search_input,
             steam_path_input,
@@ -1191,7 +1197,77 @@ impl SteamFolioApp {
         app.spawn_steam_status_watcher(window, cx);
         app.spawn_mcp_sync_watcher(window, cx);
         app.spawn_auto_update_check(false, window, cx);
+        app.spawn_catalog_update_check(false, window, cx);
         app
+    }
+
+    /// Silent startup or manual check for community knowledge catalog hot-updates
+    /// (`oXnMe/steamfolio-catalog`: GitHub Raw -> jsDelivr -> gh-proxy).
+    pub fn spawn_catalog_update_check(
+        &mut self,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog_checking {
+            return;
+        }
+        self.catalog_checking = true;
+        cx.notify();
+
+        let data_dir = self.service.data_dir.clone();
+        let proxy_url = self.config.proxy_url.clone();
+        let rt = Arc::clone(&self.runtime);
+        let lang = self.ui_lang();
+        cx.spawn_in(window, async move |this, cx| {
+            if !manual {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1800))
+                    .await;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let res = crate::catalog::check_and_update_catalog(&data_dir, &proxy_url).await;
+                let _ = tx.send(res);
+            });
+            let result = rx.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.catalog_checking = false;
+                match result {
+                    Ok(Ok(outcome)) => {
+                        app.catalog_status_msg = outcome.message.clone();
+                        if outcome.updated {
+                            app.apply_config_patch(json!({}), None, window, cx);
+                            window.push_notification(
+                                Notification::success(outcome.message),
+                                cx,
+                            );
+                        } else if manual {
+                            window.push_notification(
+                                Notification::info(outcome.message),
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if manual {
+                            app.catalog_status_msg = format!(
+                                "{}: {}",
+                                lang.t("检查失败", "檢查失敗", "Check failed"),
+                                e
+                            );
+                            window.push_notification(
+                                Notification::warning(app.catalog_status_msg.clone()),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Automatic background update check on launch (or manual check from About dialog):
@@ -2489,7 +2565,7 @@ impl SteamFolioApp {
             return;
         }
         self.probing_sources = true;
-        for id in ["steam", "wikidata", "pcgamingwiki", "igdb"] {
+        for id in ["steam", "wikidata", "pcgamingwiki", "vndb", "igdb"] {
             self.probe_states.insert(id, ProbeState::Checking);
         }
         let cfg = self.config.clone();

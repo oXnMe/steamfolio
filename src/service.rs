@@ -74,6 +74,7 @@ impl SteamCateService {
     /// frame 1 immediately while `restore_last_snapshot()` runs on a background thread.
     pub fn new_lazy(data_dir: Option<&Path>) -> Result<Self> {
         let data_dir = get_data_dir(data_dir);
+        crate::catalog::init_catalog_from_cache(&data_dir);
         let config_path = data_dir.join("config.json");
         let backup_root = data_dir.join("backups");
         let cache = Arc::new(MetadataCache::open(&data_dir.join("cache.sqlite3"))?);
@@ -750,19 +751,36 @@ impl SteamCateService {
         let enricher = LibraryEnricher::new(Arc::clone(&self.cache), cfg.clone());
         let mut warnings = Vec::new();
         let mut wiki_cfg = cfg.open_wiki.clone();
-        if !wiki_cfg.use_wikidata && !wiki_cfg.use_pcgamingwiki {
+        if !wiki_cfg.use_wikidata && !wiki_cfg.use_pcgamingwiki && !wiki_cfg.use_vndb {
             wiki_cfg.use_wikidata = true;
             wiki_cfg.use_pcgamingwiki = true;
+            wiki_cfg.use_vndb = true;
         }
-        let count = enricher
-            .enrich_with_open_wiki(
-                &mut games,
-                &wiki_cfg,
-                progress_cb.as_ref(),
-                cancel_flag.as_ref(),
-                &mut warnings,
-            )
-            .await;
+        let count = if wiki_cfg.use_wikidata || wiki_cfg.use_pcgamingwiki {
+            enricher
+                .enrich_with_open_wiki(
+                    &mut games,
+                    &wiki_cfg,
+                    progress_cb.as_ref(),
+                    cancel_flag.as_ref(),
+                    &mut warnings,
+                )
+                .await
+        } else {
+            0
+        };
+        let vndb_count = if wiki_cfg.use_vndb {
+            enricher
+                .enrich_with_vndb(
+                    &mut games,
+                    progress_cb.as_ref(),
+                    cancel_flag.as_ref(),
+                    &mut warnings,
+                )
+                .await
+        } else {
+            0
+        };
 
         let engine = CategorizationEngine::new(cfg);
         let plans = engine.categorize_fast(&mut games, false);
@@ -777,6 +795,7 @@ impl SteamCateService {
 
         Ok(json!({
             "wiki_enriched": count,
+            "vndb_enriched": vndb_count,
             "warnings": warnings,
             "total_collections": total_collections,
         }))

@@ -26,6 +26,7 @@ const CACHE_TTL_STEAMSPY: i64 = 14 * 86400;
 const CACHE_TTL_ACHIEVEMENTS: i64 = 3 * 86400;
 const CACHE_TTL_IGDB: i64 = 30 * 86400;
 const CACHE_TTL_WIKI: i64 = 30 * 86400;
+const CACHE_TTL_VNDB: i64 = 30 * 86400;
 const CACHE_TTL_AI: i64 = 90 * 86400;
 
 const USER_AGENT: &str = "steam-cate-rs/1.0 (+https://github.com/steam-cate)";
@@ -368,6 +369,8 @@ impl LibraryEnricher {
         let mut igdb_fetched = 0usize;
         let mut wiki_cached = 0usize;
         let mut wiki_fetched = 0usize;
+        let mut vndb_cached = 0usize;
+        let mut vndb_fetched = 0usize;
         let mut ai_cached = 0usize;
         let mut ai_fetched = 0usize;
         let mut warnings: Vec<String> = Vec::new();
@@ -408,6 +411,7 @@ impl LibraryEnricher {
             .cache
             .get_many("achievements", &all_ids, Some(CACHE_TTL_ACHIEVEMENTS));
         let wiki_cache = self.cache.get_many("wiki", &all_ids, Some(CACHE_TTL_WIKI));
+        let vndb_cache = self.cache.get_many("vndb", &all_ids, Some(CACHE_TTL_VNDB));
         let igdb_cache = self.cache.get_many("igdb", &all_ids, Some(CACHE_TTL_IGDB));
         let ai_cache = self.cache.get_many("ai", &all_ids, Some(CACHE_TTL_AI));
 
@@ -446,6 +450,10 @@ impl LibraryEnricher {
                 apply_wiki_payload(rec, p);
                 wiki_cached += 1;
             }
+            if let Some(p) = vndb_cache.get(&rec.app_id) {
+                apply_vndb_payload(rec, p);
+                vndb_cached += 1;
+            }
             if let Some(p) = igdb_cache.get(&rec.app_id) {
                 apply_igdb_payload(rec, p);
                 igdb_cached += 1;
@@ -473,6 +481,8 @@ impl LibraryEnricher {
                 "achievements_fetched": 0,
                 "wiki_cached": wiki_cached,
                 "wiki_fetched": 0,
+                "vndb_cached": vndb_cached,
+                "vndb_fetched": 0,
                 "igdb_cached": igdb_cached,
                 "igdb_fetched": 0,
                 "ai_cached": ai_cached,
@@ -978,6 +988,13 @@ impl LibraryEnricher {
                 .await;
         }
 
+        // 5.5. Keyless VNDB Kana API v2 (Galgame / Visual Novel studios & genres by Steam AppID)
+        if self.config.open_wiki.enabled && self.config.open_wiki.use_vndb {
+            vndb_fetched = self
+                .enrich_with_vndb(games, progress_cb, cancel_flag, &mut warnings)
+                .await;
+        }
+
         // 6. Optional IGDB v4 Batch Metadata (authoritative collections/franchises & editorial genres/themes)
         if self.config.igdb.enabled
             && !self.config.igdb.client_id.trim().is_empty()
@@ -1008,6 +1025,8 @@ impl LibraryEnricher {
             "achievements_fetched": achievements_fetched,
             "wiki_cached": wiki_cached,
             "wiki_fetched": wiki_fetched,
+            "vndb_cached": vndb_cached,
+            "vndb_fetched": vndb_fetched,
             "igdb_cached": igdb_cached,
             "igdb_fetched": igdb_fetched,
             "ai_cached": ai_cached,
@@ -1417,6 +1436,170 @@ impl LibraryEnricher {
         }
         if !cache_batch.is_empty() {
             let _ = self.cache.set_many("wiki", &cache_batch);
+        }
+
+        fetched_count
+    }
+
+    /// Keyless VNDB Kana API v2 enricher for Galgame / Visual Novel Steam games.
+    /// Batches 30 Steam AppIDs per POST (`["or", ["extlink", "=", ["steam", id]], ...]`)
+    /// to fill canonical Japanese VN studio names (e.g. Yuzusoft, Key, Frontwing) and
+    /// `"Visual Novel"` genre metadata. Cached in SQLite (`source = "vndb"`) for 30 days.
+    pub async fn enrich_with_vndb(
+        &self,
+        games: &mut BTreeMap<u64, GameRecord>,
+        progress_cb: Option<&ProgressCb>,
+        cancel_flag: Option<&Arc<AtomicBool>>,
+        warnings: &mut Vec<String>,
+    ) -> usize {
+        let mut candidate_ids: Vec<u64> = games
+            .values()
+            .filter(|r| {
+                !r.is_non_steam
+                    && r.app_id < 0x8000_0000
+                    && matches!(r.app_type.as_str(), "game" | "unknown")
+                    && (!self.config.exclude_hidden_games || !r.is_hidden)
+                    && should_query_vndb(r)
+            })
+            .map(|r| r.app_id)
+            .collect();
+        candidate_ids.sort_by_key(|aid| {
+            let hidden = games.get(aid).map(|g| g.is_hidden).unwrap_or(false);
+            (hidden, *aid)
+        });
+
+        if candidate_ids.is_empty() {
+            return 0;
+        }
+
+        let cached_map = self
+            .cache
+            .get_many("vndb", &candidate_ids, Some(CACHE_TTL_VNDB));
+        let to_fetch: Vec<u64> = candidate_ids
+            .into_iter()
+            .filter(|id| !cached_map.contains_key(id))
+            .collect();
+
+        if to_fetch.is_empty() {
+            return 0;
+        }
+
+        let is_cancelled = || {
+            cancel_flag
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
+
+        let mut merged_results: BTreeMap<u64, Value> = BTreeMap::new();
+        let total = to_fetch.len();
+        let mut processed = 0usize;
+        let batch_size = 30usize;
+
+        for chunk in to_fetch.chunks(batch_size) {
+            if is_cancelled() {
+                break;
+            }
+            let filters: Value = if chunk.len() == 1 {
+                json!(["extlink", "=", ["steam", chunk[0]]])
+            } else {
+                let mut arr = Vec::with_capacity(chunk.len() + 1);
+                arr.push(json!("or"));
+                for &aid in chunk {
+                    arr.push(json!(["extlink", "=", ["steam", aid]]));
+                }
+                Value::Array(arr)
+            };
+            let body = json!({
+                "filters": filters,
+                "fields": "id,title,minage,extlinks{name,id},vns{id,title,developers{name,original}},producers{name,original,developer}",
+                "results": 100
+            });
+
+            let mut ok_json: Option<Value> = None;
+            let mut last_err: Option<String> = None;
+            for attempt in 0..2 {
+                match self
+                    .client
+                    .post("https://api.vndb.org/kana/release")
+                    .header("User-Agent", "SteamFolio/1.0 (+https://github.com/oXnMe/steamfolio)")
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let text = resp.text().await.unwrap_or_default();
+                        if status == 200 {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                                ok_json = Some(parsed);
+                            }
+                            break;
+                        } else if (status == 429 || status == 503) && attempt == 0 {
+                            sleep(Duration::from_secs(2)).await;
+                            continue;
+                        } else {
+                            last_err = Some(format!("VNDB API 返回 HTTP {}", status));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(format!(
+                            "VNDB API 请求失败: {}",
+                            format_reqwest_error(&e, "")
+                        ));
+                        if attempt == 0 {
+                            sleep(Duration::from_millis(800)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if let Some(parsed) = ok_json {
+                let allowed: HashSet<u64> = chunk.iter().copied().collect();
+                for (aid, payload) in parse_vndb_releases(&parsed, &allowed) {
+                    merged_results.entry(aid).or_insert(payload);
+                }
+            } else if let Some(err) = last_err {
+                warnings.push(err);
+                break;
+            }
+
+            processed = (processed + chunk.len()).min(total);
+            if let Some(cb) = progress_cb {
+                cb(
+                    "vndb",
+                    processed,
+                    total,
+                    &format!(
+                        "VNDB 视觉小说 / Galgame 社团补全 ({}/{}，已命中 {})",
+                        processed,
+                        total,
+                        merged_results.len()
+                    ),
+                );
+            }
+            if processed < total {
+                sleep(Duration::from_millis(350)).await;
+            }
+        }
+
+        let mut fetched_count = 0usize;
+        let mut cache_batch: Vec<(u64, Value)> = Vec::new();
+        for &aid in &to_fetch {
+            if let Some(payload) = merged_results.get(&aid) {
+                if let Some(rec) = games.get_mut(&aid) {
+                    apply_vndb_payload(rec, payload);
+                }
+                cache_batch.push((aid, payload.clone()));
+                fetched_count += 1;
+            } else if !is_cancelled() {
+                cache_batch.push((aid, json!({ "_not_found": true })));
+            }
+        }
+        if !cache_batch.is_empty() {
+            let _ = self.cache.set_many("vndb", &cache_batch);
         }
 
         fetched_count
@@ -3124,6 +3307,228 @@ pub fn apply_wiki_payload(rec: &mut GameRecord, data: &Value) {
     }
 }
 
+/// Heuristic filter so VNDB batch queries focus on plausible visual novels / anime / adventure
+/// titles without spending API quota on shooters, racing sims, or grand strategy titles.
+pub fn should_query_vndb(rec: &GameRecord) -> bool {
+    let mut has_explicit_vn = false;
+    let mut has_plausible = false;
+    let mut has_non_vn = false;
+
+    for raw in rec
+        .tags
+        .keys()
+        .chain(rec.genres.iter())
+        .chain(rec.wiki_genres.iter())
+        .chain(rec.igdb_genres.iter())
+    {
+        let low = raw.trim().to_lowercase();
+        if matches!(
+            low.as_str(),
+            "visual novel"
+                | "dating sim"
+                | "otome"
+                | "eroge"
+                | "kinetic novel"
+                | "anime"
+                | "视觉小说"
+                | "視覺小說"
+                | "恋爱模拟"
+                | "戀愛模擬"
+                | "动漫"
+                | "動漫"
+        ) || low.contains("visual novel")
+            || low.contains("eroge")
+        {
+            has_explicit_vn = true;
+        }
+        if matches!(
+            low.as_str(),
+            "adventure"
+                | "casual"
+                | "indie"
+                | "romance"
+                | "story rich"
+                | "choose your own adventure"
+                | "interactive fiction"
+                | "jrpg"
+                | "rpg"
+                | "simulation"
+                | "冒险"
+                | "冒險"
+                | "休闲"
+                | "休閒"
+                | "独立"
+                | "獨立"
+                | "角色扮演"
+                | "模拟"
+                | "模擬"
+        ) {
+            has_plausible = true;
+        }
+        if matches!(
+            low.as_str(),
+            "fps"
+                | "first-person shooter"
+                | "racing"
+                | "sports"
+                | "grand strategy"
+                | "city builder"
+                | "battle royale"
+                | "moba"
+                | "real-time strategy"
+                | "rts"
+                | "竞速"
+                | "體育"
+                | "体育"
+        ) {
+            has_non_vn = true;
+        }
+    }
+
+    if has_explicit_vn {
+        return true;
+    }
+    if has_non_vn {
+        return false;
+    }
+    has_plausible || (rec.tags.is_empty() && rec.genres.is_empty())
+}
+
+pub fn parse_vndb_releases(
+    data: &Value,
+    allowed_ids: &HashSet<u64>,
+) -> BTreeMap<u64, Value> {
+    let mut out: BTreeMap<u64, Value> = BTreeMap::new();
+    let Some(results) = data.get("results").and_then(|v| v.as_array()) else {
+        return out;
+    };
+
+    for rel in results {
+        let mut steam_ids: Vec<u64> = Vec::new();
+        if let Some(extlinks) = rel.get("extlinks").and_then(|v| v.as_array()) {
+            for link in extlinks {
+                let is_steam = link
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("steam"))
+                    .unwrap_or(false);
+                if !is_steam {
+                    continue;
+                }
+                if let Some(aid) = link
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    if (allowed_ids.is_empty() || allowed_ids.contains(&aid))
+                        && !steam_ids.contains(&aid)
+                    {
+                        steam_ids.push(aid);
+                    }
+                }
+            }
+        }
+        if steam_ids.is_empty() {
+            continue;
+        }
+
+        let mut developers: Vec<String> = Vec::new();
+        let mut push_dev = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !developers.iter().any(|d| d.eq_ignore_ascii_case(trimmed))
+            {
+                developers.push(trimmed.to_string());
+            }
+        };
+
+        let mut vn_id = String::new();
+        let mut title = rel
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if let Some(vns) = rel.get("vns").and_then(|v| v.as_array()) {
+            if let Some(first_vn) = vns.first() {
+                if let Some(id) = first_vn.get("id").and_then(|v| v.as_str()) {
+                    vn_id = id.to_string();
+                }
+                if let Some(t) = first_vn.get("title").and_then(|v| v.as_str()) {
+                    if !t.trim().is_empty() {
+                        title = t.trim().to_string();
+                    }
+                }
+            }
+            for vn in vns {
+                if let Some(devs) = vn.get("developers").and_then(|v| v.as_array()) {
+                    for d in devs {
+                        if let Some(name) = d.get("name").and_then(|v| v.as_str()) {
+                            push_dev(name);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(prods) = rel.get("producers").and_then(|v| v.as_array()) {
+            for p in prods {
+                if p.get("developer").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    if let Some(name) = p.get("name").and_then(|v| v.as_str()) {
+                        push_dev(name);
+                    }
+                }
+            }
+        }
+
+        let payload = json!({
+            "vn_id": vn_id,
+            "title": title,
+            "developers": developers,
+            "minage": rel.get("minage").cloned().unwrap_or(Value::Null),
+        });
+        for aid in steam_ids {
+            out.entry(aid).or_insert_with(|| payload.clone());
+        }
+    }
+    out
+}
+
+pub fn apply_vndb_payload(rec: &mut GameRecord, data: &Value) {
+    let Some(obj) = data.as_object() else {
+        return;
+    };
+    if obj
+        .get("_not_found")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    rec.add_source("vndb");
+    if let Some(devs) = obj.get("developers").and_then(|v| v.as_array()) {
+        for dev in devs.iter().filter_map(|v| v.as_str()) {
+            let trimmed = dev.trim();
+            if !trimmed.is_empty()
+                && !rec
+                    .developers
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                rec.developers.push(trimmed.to_string());
+            }
+        }
+    }
+    if !rec
+        .wiki_genres
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case("Visual Novel"))
+    {
+        rec.wiki_genres.push("Visual Novel".to_string());
+    }
+}
+
 pub fn apply_igdb_payload(rec: &mut GameRecord, data: &Value) {
     let Some(obj) = data.as_object() else {
         return;
@@ -3330,6 +3735,26 @@ pub async fn probe_data_sources(config: &AppConfig) -> Vec<SourceProbeResult> {
         }
     };
 
+    // 3.5. VNDB Kana API v2 (keyless visual novel / Galgame database)
+    let c_vndb = client.clone();
+    let f_vndb = async move {
+        let t0 = std::time::Instant::now();
+        let url = "https://api.vndb.org/kana/schema";
+        let state = match c_vndb
+            .get(url)
+            .header("User-Agent", "SteamFolio/1.0 (+https://github.com/oXnMe/steamfolio)")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                ProbeState::Online(t0.elapsed().as_millis() as u64)
+            }
+            Ok(resp) => ProbeState::Blocked(format!("HTTP {}", resp.status().as_u16())),
+            Err(e) => ProbeState::Error(short_net_err(&e)),
+        };
+        SourceProbeResult { id: "vndb", state }
+    };
+
     // 4. IGDB (ALWAYS probe connectivity regardless of `igdb.enabled`!
     //    - If Twitch keys are configured: verify Twitch OAuth token + latency
     //    - If Twitch keys are not configured: probe IGDB API edge reachability + latency)
@@ -3377,8 +3802,8 @@ pub async fn probe_data_sources(config: &AppConfig) -> Vec<SourceProbeResult> {
         SourceProbeResult { id: "igdb", state }
     };
 
-    let (r1, r2, r3, r4) = tokio::join!(f_steam, f_wd, f_pcgw, f_igdb);
-    vec![r1, r2, r3, r4]
+    let (r1, r2, r3, r_vndb, r4) = tokio::join!(f_steam, f_wd, f_pcgw, f_vndb, f_igdb);
+    vec![r1, r2, r3, r_vndb, r4]
 }
 
 fn short_net_err(e: &reqwest::Error) -> String {

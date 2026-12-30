@@ -50,6 +50,7 @@ impl SteamFolioApp {
         let has_api = !self.config.steam_api_key.trim().is_empty();
         let has_wiki_wd = self.config.open_wiki.enabled && self.config.open_wiki.use_wikidata;
         let has_wiki_pcgw = self.config.open_wiki.enabled && self.config.open_wiki.use_pcgamingwiki;
+        let has_wiki_vndb = self.config.open_wiki.enabled && self.config.open_wiki.use_vndb;
         let has_igdb_keys = !self.config.igdb.client_id.trim().is_empty()
             && !self.config.igdb.client_secret.trim().is_empty();
         let has_igdb_enabled = self.config.igdb.enabled;
@@ -455,6 +456,21 @@ impl SteamFolioApp {
                                 }],
                             ))
                             .child(render_source_row(
+                                "vndb",
+                                "VNDB",
+                                lang.t(
+                                    "免密钥视觉小说 / Galgame 库（自动补全原厂社团与题材）",
+                                    "免金鑰視覺小說 / Galgame 庫（自動補全原廠社團與題材）",
+                                    "Keyless visual novel database (canonical VN studios & genres)",
+                                )
+                                .into(),
+                                vec![if has_wiki_vndb {
+                                    (lang.t("已启用", "已啟用", "Enabled"), PillTone::Accent)
+                                } else {
+                                    (lang.t("未启用", "未啟用", "Disabled"), PillTone::Muted)
+                                }],
+                            ))
+                            .child(render_source_row(
                                 "igdb",
                                 "IGDB",
                                 lang.t(
@@ -481,7 +497,87 @@ impl SteamFolioApp {
                                         (lang.t("未启用", "未啟用", "Disabled"), PillTone::Muted)
                                     },
                                 ],
-                            )),
+                            ))
+                            .child({
+                                let cstat = crate::catalog::catalog_status();
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(RADIUS_SM)
+                                    .bg(accent_tint())
+                                    .border_1()
+                                    .border_color(accent_border())
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(svg_icon(IconName::BookOpen, 14.0, accent_color()))
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(text_bright())
+                                                                    .child(lang.t(
+                                                                        "分类规则库",
+                                                                        "分類規則庫",
+                                                                        "Catalog Rules",
+                                                                    )),
+                                                            )
+                                                            .child(pill(
+                                                                format!(
+                                                                    "v{} · {} {} · {} {}",
+                                                                    cstat.version,
+                                                                    cstat.series_count,
+                                                                    lang.t("系列", "系列", "series"),
+                                                                    cstat.studios_count,
+                                                                    lang.t("厂牌", "廠牌", "studios"),
+                                                                ),
+                                                                PillTone::Accent,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted_color())
+                                                            .truncate()
+                                                            .child(lang.t(
+                                                                "社区共创系列词典、厂商族谱与 AppID 纠偏，支持在线诊断判定路径",
+                                                                "社群共創系列詞典、廠商族譜與 AppID 糾偏，支援線上診斷判定路徑",
+                                                                "Community series, studio tree & AppID overrides with online diagnostics",
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex_shrink_0().child(
+                                            Button::new("scan-open-catalog")
+                                                .secondary()
+                                                .xsmall()
+                                                .icon(IconName::ExternalLink)
+                                                .label(lang.t("规则库", "規則庫", "Catalog"))
+                                                .on_click(|_, _, _| {
+                                                    let _ = open::that(
+                                                        crate::catalog::CATALOG_PORTAL_URL,
+                                                    );
+                                                }),
+                                        ),
+                                    )
+                            }),
                     ),
             )
             // Primary & Sub Scan Actions (disabled during active background scan to prevent double-submit)
@@ -532,7 +628,7 @@ impl SteamFolioApp {
                                         .flex_1()
                                         .disabled(is_busy)
                                         .icon(IconName::BookOpen)
-                                        .label(lang.t("补拉 Wiki 权威库", "補拉 Wiki 權威庫", "Enrich Wiki"))
+                                        .label(lang.t("补拉 Wiki / VNDB", "補拉 Wiki / VNDB", "Enrich Wiki / VNDB"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.start_bg_task("wiki", window, cx);
                                         })),

@@ -908,6 +908,116 @@ impl SteamFolioApp {
 
     fn render_rules_custom(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.ui_lang();
+        let cstat = crate::catalog::catalog_status();
+        let src_lbl = match cstat.source.as_str() {
+            "remote" => lang.t("已热更新", "已熱更新", "Live"),
+            "cached" => lang.t("本地缓存", "本機快取", "Cached"),
+            _ => lang.t("内置基线", "內建基線", "Bundled"),
+        };
+
+        let catalog_intro_card = card()
+            .w_full()
+            .p(px(14.0))
+            .bg(accent_tint())
+            .border_color(accent_border())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.0))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(5.0))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .flex_wrap()
+                                    .child(svg_icon(IconName::BookOpen, 15.0, accent_color()))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text_bright())
+                                            .child(lang.t(
+                                                "SteamFolio 社区分类规则库（自动热更新）",
+                                                "SteamFolio 社群分類規則庫（自動熱更新）",
+                                                "SteamFolio Community Rules Catalog (Auto Hot-Update)",
+                                            )),
+                                    )
+                                    .child(pill(
+                                        format!("v{} · {}", cstat.version, src_lbl),
+                                        if cstat.source == "embedded" {
+                                            PillTone::Muted
+                                        } else {
+                                            PillTone::Ok
+                                        },
+                                    ))
+                                    .child(pill(
+                                        format!(
+                                            "{} {} · {} {} · {} {} · {} {}",
+                                            cstat.series_count,
+                                            lang.t("系列", "系列", "series"),
+                                            cstat.studios_count,
+                                            lang.t("厂牌", "廠牌", "studios"),
+                                            cstat.subsidiary_count,
+                                            lang.t("族谱", "族譜", "subsidiaries"),
+                                            cstat.overrides_count,
+                                            lang.t("AppID纠偏", "AppID糾偏", "overrides"),
+                                        ),
+                                        PillTone::Accent,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_color())
+                                    .child(lang.t(
+                                        "下方用于配置仅对你生效的本地规则；而全站通用的系列词典、精选厂牌、母子公司族谱与单作纠偏均由在线规则库驱动。遇到归类偏差可前往规则库查看客户端判定路径并用 Steam 一键提交纠偏。",
+                                        "下方用於設定僅對你生效的本機規則；而全站通用的系列詞典、精選廠牌、母子公司族譜與單作糾偏均由線上規則庫驅動。遇到歸類偏差可前往規則庫查看用戶端判定路徑並用 Steam 一鍵提交糾偏。",
+                                        "Configure personal local rules below; shared series dictionaries, studio trees, and AppID overrides are powered by the online catalog. Inspect client logic or submit fixes via Steam login.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("rules-catalog-refresh")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .disabled(self.catalog_checking)
+                                    .label(if self.catalog_checking {
+                                        lang.t("检查中...", "檢查中...", "Checking...")
+                                    } else {
+                                        lang.t("检查热更新", "檢查熱更新", "Check Update")
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.spawn_catalog_update_check(true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("rules-catalog-open")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label(lang.t(
+                                        "打开规则库 & 诊断",
+                                        "開啟規則庫 & 診斷",
+                                        "Open Catalog & Diagnostics",
+                                    ))
+                                    .on_click(|_, _, _| {
+                                        let _ = open::that(crate::catalog::CATALOG_PORTAL_URL);
+                                    }),
+                            ),
+                    ),
+            );
+
         let alias_card = card()
             .flex_1()
             .min_w_0()
@@ -940,11 +1050,20 @@ impl SteamFolioApp {
                     ),
             )
             .child(if self.config.series_aliases.is_empty() {
-                empty_box(lang.t(
-                    "暂无自定义系列归并（内置已自动识别 129 个知名系列及同厂商同前缀系列）",
-                    "暫無自訂系列歸併（內建已自動辨識 129 個知名系列及同廠商同前綴系列）",
-                    "No custom series aliases yet (129 franchises & studio prefixes are auto-detected)",
-                ))
+                empty_box(match lang {
+                    crate::i18n::UiLang::ZhCn => format!(
+                        "暂无本地自定义系列归并（规则库已内置 {} 个知名系列、同厂商同前缀与 Wikidata 权威归类）",
+                        cstat.series_count
+                    ),
+                    crate::i18n::UiLang::ZhTw => format!(
+                        "暫無本機自訂系列歸併（規則庫已內建 {} 個知名系列、同廠商同前綴與 Wikidata 權威歸類）",
+                        cstat.series_count
+                    ),
+                    crate::i18n::UiLang::En => format!(
+                        "No local series aliases yet ({} curated franchises + Wikidata auto-detected)",
+                        cstat.series_count
+                    ),
+                })
                 .into_any_element()
             } else {
                 v_flex()
@@ -1115,12 +1234,18 @@ impl SteamFolioApp {
                     .into_any_element()
             });
 
-        h_flex()
+        v_flex()
             .w_full()
-            .gap(px(16.0))
-            .items_start()
-            .child(alias_card)
-            .child(custom_card)
+            .gap(px(14.0))
+            .child(catalog_intro_card)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(16.0))
+                    .items_start()
+                    .child(alias_card)
+                    .child(custom_card),
+            )
     }
 
     fn render_rules_edits(&self, cx: &mut Context<Self>) -> impl IntoElement {

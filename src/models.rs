@@ -445,6 +445,7 @@ pub struct OpenWikiConfig {
     pub enabled: bool,
     pub use_wikidata: bool,
     pub use_pcgamingwiki: bool,
+    pub use_vndb: bool,
     pub prefer_wiki_series: bool,
     pub prefer_wiki_genres: bool,
 }
@@ -455,6 +456,7 @@ impl Default for OpenWikiConfig {
             enabled: true,
             use_wikidata: true,
             use_pcgamingwiki: true,
+            use_vndb: true,
             prefer_wiki_series: true,
             prefer_wiki_genres: true,
         }

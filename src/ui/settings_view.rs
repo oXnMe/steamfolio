@@ -13,7 +13,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, IconName, Sizable as _, WindowExt as _};
 use gpui_kit::{div, prelude::*, px, rgb, rgba, Context, IntoElement, Window};
 use serde_json::json;
 
@@ -179,7 +179,104 @@ impl SteamFolioApp {
                                     }))
                             })),
                     ),
-            );
+            )
+            .child(div().w_full().h(px(1.0)).bg(hairline()))
+            .child({
+                let cstat = crate::catalog::catalog_status();
+                let src_lbl = match cstat.source.as_str() {
+                    "remote" => lang.t("远程热更", "遠端熱更", "Hot-updated"),
+                    "cached" => lang.t("本地缓存", "本機快取", "Cached"),
+                    _ => lang.t("内置基线", "內建基線", "Embedded"),
+                };
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(super::theme::svg_icon(
+                                IconName::BookOpen,
+                                14.0,
+                                super::theme::accent_color(),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(text_bright())
+                                    .flex_shrink_0()
+                                    .child(lang.t(
+                                        "分类规则库",
+                                        "分類規則庫",
+                                        "Catalog Rules",
+                                    )),
+                            )
+                            .child(pill(
+                                format!("v{} · {}", cstat.version, src_lbl),
+                                if cstat.source == "embedded" {
+                                    PillTone::Muted
+                                } else {
+                                    PillTone::Ok
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted_color())
+                                    .truncate()
+                                    .child(format!(
+                                        "{} {} · {} {} · {} {}",
+                                        cstat.series_count,
+                                        lang.t("系列", "系列", "series"),
+                                        cstat.studios_count,
+                                        lang.t("厂商", "廠商", "studios"),
+                                        cstat.overrides_count,
+                                        lang.t("精准纠偏", "精準糾偏", "overrides"),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("set-catalog-check")
+                                    .secondary()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .disabled(self.catalog_checking)
+                                    .label(if self.catalog_checking {
+                                        lang.t("检查中...", "檢查中...", "Checking...")
+                                    } else {
+                                        lang.t("更新规则库", "更新規則庫", "Update Rules")
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.spawn_catalog_update_check(true, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("set-catalog-contrib")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ExternalLink)
+                                    .label(lang.t(
+                                        "打开规则库 (db.pixsky.net)",
+                                        "開啟規則庫 (db.pixsky.net)",
+                                        "Open Catalog (db.pixsky.net)",
+                                    ))
+                                    .on_click(|_, _, _| {
+                                        let _ = open::that(crate::catalog::CATALOG_PORTAL_URL);
+                                    }),
+                            ),
+                    )
+            });
 
         // Helper for tactile Switch setting rows with crisp hover feedback
         let switch_row = |id: &'static str,
@@ -613,11 +710,15 @@ impl SteamFolioApp {
                     .gap(px(8.0))
                     .child(section_header(
                         IconName::BookOpen,
-                        lang.t("Wikidata + PCGamingWiki 权威库（免密钥）", "Wikidata + PCGamingWiki 權威庫（免金鑰）", "Wikidata + PCGamingWiki (Keyless)"),
                         lang.t(
-                            "无需任何账号或 API Key，按 Steam AppID 批量补全官方系列与题材",
-                            "無需任何帳號或 API Key，按 Steam AppID 批次補齊官方系列與題材",
-                            "No account or API key required — enriches official franchises & genres by AppID",
+                            "Wikidata + VNDB + PCGamingWiki（免密钥权威库）",
+                            "Wikidata + VNDB + PCGamingWiki（免金鑰權威庫）",
+                            "Wikidata + VNDB + PCGamingWiki (Keyless)",
+                        ),
+                        lang.t(
+                            "无需任何账号或 API Key，按 Steam AppID 批量补全官方系列、题材与视觉小说社团",
+                            "無需任何帳號或 API Key，按 Steam AppID 批次補齊官方系列、題材與視覺小說社團",
+                            "No account or API key required — enriches franchises, genres & VN studios by AppID",
                         ),
                     ))
                     .child(
@@ -669,6 +770,23 @@ impl SteamFolioApp {
                         Box::new(cx.listener(|this, checked, window, cx| {
                             this.apply_config_patch(
                                 json!({"open_wiki": {"use_pcgamingwiki": *checked}}),
+                                None,
+                                window,
+                                cx,
+                            );
+                        })),
+                    ))
+                    .child(switch_row(
+                        "sw-wiki-vndb",
+                        lang.t(
+                            "查询 VNDB 视觉小说库（自动补全 Galgame / VN 原厂社团与视觉小说题材）",
+                            "查詢 VNDB 視覺小說庫（自動補全 Galgame / VN 原廠社團與視覺小說題材）",
+                            "Query VNDB (canonical Galgame / Visual Novel studios & genre)",
+                        ),
+                        self.config.open_wiki.use_vndb,
+                        Box::new(cx.listener(|this, checked, window, cx| {
+                            this.apply_config_patch(
+                                json!({"open_wiki": {"use_vndb": *checked}}),
                                 None,
                                 window,
                                 cx,

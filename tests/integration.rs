@@ -4243,3 +4243,221 @@ fn test_developer_publisher_aggregation_subsidiary_rollup_and_port_filter() {
     assert_eq!(find(&all_mode, "Telminov"), vec![1473050, 1766790]);
     assert_eq!(find(&all_mode, "Loginovskikh"), vec![1473050, 1766790]);
 }
+
+#[test]
+fn test_catalog_decoupling_yuzusoft_death_stranding_lego_batman_and_hot_reload() {
+    use steamfolio::catalog::{
+        active_catalog, is_version_newer, reload_catalog_from_json, EMBEDDED_CATALOG_JSON,
+    };
+    use steamfolio::categorizer::extract_title_stem;
+
+    // 1. Space-separated edition stripping (Director's Cut / Special Edition / Chinese editions)
+    assert_eq!(
+        extract_title_stem("DEATH STRANDING DIRECTOR'S CUT"),
+        "DEATH STRANDING"
+    );
+    assert_eq!(
+        extract_title_stem("Ghost of Tsushima DIRECTOR'S CUT"),
+        "Ghost of Tsushima"
+    );
+    assert_eq!(
+        extract_title_stem("The Elder Scrolls V: Skyrim Special Edition"),
+        "The Elder Scrolls"
+    );
+    assert_eq!(extract_title_stem("Skyrim Special Edition"), "Skyrim");
+    assert_eq!(extract_title_stem("死亡搁浅 导演剪辑版"), "死亡搁浅");
+
+    let mut cfg = AppConfig::default();
+    cfg.min_series_size = 2;
+    cfg.min_developer_games = 2;
+    cfg.min_collection_size = 2;
+    cfg.developer_aggregation_mode = "curated".into();
+    cfg.exclude_nsfw_from_general = true;
+    for v in cfg.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg.dimensions.insert("series".into(), true);
+    cfg.dimensions.insert("developer".into(), true);
+
+    let mut games = BTreeMap::new();
+
+    // 2. Five all-ages Steam Yuzusoft games: 3 have Wikidata `eroge` (but NO Steam sexual descriptors!),
+    //    2 have `steam_franchises = ["柚子社"]`. ALL 5 must stay non-NSFW, ALL 5 must appear in
+    //    `[厂商] Yuzusoft / 柚子社`, and ZERO should leak into `[系列]`.
+    let yuzu_titles = [
+        (1144400u64, "Senren*Banka", "千恋＊万花", true, true),
+        (888790, "Sabbat of the Witch", "魔女的夜宴", true, true),
+        (1277930, "RIDDLE JOKER", "RIDDLE JOKER", true, false),
+        (1829980, "Café Stella and the Reaper's Butterflies", "星光咖啡馆与死神之蝶", false, false),
+        (2644150, "Angelic Chaos RE-BOOT!", "天使☆嚣嚣 RE-BOOT!", false, false),
+    ];
+    for (aid, en, zh, has_wiki_eroge, has_yuzu_franchise) in yuzu_titles {
+        let mut r = GameRecord::new(aid);
+        r.name = en.into();
+        r.localized_name = zh.into();
+        r.developers.push("Yuzusoft".into());
+        r.publishers.push("NekoNyan Ltd.".into());
+        r.add_source("steam_store_batch");
+        if has_wiki_eroge {
+            r.wiki_genres.push("eroge".into());
+        }
+        if has_yuzu_franchise {
+            r.steam_franchises.push("柚子社".into());
+        }
+        assert!(
+            !detect_nsfw(&r),
+            "Steam all-ages Yuzusoft game {} must not be isolated solely by Wikidata eroge",
+            en
+        );
+        games.insert(aid, r);
+    }
+
+    // 3. Death Stranding + Death Stranding Director's Cut -> BOTH in `死亡搁浅 / Death Stranding`
+    let mut ds1 = GameRecord::new(1190460);
+    ds1.name = "DEATH STRANDING".into();
+    ds1.localized_name = "死亡搁浅".into();
+    ds1.developers.push("KOJIMA PRODUCTIONS".into());
+    ds1.publishers.push("505 Games".into());
+    games.insert(1190460, ds1);
+
+    let mut ds_dc = GameRecord::new(1850570);
+    ds_dc.name = "DEATH STRANDING DIRECTOR'S CUT".into();
+    ds_dc.localized_name = "死亡搁浅 导演剪辑版".into();
+    ds_dc.developers.push("KOJIMA PRODUCTIONS".into());
+    ds_dc.publishers.push("505 Games".into());
+    ds_dc.steam_franchises.push("505 Games Official".into());
+    games.insert(1850570, ds_dc);
+
+    // 4. LEGO Batman (even when Wikidata/Steam says "Batman") -> `乐高 / LEGO`,
+    //    while Batman: Arkham stays in `蝙蝠侠 / Batman`!
+    let mut lb1 = GameRecord::new(21000);
+    lb1.name = "LEGO® Batman™: The Videogame".into();
+    lb1.wiki_series.push("Batman".into());
+    lb1.steam_franchises.push("Batman".into());
+    lb1.developers.push("Traveller's Tales".into());
+    lb1.publishers.push("Warner Bros. Interactive Entertainment".into());
+    games.insert(21000, lb1);
+
+    let mut lb2 = GameRecord::new(213330);
+    lb2.name = "LEGO® Batman™ 2: DC Super Heroes".into();
+    lb2.wiki_series.push("Batman".into());
+    lb2.developers.push("Traveller's Tales".into());
+    lb2.publishers.push("Warner Bros. Interactive Entertainment".into());
+    games.insert(213330, lb2);
+
+    let mut ba1 = GameRecord::new(35140);
+    ba1.name = "Batman: Arkham Asylum Game of the Year Edition".into();
+    ba1.wiki_series.push("Batman".into());
+    ba1.developers.push("Rocksteady Studios".into());
+    ba1.publishers.push("Warner Bros. Interactive Entertainment".into());
+    games.insert(35140, ba1);
+
+    let mut ba2 = GameRecord::new(200260);
+    ba2.name = "Batman: Arkham City - Game of the Year Edition".into();
+    ba2.wiki_series.push("Batman".into());
+    ba2.developers.push("Rocksteady Studios".into());
+    ba2.publishers.push("Warner Bros. Interactive Entertainment".into());
+    games.insert(200260, ba2);
+
+    let plans = CategorizationEngine::new(cfg.clone()).categorize(&mut games);
+    let by_name: BTreeMap<String, Vec<u64>> =
+        plans.into_iter().map(|p| (p.name, p.app_ids)).collect();
+    let find = |needle: &str| -> Vec<u64> {
+        by_name
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+
+    // Yuzusoft: ALL 5 in `[厂商] Yuzusoft / 柚子社`, ZERO leaked into `[系列]`!
+    assert_eq!(find("[厂商] Yuzusoft / 柚子社").len(), 5);
+    assert!(find("[系列] 柚子社").is_empty());
+    assert!(find("[系列] Yuzusoft").is_empty());
+
+    // Death Stranding: BOTH original and Director's Cut grouped cleanly!
+    assert_eq!(find("[系列] 死亡搁浅 / Death Stranding"), vec![1190460, 1850570]);
+
+    // LEGO Batman in LEGO, Arkham in Batman!
+    assert_eq!(find("[系列] 乐高 / LEGO"), vec![21000, 213330]);
+    assert_eq!(find("[系列] 蝙蝠侠 / Batman"), vec![35140, 200260]);
+
+    // 5. Catalog version comparison & safety guard on invalid hot-reload payload
+    assert!(is_version_newer("2026.12.30.2", "2026.12.30.1"));
+    assert!(!is_version_newer("2026.12.30.1", "2026.12.30.1"));
+    assert!(reload_catalog_from_json(r#"{"schema_version":99,"version":"9.9.9"}"#, "test").is_err());
+    assert!(reload_catalog_from_json(r#"{"schema_version":1,"version":"2026.12.31.1","series":[],"studios":[]}"#, "test").is_err());
+    // Active catalog remains valid after rejected reloads!
+    assert!(active_catalog().status.series_count >= 130);
+    assert!(active_catalog().status.studios_count >= 180);
+
+    // Hot-reload with an AppID override works cleanly and restores cleanly
+    let mut patched: serde_json::Value = serde_json::from_str(EMBEDDED_CATALOG_JSON).unwrap();
+    patched["version"] = serde_json::json!("2026.12.30.99");
+    patched["appid_overrides"] = serde_json::json!({
+        "999888": { "series": "测试纠偏系列", "is_nsfw": false }
+    });
+    let st = reload_catalog_from_json(&patched.to_string(), "remote").unwrap();
+    assert_eq!(st.overrides_count, 1);
+    assert_eq!(
+        active_catalog()
+            .appid_override(999888)
+            .and_then(|o| o.series.as_deref()),
+        Some("测试纠偏系列")
+    );
+    // Restore embedded baseline for subsequent tests
+    reload_catalog_from_json(EMBEDDED_CATALOG_JSON, "embedded").unwrap();
+}
+
+#[test]
+fn test_vndb_release_parsing_and_studio_enrichment() {
+    use std::collections::HashSet;
+    use steamfolio::enricher::{apply_vndb_payload, parse_vndb_releases, should_query_vndb};
+
+    let sample = serde_json::json!({
+        "more": false,
+        "results": [{
+            "id": "r52360",
+            "title": "Senren * Banka",
+            "minage": null,
+            "extlinks": [
+                {"name": "website", "id": "http://senren.nekonyansoft.com/"},
+                {"name": "steam", "id": "1144400"},
+                {"name": "steamdb", "id": "1144400"}
+            ],
+            "producers": [
+                {"id": "p6347", "name": "HIKARI FIELD", "developer": false}
+            ],
+            "vns": [{
+                "id": "v19073",
+                "title": "Senren * Banka",
+                "developers": [
+                    {"id": "p98", "name": "Yuzusoft", "original": "ゆずソフト"}
+                ]
+            }]
+        }]
+    });
+
+    let allowed: HashSet<u64> = [1144400, 620].into_iter().collect();
+    let parsed = parse_vndb_releases(&sample, &allowed);
+    assert_eq!(parsed.len(), 1);
+    let payload = parsed.get(&1144400).expect("should parse steam extlink 1144400");
+
+    // Simulate a Steam game whose Steam metadata only listed publisher "HIKARI FIELD"
+    let mut rec = GameRecord::new(1144400);
+    rec.name = "千恋＊万花".into();
+    rec.developers.push("HIKARI FIELD".into());
+    rec.genres.push("Adventure".into());
+    assert!(should_query_vndb(&rec));
+
+    // A pure FPS/Racing game without VN tags should be skipped by VNDB filter
+    let mut fps = GameRecord::new(730);
+    fps.name = "Counter-Strike 2".into();
+    fps.tags.insert("FPS".into(), 9000);
+    assert!(!should_query_vndb(&fps));
+
+    apply_vndb_payload(&mut rec, payload);
+    assert!(rec.developers.iter().any(|d| d == "Yuzusoft"));
+    assert!(rec.wiki_genres.iter().any(|g| g == "Visual Novel"));
+    assert!(rec.sources.iter().any(|s| s == "vndb"));
+}
