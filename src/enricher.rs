@@ -1442,9 +1442,10 @@ impl LibraryEnricher {
     }
 
     /// Keyless VNDB Kana API v2 enricher for Galgame / Visual Novel Steam games.
-    /// Batches 30 Steam AppIDs per POST (`["or", ["extlink", "=", ["steam", id]], ...]`)
-    /// to fill canonical Japanese VN studio names (e.g. Yuzusoft, Key, Frontwing) and
-    /// `"Visual Novel"` genre metadata. Cached in SQLite (`source = "vndb"`) for 30 days.
+    /// Batches 20 Steam AppIDs per POST (`["or", ["extlink", "=", ["steam", id]], ...]`)
+    /// with strict rate pacing (>=1.6s/req) and `Retry-After` / exponential backoff on HTTP 429
+    /// to stay comfortably inside VNDB's request and SQL-CPU-time quotas.
+    /// Cached in SQLite (`source = "vndb"`) for 30 days.
     pub async fn enrich_with_vndb(
         &self,
         games: &mut BTreeMap<u64, GameRecord>,
@@ -1491,14 +1492,31 @@ impl LibraryEnricher {
         };
 
         let mut merged_results: BTreeMap<u64, Value> = BTreeMap::new();
+        let mut fetched_count = 0usize;
         let total = to_fetch.len();
         let mut processed = 0usize;
-        let batch_size = 30usize;
+        let batch_size = 20usize;
+        // VNDB Kana API enforces both 200 req/5min and a 1s SQL-CPU/min throttle;
+        // keep requests politely paced and adaptively slow down if 429 is ever seen.
+        let mut min_interval_ms: u64 = 1600;
+        let mut last_request_at: Option<std::time::Instant> = None;
 
         for chunk in to_fetch.chunks(batch_size) {
             if is_cancelled() {
                 break;
             }
+
+            // Enforce minimum spacing between requests
+            if let Some(prev) = last_request_at {
+                let elapsed_ms = prev.elapsed().as_millis() as u64;
+                if elapsed_ms < min_interval_ms {
+                    sleep(Duration::from_millis(min_interval_ms - elapsed_ms)).await;
+                }
+            }
+            if is_cancelled() {
+                break;
+            }
+
             let filters: Value = if chunk.len() == 1 {
                 json!(["extlink", "=", ["steam", chunk[0]]])
             } else {
@@ -1517,7 +1535,13 @@ impl LibraryEnricher {
 
             let mut ok_json: Option<Value> = None;
             let mut last_err: Option<String> = None;
-            for attempt in 0..2 {
+            let backoff_secs = [5u64, 12, 25];
+
+            for attempt in 0..=backoff_secs.len() {
+                if is_cancelled() {
+                    break;
+                }
+                last_request_at = Some(std::time::Instant::now());
                 match self
                     .client
                     .post("https://api.vndb.org/kana/release")
@@ -1528,14 +1552,34 @@ impl LibraryEnricher {
                 {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
+                        let retry_after = resp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|s| s.clamp(2, 30));
                         let text = resp.text().await.unwrap_or_default();
                         if status == 200 {
                             if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
                                 ok_json = Some(parsed);
                             }
                             break;
-                        } else if (status == 429 || status == 503) && attempt == 0 {
-                            sleep(Duration::from_secs(2)).await;
+                        } else if (status == 429 || status == 503) && attempt < backoff_secs.len() {
+                            // Adaptively slow down subsequent requests after hitting VNDB throttle
+                            min_interval_ms = min_interval_ms.max(3000);
+                            let wait_s = retry_after.unwrap_or(backoff_secs[attempt]);
+                            if let Some(cb) = progress_cb {
+                                cb(
+                                    "vndb",
+                                    processed,
+                                    total,
+                                    &format!(
+                                        "VNDB 触发限流 (HTTP {})，自动退避 {} 秒后重试 ({}/{})...",
+                                        status, wait_s, processed, total
+                                    ),
+                                );
+                            }
+                            sleep(Duration::from_secs(wait_s)).await;
                             continue;
                         } else {
                             last_err = Some(format!("VNDB API 返回 HTTP {}", status));
@@ -1547,8 +1591,8 @@ impl LibraryEnricher {
                             "VNDB API 请求失败: {}",
                             format_reqwest_error(&e, "")
                         ));
-                        if attempt == 0 {
-                            sleep(Duration::from_millis(800)).await;
+                        if attempt < 2 {
+                            sleep(Duration::from_millis(1200)).await;
                             continue;
                         }
                         break;
@@ -1558,10 +1602,25 @@ impl LibraryEnricher {
 
             if let Some(parsed) = ok_json {
                 let allowed: HashSet<u64> = chunk.iter().copied().collect();
-                for (aid, payload) in parse_vndb_releases(&parsed, &allowed) {
-                    merged_results.entry(aid).or_insert(payload);
+                let chunk_hits = parse_vndb_releases(&parsed, &allowed);
+                let mut cache_batch: Vec<(u64, Value)> = Vec::with_capacity(chunk.len());
+                for &aid in chunk {
+                    if let Some(payload) = chunk_hits.get(&aid) {
+                        if let Some(rec) = games.get_mut(&aid) {
+                            apply_vndb_payload(rec, payload);
+                        }
+                        merged_results.entry(aid).or_insert_with(|| payload.clone());
+                        cache_batch.push((aid, payload.clone()));
+                        fetched_count += 1;
+                    } else {
+                        cache_batch.push((aid, json!({ "_not_found": true })));
+                    }
+                }
+                if !cache_batch.is_empty() {
+                    let _ = self.cache.set_many("vndb", &cache_batch);
                 }
             } else if let Some(err) = last_err {
+                // Do NOT negative-cache failed or remaining chunks so next scan can resume cleanly
                 warnings.push(err);
                 break;
             }
@@ -1580,26 +1639,6 @@ impl LibraryEnricher {
                     ),
                 );
             }
-            if processed < total {
-                sleep(Duration::from_millis(350)).await;
-            }
-        }
-
-        let mut fetched_count = 0usize;
-        let mut cache_batch: Vec<(u64, Value)> = Vec::new();
-        for &aid in &to_fetch {
-            if let Some(payload) = merged_results.get(&aid) {
-                if let Some(rec) = games.get_mut(&aid) {
-                    apply_vndb_payload(rec, payload);
-                }
-                cache_batch.push((aid, payload.clone()));
-                fetched_count += 1;
-            } else if !is_cancelled() {
-                cache_batch.push((aid, json!({ "_not_found": true })));
-            }
-        }
-        if !cache_batch.is_empty() {
-            let _ = self.cache.set_many("vndb", &cache_batch);
         }
 
         fetched_count
@@ -3307,11 +3346,12 @@ pub fn apply_wiki_payload(rec: &mut GameRecord, data: &Value) {
     }
 }
 
-/// Heuristic filter so VNDB batch queries focus on plausible visual novels / anime / adventure
-/// titles without spending API quota on shooters, racing sims, or grand strategy titles.
+/// Targeted heuristic filter so VNDB batch queries focus strictly on visual novels,
+/// Galgames, anime ADV, and known VN publishers — avoiding unnecessary queries on regular
+/// indie/adventure/action libraries that would quickly trigger VNDB's SQL-CPU 429 limit.
 pub fn should_query_vndb(rec: &GameRecord) -> bool {
-    let mut has_explicit_vn = false;
-    let mut has_plausible = false;
+    let mut has_strong_vn_tag = false;
+    let mut has_soft_vn_tag = false;
     let mut has_non_vn = false;
 
     for raw in rec
@@ -3329,41 +3369,29 @@ pub fn should_query_vndb(rec: &GameRecord) -> bool {
                 | "otome"
                 | "eroge"
                 | "kinetic novel"
-                | "anime"
                 | "视觉小说"
                 | "視覺小說"
                 | "恋爱模拟"
                 | "戀愛模擬"
-                | "动漫"
-                | "動漫"
+                | "文字冒险"
+                | "文字冒險"
         ) || low.contains("visual novel")
             || low.contains("eroge")
         {
-            has_explicit_vn = true;
+            has_strong_vn_tag = true;
         }
         if matches!(
             low.as_str(),
-            "adventure"
-                | "casual"
-                | "indie"
-                | "romance"
-                | "story rich"
+            "anime"
                 | "choose your own adventure"
                 | "interactive fiction"
-                | "jrpg"
-                | "rpg"
-                | "simulation"
-                | "冒险"
-                | "冒險"
-                | "休闲"
-                | "休閒"
-                | "独立"
-                | "獨立"
-                | "角色扮演"
-                | "模拟"
-                | "模擬"
+                | "romance"
+                | "动漫"
+                | "動漫"
+                | "恋爱"
+                | "戀愛"
         ) {
-            has_plausible = true;
+            has_soft_vn_tag = true;
         }
         if matches!(
             low.as_str(),
@@ -3377,6 +3405,12 @@ pub fn should_query_vndb(rec: &GameRecord) -> bool {
                 | "moba"
                 | "real-time strategy"
                 | "rts"
+                | "souls-like"
+                | "platformer"
+                | "roguelike"
+                | "roguelite"
+                | "fighting"
+                | "hack and slash"
                 | "竞速"
                 | "體育"
                 | "体育"
@@ -3385,13 +3419,57 @@ pub fn should_query_vndb(rec: &GameRecord) -> bool {
         }
     }
 
-    if has_explicit_vn {
+    if has_strong_vn_tag {
         return true;
     }
+
+    // Known VN studios (from catalog) or major VN localization publishers
+    let cat = crate::catalog::active_catalog();
+    let vn_pub_signals = [
+        "nekonyan",
+        "hikari field",
+        "shiravune",
+        "sekai project",
+        "jast",
+        "mangagamer",
+        "denpasoft",
+        "frontwing",
+        "prototype",
+        "visualarts",
+        "kagura",
+        "nekoday",
+        "sakuragame",
+        "entergram",
+        "dramatic create",
+        "bushiroad",
+        "aniplex",
+        "pqube",
+    ];
+    for creator in rec.developers.iter().chain(rec.publishers.iter()) {
+        if cat
+            .match_studio(creator)
+            .map(|s| s.category == "vn")
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let low = creator.to_lowercase();
+        if vn_pub_signals.iter().any(|p| low.contains(p)) {
+            return true;
+        }
+    }
+
     if has_non_vn {
         return false;
     }
-    has_plausible || (rec.tags.is_empty() && rec.genres.is_empty())
+    if has_soft_vn_tag {
+        return true;
+    }
+
+    // Japanese Kana in title is a strong signal for untranslated / Japanese ADV titles
+    [&rec.name, &rec.localized_name, &rec.name_schinese]
+        .iter()
+        .any(|t| t.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF)))
 }
 
 pub fn parse_vndb_releases(

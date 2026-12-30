@@ -4450,11 +4450,18 @@ fn test_vndb_release_parsing_and_studio_enrichment() {
     rec.genres.push("Adventure".into());
     assert!(should_query_vndb(&rec));
 
-    // A pure FPS/Racing game without VN tags should be skipped by VNDB filter
+    // A pure FPS/Racing OR ordinary non-VN indie game should be skipped by VNDB filter
     let mut fps = GameRecord::new(730);
     fps.name = "Counter-Strike 2".into();
     fps.tags.insert("FPS".into(), 9000);
     assert!(!should_query_vndb(&fps));
+
+    let mut indie = GameRecord::new(367520);
+    indie.name = "Hollow Knight".into();
+    indie.genres.push("Indie".into());
+    indie.genres.push("Adventure".into());
+    indie.developers.push("Team Cherry".into());
+    assert!(!should_query_vndb(&indie));
 
     apply_vndb_payload(&mut rec, payload);
     assert!(rec.developers.iter().any(|d| d == "Yuzusoft"));

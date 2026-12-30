@@ -687,16 +687,29 @@ impl SteamFolioApp {
                             ),
                     ),
             )
-            .child(
+            .child({
+                let tool_names: Vec<String> = crate::mcp::mcp_tool_definitions()
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| {
+                                t.get("name").and_then(|n| n.as_str()).map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let count = tool_names.len();
+                let prefix = match lang {
+                    crate::i18n::UiLang::ZhCn => format!("内置 {} 工具：", count),
+                    crate::i18n::UiLang::ZhTw => format!("內建 {} 工具：", count),
+                    crate::i18n::UiLang::En => format!("{} built-in tools: ", count),
+                };
                 div()
                     .mt_auto()
                     .text_xs()
                     .text_color(muted_color())
-                    .child(format!(
-                        "{}get_library_summary · scan_library · query_games · list_collections · batch_enrich_games · manage_collections · update_categorization_config · audit_collection_quality · preview_steam_diff · apply_to_steam · manage_sort_names",
-                        lang.t("内置 10 工具：", "內建 10 工具：", "10 built-in tools: ")
-                    )),
-            );
+                    .child(format!("{}{}", prefix, tool_names.join(" · ")))
+            });
 
         // Row 2 Left: Keyless Wikidata + PCGamingWiki
         let row2_left = card()
