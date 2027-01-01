@@ -1206,7 +1206,8 @@ fn subsidiary_parent_group(
     cat: &crate::catalog::CompiledCatalog,
     norm_studio: &str,
 ) -> Option<String> {
-    cat.unconditional_subsidiaries.get(norm_studio).cloned()
+    let key = norm_studio.trim().to_lowercase();
+    cat.unconditional_subsidiaries.get(&key).cloned()
 }
 
 /// Studios acquired later in their history (with earlier titles published independently or by
@@ -1216,8 +1217,9 @@ fn contextual_subsidiary_parent(
     norm_studio: &str,
     pub_norms: &[String],
 ) -> Option<String> {
-    let target = cat.contextual_subsidiaries.get(norm_studio)?;
-    if pub_norms.iter().any(|p| p == target) {
+    let key = norm_studio.trim().to_lowercase();
+    let target = cat.contextual_subsidiaries.get(&key)?;
+    if pub_norms.iter().any(|p| p.eq_ignore_ascii_case(target)) {
         Some(target.clone())
     } else {
         None

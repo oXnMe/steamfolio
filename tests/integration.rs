@@ -4739,3 +4739,51 @@ async fn test_mcp_rejects_invalid_enum_config_values() {
         assert!(is_err, "Expected MCP error for invalid enum, got: {}", resp);
     }
 }
+
+#[test]
+fn test_subsidiary_rollup_case_insensitive() {
+    let mut cfg = AppConfig::default();
+    cfg.developer_aggregation_mode = "developers_only".into();
+    cfg.separate_subsidiary_studios = false;
+    cfg.min_developer_games = 2;
+    cfg.min_collection_size = 2;
+    for v in cfg.dimensions.values_mut() {
+        *v = false;
+    }
+    cfg.dimensions.insert("developer".into(), true);
+
+    let mk = |id: u64, name: &str, dev: &str, pub_: &str| -> GameRecord {
+        let mut r = GameRecord::new(id);
+        r.name = name.into();
+        r.developers.push(dev.into());
+        if !pub_.is_empty() {
+            r.publishers.push(pub_.into());
+        }
+        r
+    };
+
+    let mut games = BTreeMap::new();
+    // Unconditional subsidiary in mixed/upper case ("MOTIVE" + "motive") -> EA
+    games.insert(910001, mk(910001, "Dead Space Remake", "MOTIVE", "Electronic Arts"));
+    games.insert(910002, mk(910002, "Star Wars Squadrons", "motive", "Electronic Arts"));
+    // Contextual subsidiary in ALL CAPS ("AMPLITUDE STUDIOS") with SEGA publisher -> SEGA,
+    // while same studio with non-SEGA publisher (Hooded Horse) stays independent!
+    games.insert(910003, mk(910003, "HUMANKIND", "AMPLITUDE STUDIOS", "SEGA"));
+    games.insert(910004, mk(910004, "Endless Space 2", "amplitude studios", "SEGA"));
+    games.insert(910005, mk(910005, "Endless Legend 2", "AMPLITUDE Studios", "Hooded Horse"));
+
+    let plans = CategorizationEngine::new(cfg).categorize(&mut games);
+    let ea_ids = plans
+        .iter()
+        .find(|p| p.name.contains("EA"))
+        .map(|p| p.app_ids.clone())
+        .unwrap_or_default();
+    let sega_ids = plans
+        .iter()
+        .find(|p| p.name.contains("SEGA"))
+        .map(|p| p.app_ids.clone())
+        .unwrap_or_default();
+
+    assert_eq!(ea_ids, vec![910001, 910002]);
+    assert_eq!(sega_ids, vec![910003, 910004]);
+}

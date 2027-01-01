@@ -318,7 +318,7 @@ impl CompiledCatalog {
         let mut unconditional_subsidiaries = HashMap::new();
         let mut contextual_subsidiaries = HashMap::new();
         for rule in &data.subsidiary_rules {
-            let st = rule.studio.trim().to_string();
+            let st = rule.studio.trim().to_lowercase();
             let par = rule.parent.trim().to_string();
             if st.is_empty() || par.is_empty() {
                 continue;
