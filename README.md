@@ -63,7 +63,7 @@
   }
   ```
 
-- **Streamable HTTP 模式（与应用窗口实时同步状态）**
+- **Streamable HTTP 模式（与应用窗口实时同步状态；默认关闭，可在设置页即时开启）**
   ```json
   {
     "mcpServers": {
