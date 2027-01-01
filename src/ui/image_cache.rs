@@ -23,7 +23,6 @@ pub struct LruImageCache {
     epoch: u64,
     entries: HashMap<u64, CacheEntry>,
     lru: VecDeque<(u64, u64)>,
-    evicted_count: usize,
 }
 
 impl LruImageCache {
@@ -34,7 +33,6 @@ impl LruImageCache {
             epoch: 0,
             entries: HashMap::with_capacity(cap + 16),
             lru: VecDeque::with_capacity(cap * 2),
-            evicted_count: 0,
         });
         cx.observe_release(&entity, |cache, cx| {
             for (_, entry) in cache.entries.drain() {
@@ -54,10 +52,6 @@ impl LruImageCache {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-
-    pub fn evicted_count(&self) -> usize {
-        self.evicted_count
     }
 
     fn compact_lru(&mut self) {
@@ -80,7 +74,6 @@ impl LruImageCache {
                 continue;
             }
             if let Some(removed) = self.entries.remove(&k) {
-                self.evicted_count += 1;
                 if let Some(Ok(img)) = removed.item.get() {
                     cx.drop_image(img, Some(window));
                 }

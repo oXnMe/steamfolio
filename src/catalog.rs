@@ -492,9 +492,10 @@ pub fn init_catalog_from_cache(data_dir: &Path) -> CatalogStatus {
 pub fn reload_catalog_from_json(raw: &str, source: &str) -> Result<CatalogStatus> {
     let compiled = CompiledCatalog::from_json(raw, source)?;
     let st = compiled.status.clone();
-    if let Ok(mut w) = catalog_lock().write() {
-        *w = Arc::new(compiled);
-    }
+    let mut w = catalog_lock()
+        .write()
+        .map_err(|_| anyhow!("规则库内部锁异常，无法切换规则版本"))?;
+    *w = Arc::new(compiled);
     Ok(st)
 }
 
@@ -568,94 +569,136 @@ pub async fn check_and_update_catalog(
         ),
     ];
 
-    let mut fetched_meta: Option<(&str, CatalogMeta, String)> = None;
+    const MAX_CATALOG_BYTES: usize = 20 * 1024 * 1024;
+    let current = catalog_status();
     let mut last_err = String::new();
+    let mut up_to_date_outcome: Option<CatalogUpdateOutcome> = None;
+
     for (label, meta_url, data_url) in &routes {
-        match client.get(meta_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(text) = resp.text().await {
-                    if let Ok(meta) = serde_json::from_str::<CatalogMeta>(&text) {
-                        fetched_meta = Some((label, meta, data_url.clone()));
-                        break;
+        let meta = match client.get(meta_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(text) => match serde_json::from_str::<CatalogMeta>(&text) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        last_err = format!("{} 元数据 JSON 无效: {}", label, e);
+                        continue;
                     }
+                },
+                Err(e) => {
+                    last_err = format!("{} 读取元数据失败: {}", label, e);
+                    continue;
                 }
-            }
+            },
             Ok(resp) => {
-                last_err = format!("{} HTTP {}", label, resp.status().as_u16());
+                last_err = format!("{} 元数据 HTTP {}", label, resp.status().as_u16());
+                continue;
             }
             Err(e) => {
                 last_err = format!("{}: {}", label, e);
+                continue;
+            }
+        };
+
+        if meta.schema_version != CATALOG_SCHEMA_VERSION {
+            return Ok(CatalogUpdateOutcome {
+                updated: false,
+                route: label.to_string(),
+                status: current,
+                message: format!(
+                    "远端规则库格式版本 (v{}) 需要更新客户端后支持",
+                    meta.schema_version
+                ),
+            });
+        }
+
+        if !is_version_newer(&meta.version, &current.version) {
+            up_to_date_outcome = Some(CatalogUpdateOutcome {
+                updated: false,
+                route: label.to_string(),
+                status: current.clone(),
+                message: format!("分类规则库已是最新 ({})", current.version),
+            });
+            break;
+        }
+
+        let expected_sha1 = meta.sha1.trim();
+        if expected_sha1.len() != 40 || !expected_sha1.chars().all(|c| c.is_ascii_hexdigit()) {
+            last_err = format!("{} 元数据缺少有效的 SHA-1 摘要", label);
+            continue;
+        }
+
+        let resp = match client.get(data_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = format!("{} 下载规则库 HTTP {}", label, r.status().as_u16());
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("{} 下载规则库失败: {}", label, e);
+                continue;
+            }
+        };
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_CATALOG_BYTES {
+                last_err = format!("{} 规则库体积超限 ({} bytes)", label, len);
+                continue;
             }
         }
-    }
+        let body = match resp.text().await {
+            Ok(t) if t.len() <= MAX_CATALOG_BYTES => t,
+            Ok(t) => {
+                last_err = format!("{} 规则库体积超限 ({} bytes)", label, t.len());
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("{} 读取规则库失败: {}", label, e);
+                continue;
+            }
+        };
 
-    let Some((route, meta, data_url)) = fetched_meta else {
-        return Err(anyhow!("规则库元数据拉取失败 ({})", last_err));
-    };
+        let actual = sha1_hex(body.as_bytes());
+        if !actual.eq_ignore_ascii_case(expected_sha1) {
+            last_err = format!(
+                "{} 规则库 SHA-1 校验不一致 (期望 {}, 实际 {})",
+                label, expected_sha1, actual
+            );
+            continue;
+        }
 
-    if meta.schema_version != CATALOG_SCHEMA_VERSION {
+        let new_status = match reload_catalog_from_json(&body, "remote") {
+            Ok(st) => st,
+            Err(e) => {
+                last_err = format!("{} 规则库编译校验失败: {}", label, e);
+                continue;
+            }
+        };
+
+        // Persist atomically to `catalog_cache.json`
+        let _ = fs::create_dir_all(data_dir);
+        let cache_path = data_dir.join("catalog_cache.json");
+        let tmp_path = data_dir.join("catalog_cache.json.tmp");
+        if fs::write(&tmp_path, &body).is_ok() {
+            let _ = fs::rename(&tmp_path, &cache_path);
+        }
+
         return Ok(CatalogUpdateOutcome {
-            updated: false,
-            route: route.to_string(),
-            status: catalog_status(),
+            updated: true,
+            route: label.to_string(),
+            status: new_status.clone(),
             message: format!(
-                "远端规则库格式版本 (v{}) 需要更新客户端后支持",
-                meta.schema_version
+                "规则库已热更新至 {}（{} 系列 / {} 厂商 / {} 纠偏，经由 {}）",
+                new_status.version,
+                new_status.series_count,
+                new_status.studios_count,
+                new_status.overrides_count,
+                label
             ),
         });
     }
 
-    let current = catalog_status();
-    if !is_version_newer(&meta.version, &current.version) {
-        return Ok(CatalogUpdateOutcome {
-            updated: false,
-            route: route.to_string(),
-            status: current.clone(),
-            message: format!("分类规则库已是最新 ({})", current.version),
-        });
+    if let Some(outcome) = up_to_date_outcome {
+        return Ok(outcome);
     }
 
-    let resp = client
-        .get(&data_url)
-        .send()
-        .await
-        .with_context(|| format!("下载规则库失败 ({})", route))?;
-    if !resp.status().is_success() {
-        bail!("下载规则库返回 HTTP {}", resp.status().as_u16());
-    }
-    let body = resp.text().await?;
-    if !meta.sha1.trim().is_empty() {
-        let actual = sha1_hex(body.as_bytes());
-        if !actual.eq_ignore_ascii_case(meta.sha1.trim()) {
-            bail!(
-                "规则库 SHA-1 校验不一致 (期望 {}, 实际 {})",
-                meta.sha1,
-                actual
-            );
-        }
-    }
-
-    let new_status = reload_catalog_from_json(&body, "remote")?;
-
-    // Persist atomically to `catalog_cache.json`
-    let _ = fs::create_dir_all(data_dir);
-    let cache_path = data_dir.join("catalog_cache.json");
-    let tmp_path = data_dir.join("catalog_cache.json.tmp");
-    if fs::write(&tmp_path, &body).is_ok() {
-        let _ = fs::rename(&tmp_path, &cache_path);
-    }
-
-    Ok(CatalogUpdateOutcome {
-        updated: true,
-        route: route.to_string(),
-        status: new_status.clone(),
-        message: format!(
-            "规则库已热更新至 {}（{} 系列 / {} 厂商 / {} 纠偏，经由 {}）",
-            new_status.version,
-            new_status.series_count,
-            new_status.studios_count,
-            new_status.overrides_count,
-            route
-        ),
-    })
+    Err(anyhow!("所有规则库路线均失败 ({})", last_err))
 }

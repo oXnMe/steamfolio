@@ -801,52 +801,6 @@ impl SteamCateService {
         }))
     }
 
-    pub async fn run_ai_fallback_only(
-        &self,
-        progress_cb: Option<ProgressCb>,
-        cancel_flag: Option<Arc<AtomicBool>>,
-    ) -> Result<Value> {
-        let (cfg, mut games) = {
-            let st = self.state.read().unwrap();
-            if st.games.is_empty() {
-                return Err(anyhow!("请先扫描游戏库再运行 AI 分类。"));
-            }
-            if st.config.ai.api_key.trim().is_empty() {
-                return Err(anyhow!("请先配置 AI 接口的 API Key。"));
-            }
-            (st.config.clone(), st.games.clone())
-        };
-
-        let enricher = LibraryEnricher::new(Arc::clone(&self.cache), cfg.clone());
-        let mut warnings = Vec::new();
-        let count = enricher
-            .enrich_with_ai(
-                &mut games,
-                &cfg.ai,
-                progress_cb.as_ref(),
-                cancel_flag.as_ref(),
-                &mut warnings,
-            )
-            .await;
-
-        let engine = CategorizationEngine::new(cfg);
-        let plans = engine.categorize_fast(&mut games, false);
-        let total_collections = plans.len();
-
-        {
-            let mut st = self.state.write().unwrap();
-            st.games = games;
-            st.plans = plans;
-        }
-        self.save_snapshot();
-
-        Ok(json!({
-            "ai_enriched": count,
-            "warnings": warnings,
-            "total_collections": total_collections,
-        }))
-    }
-
     pub fn recategorize(&self) -> usize {
         let mut st = self.state.write().unwrap();
         let engine = CategorizationEngine::new(st.config.clone());
@@ -967,15 +921,6 @@ impl SteamCateService {
         sync_to_cloud: bool,
     ) -> Result<Value> {
         self.apply_to_steam_checked_with_sync(replace_manual, force, sync_to_cloud, None)
-    }
-
-    pub fn apply_to_steam_checked(
-        &self,
-        replace_manual: bool,
-        force: bool,
-        expected_plan_hash: Option<&str>,
-    ) -> Result<Value> {
-        self.apply_to_steam_checked_with_sync(replace_manual, force, false, expected_plan_hash)
     }
 
     pub fn apply_to_steam_checked_with_sync(

@@ -1044,6 +1044,38 @@ async fn execute_tool(
             if let Some(obj) = args.as_object() {
                 for (k, v) in obj {
                     if allowed.contains(k.as_str()) {
+                        match k.as_str() {
+                            "naming_style" => {
+                                let s = v.as_str().ok_or_else(|| {
+                                    anyhow::anyhow!("naming_style 必须为字符串")
+                                })?;
+                                if !matches!(
+                                    s,
+                                    "pinned_hybrid"
+                                        | "numbered"
+                                        | "emoji_sorted"
+                                        | "bottom_quiet"
+                                        | "bracket"
+                                ) {
+                                    anyhow::bail!(
+                                        "无效的 naming_style: {}（支持 pinned_hybrid / numbered / emoji_sorted / bottom_quiet / bracket）",
+                                        s
+                                    );
+                                }
+                            }
+                            "developer_aggregation_mode" => {
+                                let s = v.as_str().ok_or_else(|| {
+                                    anyhow::anyhow!("developer_aggregation_mode 必须为字符串")
+                                })?;
+                                if !matches!(s, "curated" | "developers_only" | "all") {
+                                    anyhow::bail!(
+                                        "无效的 developer_aggregation_mode: {}（支持 curated / developers_only / all）",
+                                        s
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                         filtered.insert(k.clone(), v.clone());
                     }
                 }
@@ -1139,6 +1171,17 @@ async fn execute_tool(
                         "preserve_manual_sort_names",
                     ] {
                         if let Some(v) = args.get(k) {
+                            if k == "mode" {
+                                let s = v
+                                    .as_str()
+                                    .ok_or_else(|| anyhow::anyhow!("mode 必须为字符串"))?;
+                                if !matches!(s, "english" | "schinese" | "tchinese") {
+                                    anyhow::bail!(
+                                        "无效的排序名语言 mode: {}（支持 english / schinese / tchinese）",
+                                        s
+                                    );
+                                }
+                            }
                             patch_map.insert(k.to_string(), v.clone());
                         }
                     }

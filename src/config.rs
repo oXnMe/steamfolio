@@ -46,6 +46,30 @@ pub fn save_config(config: &AppConfig, config_path: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(config)?;
-    fs::write(config_path, text)?;
+    let tmp_path = config_path.with_extension("json.tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, text)?;
+    }
+    fs::rename(&tmp_path, config_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }

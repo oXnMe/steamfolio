@@ -4510,3 +4510,232 @@ fn test_catalog_i18n_trilingual_series_and_studio_display() {
     assert!(en.iter().any(|n| n.ends_with("Resident Evil") && !n.contains("生化危机")), "en={:?}", en);
     assert!(en.iter().any(|n| n.ends_with("Capcom") && !n.contains("卡普空")), "en={:?}", en);
 }
+
+#[test]
+fn test_utf8_safe_truncation_and_backup_timestamp_cjk() {
+    use steamfolio::enricher::truncate_utf8;
+    use steamfolio::steam_writer::format_backup_timestamp;
+
+    // 300 bytes of 3-byte Chinese chars (byte index 200 falls mid-char and would panic with byte slicing)
+    let cjk = "请求失败请稍后再试".repeat(25);
+    assert!(cjk.len() > 200);
+    let cut = truncate_utf8(&cjk, 120);
+    assert_eq!(cut.chars().count(), 120);
+
+    // Non-ASCII timestamp string with space at byte 10 must not panic
+    let weird = "中文测试 1234567890中文";
+    let ts = format_backup_timestamp(weird);
+    assert_eq!(ts, weird);
+    assert_eq!(
+        format_backup_timestamp("2026-12-30T15:30:12+08:00"),
+        "2026-12-30 15:30:12"
+    );
+}
+
+#[test]
+fn test_corrupted_cloud_json_fails_instead_of_overwriting() {
+    use steamfolio::local_reader::parse_cloud_sort_names;
+    use steamfolio::steam_writer::SteamCollectionWriter;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let userdata_dir = tmp.path().join("userdata").join("123456");
+    let cloud_dir = userdata_dir.join("config").join("cloudstorage");
+    std::fs::create_dir_all(&cloud_dir).unwrap();
+
+    let ns1 = cloud_dir.join("cloud-storage-namespace-1.json");
+    let ns3 = cloud_dir.join("cloud-storage-namespace-3.json");
+    let corrupted = r#"[["user-collections.uc-keep", {"key": "user-collections.uc-keep", "val"#;
+    std::fs::write(&ns1, corrupted).unwrap();
+    std::fs::write(&ns3, corrupted).unwrap();
+
+    assert!(parse_cloud_collections(&ns1).is_err());
+    assert!(parse_cloud_sort_names(&ns3).is_err());
+
+    let writer = SteamCollectionWriter::new(&userdata_dir, &tmp.path().join("backups"), 123456);
+    assert!(writer.preview_diff(&[], false).is_err());
+    assert!(writer.apply_with_hash_and_sync(&[], false, true, false, None, "test").is_err());
+
+    let cfg = AppConfig::default();
+    let games = BTreeMap::new();
+    assert!(writer.preview_sort_names_diff(&games, &cfg.sort_names, false).is_err());
+    assert!(writer.apply_sort_names_with_sync(&games, &cfg.sort_names, true, false, false).is_err());
+
+    // Corrupted files must remain untouched (never wiped to `[]`)
+    assert_eq!(std::fs::read_to_string(&ns1).unwrap(), corrupted);
+    assert_eq!(std::fs::read_to_string(&ns3).unwrap(), corrupted);
+}
+
+#[test]
+fn test_config_atomic_write_and_unix_permissions() {
+    use steamfolio::config::{load_config, save_config};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    cfg.steam_api_key = "SECRET_TEST_KEY".into();
+    save_config(&cfg, &cfg_path).unwrap();
+
+    assert!(!cfg_path.with_extension("json.tmp").exists());
+    let loaded = load_config(&cfg_path);
+    assert_eq!(loaded.steam_api_key, "SECRET_TEST_KEY");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config.json must be 0600, got {:o}", mode);
+    }
+}
+
+#[test]
+fn test_rollback_rejects_path_traversal_backup_id() {
+    use steamfolio::steam_writer::SteamCollectionWriter;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let writer = SteamCollectionWriter::new(tmp.path(), &tmp.path().join("backups"), 123456);
+    assert!(writer.rollback("../escape", true).is_err());
+    assert!(writer.rollback("a/b", true).is_err());
+    assert!(writer.rollback("a\\b", true).is_err());
+    assert!(writer.rollback("", true).is_err());
+}
+
+#[test]
+fn test_updater_sha256_parsing_and_computation() {
+    use steamfolio::updater::{compute_file_sha256, parse_sha256sums};
+
+    let dmg_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let exe_sha = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210";
+    let manifest = format!(
+        "# comment\n{}  SteamFolio-macOS-arm64.dmg\n{} *./SteamFolio-x64.exe\ninvalid  bad.bin\n",
+        dmg_sha, exe_sha
+    );
+
+    assert_eq!(
+        parse_sha256sums(&manifest, "SteamFolio-macOS-arm64.dmg").as_deref(),
+        Some(dmg_sha)
+    );
+    assert_eq!(
+        parse_sha256sums(&manifest, "steamfolio-x64.exe").as_deref(),
+        Some(exe_sha.to_ascii_lowercase().as_str())
+    );
+    assert_eq!(parse_sha256sums(&manifest, "bad.bin"), None);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("hello.txt");
+    std::fs::write(&p, b"hello").unwrap();
+    assert_eq!(
+        compute_file_sha256(&p).unwrap(),
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+}
+
+#[tokio::test]
+async fn test_http_mcp_host_origin_guard_and_default_disabled() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use steamfolio::service::SteamCateService;
+    use steamfolio::web::{build_mcp_router, is_loopback_host, is_loopback_origin};
+    use tower::ServiceExt;
+
+    // HTTP MCP must default to disabled
+    assert!(!AppConfig::default().mcp.http_enabled);
+
+    assert!(is_loopback_host("127.0.0.1:27918"));
+    assert!(is_loopback_host("localhost:27918"));
+    assert!(is_loopback_host("[::1]:27918"));
+    assert!(!is_loopback_host("evil.example:27918"));
+    assert!(!is_loopback_host("127.0.0.1.evil.com:27918"));
+
+    assert!(is_loopback_origin("http://127.0.0.1:27918"));
+    assert!(is_loopback_origin("http://localhost:5173"));
+    assert!(!is_loopback_origin("https://evil.example"));
+    assert!(!is_loopback_origin("http://localhost@evil.example"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = Arc::new(SteamCateService::new(Some(tmp.path())).unwrap());
+    let router = build_mcp_router(svc);
+    let ping_body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
+
+    // 1. Valid loopback Host without Origin -> 200 OK
+    let req_ok = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:27918")
+        .header("content-type", "application/json")
+        .body(Body::from(ping_body.clone()))
+        .unwrap();
+    let resp_ok = router.clone().oneshot(req_ok).await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+
+    // 2. DNS rebinding Host -> 403 Forbidden
+    let req_bad_host = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "rebind.evil.com:27918")
+        .header("content-type", "application/json")
+        .body(Body::from(ping_body.clone()))
+        .unwrap();
+    let resp_bad_host = router.clone().oneshot(req_bad_host).await.unwrap();
+    assert_eq!(resp_bad_host.status(), StatusCode::FORBIDDEN);
+
+    // 3. Cross-origin browser request -> 403 Forbidden
+    let req_bad_origin = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1:27918")
+        .header("origin", "https://evil.com")
+        .header("content-type", "application/json")
+        .body(Body::from(ping_body))
+        .unwrap();
+    let resp_bad_origin = router.oneshot(req_bad_origin).await.unwrap();
+    assert_eq!(resp_bad_origin.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_mcp_rejects_invalid_enum_config_values() {
+    use std::sync::Arc;
+    use steamfolio::mcp::handle_mcp_jsonrpc;
+    use steamfolio::service::SteamCateService;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = Arc::new(SteamCateService::new(Some(tmp.path())).unwrap());
+
+    for req in [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "update_categorization_config",
+                "arguments": { "naming_style": "not_a_real_style" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "update_categorization_config",
+                "arguments": { "developer_aggregation_mode": "invalid_mode" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_sort_names",
+                "arguments": { "action": "configure", "mode": "klingon" }
+            }
+        }),
+    ] {
+        let resp = handle_mcp_jsonrpc(&svc, req).await.unwrap();
+        let is_err = resp
+            .pointer("/result/isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || resp.get("error").is_some();
+        assert!(is_err, "Expected MCP error for invalid enum, got: {}", resp);
+    }
+}

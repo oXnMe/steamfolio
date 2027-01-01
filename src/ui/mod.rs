@@ -835,6 +835,7 @@ pub struct BackupItem {
 pub struct SteamFolioApp {
     pub service: Arc<SteamCateService>,
     pub runtime: Arc<tokio::runtime::Runtime>,
+    pub mcp_manager: Arc<crate::web::McpHttpManager>,
     pub app_icon: ImageSource,
     pub focus_handle: FocusHandle,
 
@@ -942,6 +943,7 @@ impl SteamFolioApp {
     pub fn new(
         service: Arc<SteamCateService>,
         runtime: Arc<tokio::runtime::Runtime>,
+        mcp_manager: Arc<crate::web::McpHttpManager>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1104,6 +1106,7 @@ impl SteamFolioApp {
         let mut app = Self {
             service,
             runtime,
+            mcp_manager,
             app_icon,
             focus_handle,
             active_tab: ActiveTab::Scan,
@@ -2616,12 +2619,18 @@ impl SteamFolioApp {
             return;
         }
 
+        let queued_keys: Vec<(u64, bool, String)> = queued
+            .iter()
+            .map(|(aid, _)| (*aid, is_header, lang_code.clone()))
+            .collect();
+
         cx.spawn(async move |cx| {
             let lang_for_fetch = lang_code.clone();
+            let inflight_done = Arc::clone(&inflight);
             let fetched: Vec<(u64, PathBuf)> = cx
                 .background_executor()
                 .spawn(async move {
-                    rt.block_on(async move {
+                    let out = rt.block_on(async move {
                         let client = crate::enricher::build_http_client(&proxy_url, 12);
                         let mut join_set = tokio::task::JoinSet::new();
                         for (aid, meta_url) in queued {
@@ -2652,7 +2661,15 @@ impl SteamFolioApp {
                             }
                         }
                         out
-                    })
+                    });
+                    // Clear inflight markers for finished items so transient failures can retry
+                    // later (succeeded items are stored in `game_image_cache` and won't re-fetch).
+                    if let Ok(mut guard) = inflight_done.lock() {
+                        for k in queued_keys {
+                            guard.remove(&k);
+                        }
+                    }
+                    out
                 })
                 .await;
 
@@ -3037,9 +3054,48 @@ impl SteamFolioApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mcp_changed = patch.get("mcp").is_some();
         match self.service.update_config_patch(&patch) {
             Ok(next_cfg) => {
                 self.config = next_cfg;
+                if mcp_changed {
+                    let res = self
+                        .mcp_manager
+                        .sync_config(self.config.mcp.http_enabled, self.config.mcp.http_port);
+                    match res {
+                        Ok(Some(port)) if toast.is_none() => {
+                            let msg = match self.ui_lang() {
+                                UiLang::ZhCn => format!("MCP HTTP 服务已启动（127.0.0.1:{}）", port),
+                                UiLang::ZhTw => format!("MCP HTTP 服務已啟動（127.0.0.1:{}）", port),
+                                UiLang::En => format!("MCP HTTP server started on 127.0.0.1:{}", port),
+                            };
+                            window.push_notification(Notification::success(msg), cx);
+                        }
+                        Ok(None) if toast.is_none() => {
+                            let msg = self.ui_lang().t(
+                                "MCP HTTP 服务已停止",
+                                "MCP HTTP 服務已停止",
+                                "MCP HTTP server stopped",
+                            );
+                            window.push_notification(Notification::info(msg.to_string()), cx);
+                        }
+                        Err(e) => {
+                            window.push_notification(
+                                Notification::error(format!(
+                                    "{}: {}",
+                                    self.ui_lang().t(
+                                        "MCP HTTP 服务启停失败",
+                                        "MCP HTTP 服務啟停失敗",
+                                        "MCP HTTP server error"
+                                    ),
+                                    e
+                                )),
+                                cx,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 self.refresh_library(cx);
                 if self.active_tab == ActiveTab::Rules && self.rules_sub_tab == RulesSubTab::SortNames {
                     self.refresh_sort_diff();
@@ -6820,186 +6876,6 @@ impl SteamFolioApp {
         });
     }
 
-    pub fn open_override_game_dialog(
-        &self,
-        app_id: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(game) = self.all_games.iter().find(|g| g.app_id == app_id).cloned() else {
-            return;
-        };
-        let lang = self.ui_lang();
-        let add_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(lang.t(
-                "例如：年度最爱 / 周末和朋友玩",
-                "例如：年度最愛 / 週末和朋友玩",
-                "e.g. Favorites / Weekend Co-op",
-            ))
-        });
-        let entity = cx.entity().clone();
-        let title = format!(
-            "{} · {} ({})",
-            lang.t("微调分类", "微調分類", "Override Categories"),
-            game.display_name_for(&self.config.language),
-            app_id
-        );
-
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let entity = entity.clone();
-            let add_input = add_input.clone();
-            let current_cats = entity
-                .read(cx)
-                .all_games
-                .iter()
-                .find(|g| g.app_id == app_id)
-                .map(|g| g.assigned_categories.clone())
-                .unwrap_or_default();
-
-            let e_add = entity.clone();
-            let inp_add = add_input.clone();
-            let e_reset = entity.clone();
-
-            dialog
-                .title(title.clone())
-                .w(px(520.0))
-                .child(
-                    v_flex()
-                        .gap(px(12.0))
-                        .child(
-                            v_flex()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_color())
-                                        .child(lang.t(
-                                            "手动追加到自定义分类：",
-                                            "手動追加到自訂分類：",
-                                            "Manually pin to a custom category:",
-                                        )),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap(px(8.0))
-                                        .child(div().flex_1().child(Input::new(&add_input).small()))
-                                        .child(
-                                            Button::new("ov-add-btn")
-                                                .primary()
-                                                .small()
-                                                .label(lang.t("添加", "新增", "Add"))
-                                                .on_click(move |_, window, cx| {
-                                                    let cat = inp_add.read(cx).value().trim().to_string();
-                                                    if cat.is_empty() {
-                                                        return;
-                                                    }
-                                                    inp_add.update(cx, |s, cx| s.set_value("", window, cx));
-                                                    e_add.update(cx, |this, cx| {
-                                                        let key = app_id.to_string();
-                                                        let mut ma = this.config.manual_add.clone();
-                                                        let mut me = this.config.manual_exclude.clone();
-                                                        let list = ma.entry(key.clone()).or_default();
-                                                        if !list.contains(&cat) {
-                                                            list.push(cat.clone());
-                                                        }
-                                                        if let Some(ex) = me.get_mut(&key) {
-                                                            ex.retain(|x| x != &cat);
-                                                        }
-                                                        this.apply_config_patch(
-                                                            json!({"manual_add": ma, "manual_exclude": me}),
-                                                            Some(&format!("{} {}", lang.t("已追加", "已追加", "Added"), cat)),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_color())
-                                        .child(lang.t(
-                                            "点击下方已有分类可将其从该游戏中排除：",
-                                            "點擊下方已有分類可將其從該遊戲中排除：",
-                                            "Click an assigned category below to exclude it:",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .children(current_cats.into_iter().enumerate().map(|(i, cat)| {
-                                            let e_ex = entity.clone();
-                                            let cat_c = cat.clone();
-                                            Button::new(("ov-ex", i))
-                                                .ghost()
-                                                .xsmall()
-                                                .label(format!("{} ×", cat))
-                                                .on_click(move |_, window, cx| {
-                                                    e_ex.update(cx, |this, cx| {
-                                                        let key = app_id.to_string();
-                                                        let mut ma = this.config.manual_add.clone();
-                                                        let mut me = this.config.manual_exclude.clone();
-                                                        let list = me.entry(key.clone()).or_default();
-                                                        if !list.contains(&cat_c) {
-                                                            list.push(cat_c.clone());
-                                                        }
-                                                        if let Some(ad) = ma.get_mut(&key) {
-                                                            ad.retain(|x| x != &cat_c);
-                                                        }
-                                                        this.apply_config_patch(
-                                                            json!({"manual_add": ma, "manual_exclude": me}),
-                                                            Some(&format!("{} {}", lang.t("已排除", "已排除", "Excluded"), cat_c)),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                })
-                                        })),
-                                ),
-                        )
-                        .child(
-                            h_flex().justify_end().pt(px(6.0)).child(
-                                Button::new("ov-reset-btn")
-                                    .danger()
-                                    .small()
-                                    .label(lang.t(
-                                        "清除该游戏的全部手动微调",
-                                        "清除該遊戲的全部手動微調",
-                                        "Reset All Manual Overrides",
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        e_reset.update(cx, |this, cx| {
-                                            let key = app_id.to_string();
-                                            let mut ma = this.config.manual_add.clone();
-                                            let mut me = this.config.manual_exclude.clone();
-                                            ma.remove(&key);
-                                            me.remove(&key);
-                                            this.apply_config_patch(
-                                                json!({"manual_add": ma, "manual_exclude": me}),
-                                                Some(lang.t(
-                                                    "已恢复该游戏的默认自动分类",
-                                                    "已恢復該遊戲的預設自動分類",
-                                                    "Restored automatic categorization for this game",
-                                                )),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                        window.close_dialog(cx);
-                                    }),
-                            ),
-                        ),
-                )
-        });
-    }
-
     pub fn open_add_series_alias_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.ui_lang();
         let name_inp = cx.new(|cx| {
@@ -7554,8 +7430,8 @@ impl SteamFolioApp {
             })
             .unwrap_or_else(|| lang.t("未选择账号", "未選擇帳號", "No Account").into());
 
-        let mcp_label = if self.config.mcp.http_enabled {
-            format!("MCP :{}", self.config.mcp.http_port)
+        let mcp_label = if let Some(port) = self.mcp_manager.running_port() {
+            format!("MCP :{}", port)
         } else {
             "MCP Stdio".into()
         };

@@ -722,75 +722,6 @@ pub fn build_local_game_image_index(
         .collect()
 }
 
-pub fn find_local_game_image(
-    steam_path: &Path,
-    userdata_dir: Option<&Path>,
-    app_id: u64,
-) -> Option<PathBuf> {
-    let lib_cache = steam_path.join("appcache").join("librarycache");
-    if lib_cache.exists() {
-        // Classic flat layout & 2024+ per-app subdirectory layout
-        let direct_candidates = [
-            lib_cache.join(format!("{}_header.jpg", app_id)),
-            lib_cache.join(format!("{}_capsule_231x87.jpg", app_id)),
-            lib_cache.join(format!("{}_library_600x900.jpg", app_id)),
-            lib_cache.join(format!("{}_icon.jpg", app_id)),
-            lib_cache.join(app_id.to_string()).join("header.jpg"),
-            lib_cache.join(app_id.to_string()).join("capsule_231x87.jpg"),
-            lib_cache.join(app_id.to_string()).join("library_capsule.jpg"),
-            lib_cache.join(app_id.to_string()).join("library_600x900.jpg"),
-        ];
-        for p in &direct_candidates {
-            if p.exists() && p.is_file() {
-                return Some(p.clone());
-            }
-        }
-        // Check 2024+ hashed subfolder inside librarycache/<appid>/<hash>/header.jpg
-        let app_dir = lib_cache.join(app_id.to_string());
-        if app_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&app_dir) {
-                for entry in entries.flatten() {
-                    let sub = entry.path();
-                    if sub.is_dir() {
-                        for name in ["header.jpg", "capsule_231x87.jpg", "library_capsule.jpg"] {
-                            let p = sub.join(name);
-                            if p.exists() && p.is_file() {
-                                return Some(p);
-                            }
-                        }
-                    } else if let Some(fname) = sub.file_name().and_then(|s| s.to_str()) {
-                        if fname.ends_with(".jpg") || fname.ends_with(".png") {
-                            return Some(sub);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Non-Steam / custom grid art
-    if let Some(ud) = userdata_dir {
-        let grid = ud.join("config").join("grid");
-        if grid.exists() {
-            for name in [
-                format!("{}.png", app_id),
-                format!("{}.jpg", app_id),
-                format!("{}p.png", app_id),
-                format!("{}p.jpg", app_id),
-                format!("{}_hero.png", app_id),
-                format!("{}_hero.jpg", app_id),
-            ] {
-                let p = grid.join(name);
-                if p.exists() && p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-
-    None
-}
-
 /// Parse Steam's native Custom Sort Names (`cloud-storage-namespace-3.json`).
 /// Returns `app_id -> custom_sort_as` for active (non-deleted) entries containing `{"sa": "..."}`.
 pub fn parse_cloud_sort_names(cloud_ns3_path: &Path) -> Result<(BTreeMap<u64, String>, Vec<Value>)> {
@@ -798,7 +729,17 @@ pub fn parse_cloud_sort_names(cloud_ns3_path: &Path) -> Result<(BTreeMap<u64, St
         return Ok((BTreeMap::new(), Vec::new()));
     }
     let raw_text = std::fs::read_to_string(cloud_ns3_path)?;
-    let raw_entries: Vec<Value> = serde_json::from_str(&raw_text).unwrap_or_default();
+    let raw_entries: Vec<Value> = if raw_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&raw_text).map_err(|e| {
+            anyhow::anyhow!(
+                "Steam 排序名文件 ({}) 内容损坏或正在被 Steam 写入，无法解析 JSON: {}。请先退出 Steam 并检查文件后再重试。",
+                cloud_ns3_path.display(),
+                e
+            )
+        })?
+    };
     let mut sort_names = BTreeMap::new();
 
     for item in &raw_entries {
@@ -851,7 +792,17 @@ pub fn parse_cloud_collections(
         return Ok((BTreeMap::new(), HashSet::new(), Vec::new()));
     }
     let raw_text = std::fs::read_to_string(cloud_path)?;
-    let raw_entries: Vec<Value> = serde_json::from_str(&raw_text).unwrap_or_default();
+    let raw_entries: Vec<Value> = if raw_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&raw_text).map_err(|e| {
+            anyhow::anyhow!(
+                "Steam 收藏夹文件 ({}) 内容损坏或正在被 Steam 写入，无法解析 JSON: {}。为防止覆盖已有分类，已中止操作，请先退出 Steam 并检查文件。",
+                cloud_path.display(),
+                e
+            )
+        })?
+    };
 
     let mut collections = BTreeMap::new();
     let mut hidden_ids = HashSet::new();
@@ -1009,11 +960,16 @@ impl LocalSteamReader {
             .join("config")
             .join("cloudstorage")
             .join("cloud-storage-namespace-3.json");
-        if let Ok((sort_map, _)) = parse_cloud_sort_names(&ns3_path) {
-            for (aid, sa) in sort_map {
-                if let Some(rec) = games.get_mut(&aid) {
-                    rec.steam_sort_as = sa;
+        match parse_cloud_sort_names(&ns3_path) {
+            Ok((sort_map, _)) => {
+                for (aid, sa) in sort_map {
+                    if let Some(rec) = games.get_mut(&aid) {
+                        rec.steam_sort_as = sa;
+                    }
                 }
+            }
+            Err(e) => {
+                warnings.push(format!("解析 cloud-storage-namespace-3.json 失败: {}", e));
             }
         }
 

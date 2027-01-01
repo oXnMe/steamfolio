@@ -22,12 +22,20 @@ fn main() {
     let rc_path = out_dir.join("steamfolio.rc");
     let obj_path = out_dir.join("steamfolio_res.o");
 
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let mut ver_parts = pkg_ver
+        .split(['.', '-'])
+        .filter_map(|s| s.parse::<u32>().ok());
+    let v_maj = ver_parts.next().unwrap_or(0);
+    let v_min = ver_parts.next().unwrap_or(0);
+    let v_pat = ver_parts.next().unwrap_or(0);
+
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
     let rc_content = format!(
         "1 ICON \"{}\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 1,0,0,0\n\
-         PRODUCTVERSION 1,0,0,0\n\
+         FILEVERSION {},{},{},0\n\
+         PRODUCTVERSION {},{},{},0\n\
          BEGIN\n\
            BLOCK \"StringFileInfo\"\n\
            BEGIN\n\
@@ -35,7 +43,8 @@ fn main() {
              BEGIN\n\
                VALUE \"FileDescription\", \"SteamFolio - Steam Game Library Auto-Categorizer & MCP Server\"\n\
                VALUE \"ProductName\", \"SteamFolio\"\n\
-               VALUE \"FileVersion\", \"1.0.0\"\n\
+               VALUE \"FileVersion\", \"{}\"\n\
+               VALUE \"ProductVersion\", \"{}\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\
@@ -43,7 +52,7 @@ fn main() {
              VALUE \"Translation\", 0x0804, 1200\n\
            END\n\
          END\n",
-        ico_escaped
+        ico_escaped, v_maj, v_min, v_pat, v_maj, v_min, v_pat, pkg_ver, pkg_ver
     );
     fs::write(&rc_path, rc_content).expect("write rc file");
 

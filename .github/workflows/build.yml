@@ -457,11 +457,26 @@ jobs:
             echo "has_notes=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          APP_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "$TAG_VER" != "$APP_VER" ]; then
+            echo "Error: Git tag ($GITHUB_REF_NAME) does not match Cargo.toml version ($APP_VER)"
+            exit 1
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release (from CHANGELOG.md)
         if: steps.notes.outputs.has_notes == 'true'

@@ -299,11 +299,6 @@ pub fn format_category_name_ordered(
     }
 }
 
-pub fn format_category_name(dimension: &str, label: &str, naming_style: &str) -> String {
-    let default_order = default_dimension_order();
-    format_category_name_ordered(dimension, "", label, naming_style, &default_order, false)
-}
-
 pub fn make_collection_id(dimension: &str, slug_key: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(format!("{}:{}", dimension, slug_key).as_bytes());
@@ -665,11 +660,11 @@ fn compiled_genre_rules() -> &'static [CompiledGenreRule] {
 }
 
 fn match_known_series_checked(
+    cat: &crate::catalog::CompiledCatalog,
     text: &str,
     creators_low: &[String],
     is_authoritative_label: bool,
 ) -> Option<String> {
-    let cat = crate::catalog::active_catalog();
     let studio_matches = |studios: &[String]| -> bool {
         studios.iter().any(|st| {
             let st_norm = normalize_studio_token(st);
@@ -804,11 +799,11 @@ fn strip_publisher_suffixes(norm: &str) -> String {
 /// (e.g. `"505 Games Official"`, `"Team17 Digital"`, `"Fulqrum"`, `"Simulation Games"`, `"柚子社"`)
 /// rather than a game series.
 fn is_publisher_or_generic_steam_franchise(
+    cat: &crate::catalog::CompiledCatalog,
     label: &str,
     rec: &GameRecord,
     creators_low: &[String],
 ) -> bool {
-    let cat = crate::catalog::active_catalog();
     let norm = normalize_studio_token(label);
     if norm.is_empty() || cat.franchise_blocklist.contains(norm.as_str()) {
         return true;
@@ -885,14 +880,22 @@ fn is_publisher_or_generic_steam_franchise(
     false
 }
 
-fn match_studio_alias(text: &str) -> Option<String> {
-    crate::catalog::active_catalog()
-        .match_studio(text)
-        .map(|s| s.name.clone())
+fn match_studio_alias_with_catalog(
+    cat: &crate::catalog::CompiledCatalog,
+    text: &str,
+) -> Option<String> {
+    cat.match_studio(text).map(|s| s.name.clone())
 }
 
 pub fn detect_nsfw_reason(rec: &GameRecord) -> Option<&'static str> {
     let cat = crate::catalog::active_catalog();
+    detect_nsfw_reason_with_catalog(&cat, rec)
+}
+
+fn detect_nsfw_reason_with_catalog(
+    cat: &crate::catalog::CompiledCatalog,
+    rec: &GameRecord,
+) -> Option<&'static str> {
     if let Some(ov) = cat.appid_override(rec.app_id) {
         match ov.is_nsfw {
             Some(true) => return Some("社区规则库精准标注为成人/R18内容"),
@@ -1008,7 +1011,15 @@ pub fn detect_nsfw(rec: &GameRecord) -> bool {
 }
 
 pub fn detect_non_game_kind(rec: &GameRecord) -> Option<&'static str> {
-    if let Some(ov) = crate::catalog::active_catalog().appid_override(rec.app_id) {
+    let cat = crate::catalog::active_catalog();
+    detect_non_game_kind_with_catalog(&cat, rec)
+}
+
+fn detect_non_game_kind_with_catalog(
+    cat: &crate::catalog::CompiledCatalog,
+    rec: &GameRecord,
+) -> Option<&'static str> {
+    if let Some(ov) = cat.appid_override(rec.app_id) {
         if let Some(ref k) = ov.non_game_kind {
             return match k.trim().to_lowercase().as_str() {
                 "game" | "none" | "" => None,
@@ -1127,6 +1138,11 @@ pub fn extract_title_stem(name: &str) -> String {
 }
 
 pub fn normalize_studio(name: &str) -> String {
+    let cat = crate::catalog::active_catalog();
+    normalize_studio_with_catalog(&cat, name)
+}
+
+fn normalize_studio_with_catalog(cat: &crate::catalog::CompiledCatalog, name: &str) -> String {
     static PLATFORM_RE: OnceLock<Regex> = OnceLock::new();
     static LEGAL_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
     // Strip platform porting tags like "(Mac)", "(Linux)", "(Windows)" at end of studio name
@@ -1153,8 +1169,8 @@ pub fn normalize_studio(name: &str) -> String {
     } else {
         without_plat.as_str()
     };
-    if let Some(canonical) = match_studio_alias(candidate) {
-        return canonical.to_string();
+    if let Some(canonical) = match_studio_alias_with_catalog(cat, candidate) {
+        return canonical;
     }
     let mut cleaned = candidate.to_string();
     for _ in 0..3 {
@@ -1186,17 +1202,20 @@ fn is_platform_port_studio(raw: &str) -> bool {
 
 /// First-party / internal subsidiary studios that roll up into their parent group by default
 /// when `separate_subsidiary_studios == false`.
-fn subsidiary_parent_group(norm_studio: &str) -> Option<String> {
-    crate::catalog::active_catalog()
-        .unconditional_subsidiaries
-        .get(norm_studio)
-        .cloned()
+fn subsidiary_parent_group(
+    cat: &crate::catalog::CompiledCatalog,
+    norm_studio: &str,
+) -> Option<String> {
+    cat.unconditional_subsidiaries.get(norm_studio).cloned()
 }
 
 /// Studios acquired later in their history (with earlier titles published independently or by
 /// other publishers): roll up into the parent group ONLY on games actually published by that parent.
-fn contextual_subsidiary_parent(norm_studio: &str, pub_norms: &[String]) -> Option<String> {
-    let cat = crate::catalog::active_catalog();
+fn contextual_subsidiary_parent(
+    cat: &crate::catalog::CompiledCatalog,
+    norm_studio: &str,
+    pub_norms: &[String],
+) -> Option<String> {
     let target = cat.contextual_subsidiaries.get(norm_studio)?;
     if pub_norms.iter().any(|p| p == target) {
         Some(target.clone())
@@ -1208,14 +1227,15 @@ fn contextual_subsidiary_parent(norm_studio: &str, pub_norms: &[String]) -> Opti
 /// Script-, case-, and punctuation-insensitive merge key for studio/developer clustering
 /// and same-creator validation (`"ALAWAR"` == `"Alawar"`, `"大宇資訊"` == `"大宇资讯"`,
 /// `"Io-Interactive A/S"` == `"IO Interactive A/S"`).
-fn canonical_studio_key(raw: &str) -> String {
-    let norm = normalize_studio(raw);
+fn canonical_studio_key(cat: &crate::catalog::CompiledCatalog, raw: &str) -> String {
+    let norm = normalize_studio_with_catalog(cat, raw);
     let tok = normalize_studio_token(&norm);
     strip_publisher_suffixes(&tok)
 }
 
 pub struct CategorizationEngine {
     config: AppConfig,
+    catalog: std::sync::Arc<crate::catalog::CompiledCatalog>,
 }
 
 struct CompiledCustomRule<'a> {
@@ -1229,7 +1249,10 @@ struct CompiledCustomRule<'a> {
 
 impl CategorizationEngine {
     pub fn new(config: AppConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            catalog: crate::catalog::active_catalog(),
+        }
     }
 
     fn dim_enabled(&self, dim: &str) -> bool {
@@ -1330,7 +1353,9 @@ impl CategorizationEngine {
         for rec in games.values_mut() {
             rec.assigned_categories.clear();
             rec.category_reasons.clear();
-            game_flags.insert(rec.app_id, (detect_nsfw(rec), detect_non_game_kind(rec)));
+            let is_nsfw = detect_nsfw_reason_with_catalog(&self.catalog, rec).is_some();
+            let non_game = detect_non_game_kind_with_catalog(&self.catalog, rec);
+            game_flags.insert(rec.app_id, (is_nsfw, non_game));
         }
 
         let series_map = if self.dim_enabled("series") {
@@ -1414,7 +1439,7 @@ impl CategorizationEngine {
             // 1. Special & edge cases
             if self.dim_enabled("special") {
                 if is_nsfw {
-                    let reason = detect_nsfw_reason(rec)
+                    let reason = detect_nsfw_reason_with_catalog(&self.catalog, rec)
                         .unwrap_or("检测到成人内容标识或 R18 标签");
                     assign(rec, &mut plans, "special", "nsfw_r18", "成人 / R18 隔离", reason.into());
                 }
@@ -2329,7 +2354,7 @@ impl CategorizationEngine {
         games: &BTreeMap<u64, GameRecord>,
         game_flags: &HashMap<u64, (bool, Option<&'static str>)>,
     ) -> HashMap<u64, String> {
-        let cat = crate::catalog::active_catalog();
+        let cat = &self.catalog;
         let mut buckets: HashMap<String, Vec<u64>> = HashMap::new();
         // Pass 1 resolved series per app_id: (series_name, is_strong_source).
         // `is_strong_source == true` for user alias / AppID override / IGDB / Wikidata / curated known series / AI;
@@ -2409,7 +2434,7 @@ impl CategorizationEngine {
                 {
                     let cleaned = decode_series_label(igdb_col);
                     if !cleaned.is_empty() {
-                        let dual = match_known_series_checked(&cleaned, &creators_low, true)
+                        let dual = match_known_series_checked(cat, &cleaned, &creators_low, true)
                             .map(|s| s.to_string());
                         matched = Some((dual.unwrap_or(cleaned), true));
                     }
@@ -2419,7 +2444,7 @@ impl CategorizationEngine {
                 if let Some(wiki_s) = rec.wiki_series.first() {
                     let cleaned = decode_series_label(wiki_s);
                     if !cleaned.is_empty() {
-                        let dual = match_known_series_checked(&cleaned, &creators_low, true)
+                        let dual = match_known_series_checked(cat, &cleaned, &creators_low, true)
                             .map(|s| s.to_string());
                         matched = Some((dual.unwrap_or(cleaned), true));
                     }
@@ -2429,11 +2454,11 @@ impl CategorizationEngine {
                 for franchise in &rec.steam_franchises {
                     let cleaned = decode_series_label(franchise);
                     if cleaned.is_empty()
-                        || is_publisher_or_generic_steam_franchise(&cleaned, rec, &creators_low)
+                        || is_publisher_or_generic_steam_franchise(cat, &cleaned, rec, &creators_low)
                     {
                         continue;
                     }
-                    let dual = match_known_series_checked(&cleaned, &creators_low, true)
+                    let dual = match_known_series_checked(cat, &cleaned, &creators_low, true)
                         .map(|s| s.to_string());
                     let is_strong = dual.is_some();
                     matched = Some((dual.unwrap_or(cleaned), is_strong));
@@ -2449,7 +2474,7 @@ impl CategorizationEngine {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Some(sname) = match_known_series_checked(trimmed, &creators_low, false) {
+                    if let Some(sname) = match_known_series_checked(cat, trimmed, &creators_low, false) {
                         matched = Some((sname.to_string(), true));
                         break;
                     }
@@ -2555,7 +2580,7 @@ impl CategorizationEngine {
                                 .developers
                                 .first()
                                 .or_else(|| first_rec.publishers.first())
-                                .map(|d| canonical_studio_key(d))
+                                .map(|d| canonical_studio_key(cat, d))
                                 .unwrap_or_default();
                             if !studio.is_empty() {
                                 prefix_groups
@@ -2796,7 +2821,7 @@ impl CategorizationEngine {
                     if let Some(r) = games.get(aid) {
                         let mut per_game: HashSet<String> = HashSet::new();
                         for d in r.developers.iter().chain(r.publishers.iter()) {
-                            let ckey = canonical_studio_key(d);
+                            let ckey = canonical_studio_key(cat, d);
                             if !ckey.is_empty() && per_game.insert(ckey.clone()) {
                                 if !seen_creators.insert(ckey) {
                                     shared_creator = true;
@@ -2836,7 +2861,7 @@ impl CategorizationEngine {
         games: &BTreeMap<u64, GameRecord>,
         game_flags: &HashMap<u64, (bool, Option<&'static str>)>,
     ) -> HashMap<u64, Vec<String>> {
-        let cat = crate::catalog::active_catalog();
+        let cat = &self.catalog;
         let ui_lang = crate::i18n::UiLang::from_code(&self.config.language);
         let prefer_trad = ui_lang == crate::i18n::UiLang::ZhTw;
         let is_zh_cn = ui_lang == crate::i18n::UiLang::ZhCn;
@@ -2871,7 +2896,7 @@ impl CategorizationEngine {
             let effective_pubs = filter_ports(&rec.publishers);
             let pub_norms: Vec<String> = effective_pubs
                 .iter()
-                .map(|raw| normalize_studio(raw))
+                .map(|raw| normalize_studio_with_catalog(cat, raw))
                 .filter(|s| !s.is_empty())
                 .collect();
 
@@ -2890,13 +2915,13 @@ impl CategorizationEngine {
                     }
                 }
                 if !self.config.separate_subsidiary_studios {
-                    if let Some(parent) = subsidiary_parent_group(&norm)
-                        .or_else(|| contextual_subsidiary_parent(&norm, &pub_norms))
+                    if let Some(parent) = subsidiary_parent_group(cat, &norm)
+                        .or_else(|| contextual_subsidiary_parent(cat, &norm, &pub_norms))
                     {
                         norm = parent;
                     }
                 }
-                let key = canonical_studio_key(&norm);
+                let key = canonical_studio_key(cat, &norm);
                 if key.is_empty() {
                     return;
                 }
@@ -2912,27 +2937,27 @@ impl CategorizationEngine {
 
             if let Some(ov) = cat.appid_override(rec.app_id) {
                 for st in &ov.studios {
-                    register_studio(st, normalize_studio(st), true);
+                    register_studio(st, normalize_studio_with_catalog(cat, st), true);
                 }
             }
 
             if developers_only {
                 if !effective_devs.is_empty() {
                     for raw in effective_devs {
-                        register_studio(raw, normalize_studio(raw), false);
+                        register_studio(raw, normalize_studio_with_catalog(cat, raw), false);
                     }
                 } else {
                     for raw in effective_pubs {
-                        register_studio(raw, normalize_studio(raw), false);
+                        register_studio(raw, normalize_studio_with_catalog(cat, raw), false);
                     }
                 }
             } else {
                 for raw in effective_devs {
-                    register_studio(raw, normalize_studio(raw), false);
+                    register_studio(raw, normalize_studio_with_catalog(cat, raw), false);
                 }
                 for (raw, norm_pub) in effective_pubs
                     .iter()
-                    .map(|r| (*r, normalize_studio(r)))
+                    .map(|r| (*r, normalize_studio_with_catalog(cat, r)))
                     .filter(|(_, s)| !s.is_empty())
                 {
                     register_studio(raw, norm_pub, false);

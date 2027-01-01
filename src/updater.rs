@@ -12,8 +12,9 @@
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -47,6 +48,7 @@ pub struct UpdateInfo {
     pub asset_name: String,
     pub direct_download_url: String,
     pub mirror_download_url: String,
+    pub expected_sha256: Option<String>,
     pub source: UpdateSource,
 }
 
@@ -275,20 +277,74 @@ fn build_http_client(proxy_url: &str, timeout_secs: u64) -> Result<Client> {
     Ok(b.build()?)
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Parse a `SHA256SUMS.txt` file (standard `sha256sum` output: `<64-hex>  <filename>` or `*<filename>`)
+/// and return the expected lowercase SHA-256 hex digest for `asset_name`.
+pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let file = parts
+            .next()?
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        let basename = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        if basename.eq_ignore_ascii_case(asset_name) && is_valid_sha256_hex(hash) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Compute lowercase hex SHA-256 digest of a file on disk using streaming reads.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{:02x}", b));
+    }
+    Ok(out)
+}
+
 fn make_update_info(
     version: String,
     notes: String,
     direct_asset_override: Option<String>,
+    expected_sha256: Option<String>,
     source: UpdateSource,
 ) -> UpdateInfo {
     let tag = format!("v{}", version.trim_start_matches(['v', 'V']));
     let asset_name = platform_asset_name().to_string();
-    let direct_download_url = direct_asset_override.unwrap_or_else(|| {
-        format!(
-            "https://github.com/{}/{}/releases/download/{}/{}",
-            REPO_OWNER, REPO_NAME, tag, asset_name
-        )
-    });
+    let trusted_prefix = format!(
+        "https://github.com/{}/{}/releases/download/",
+        REPO_OWNER, REPO_NAME
+    );
+    let direct_download_url = direct_asset_override
+        .filter(|u| u.starts_with(&trusted_prefix))
+        .unwrap_or_else(|| {
+            format!(
+                "https://github.com/{}/{}/releases/download/{}/{}",
+                REPO_OWNER, REPO_NAME, tag, asset_name
+            )
+        });
     let mirror_download_url = format!("https://gh-proxy.com/{}", direct_download_url);
     let release_url = format!(
         "https://github.com/{}/{}/releases/tag/{}",
@@ -302,6 +358,7 @@ fn make_update_info(
         asset_name,
         direct_download_url,
         mirror_download_url,
+        expected_sha256: expected_sha256.filter(|s| is_valid_sha256_hex(s)),
         source,
     }
 }
@@ -309,7 +366,7 @@ fn make_update_info(
 async fn try_check_direct_github(
     client: &Client,
     current_version: &str,
-) -> Result<(String, String, Option<String>)> {
+) -> Result<(String, String, Option<String>, Option<String>)> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/releases/latest",
         REPO_OWNER, REPO_NAME
@@ -357,22 +414,31 @@ async fn try_check_direct_github(
         }
     }
     let want_asset = platform_asset_name();
-    let asset_url = json
+    let (asset_url, asset_sha256) = json
         .get("assets")
         .and_then(|v| v.as_array())
         .and_then(|arr| {
             arr.iter().find_map(|a| {
                 let name = a.get("name")?.as_str()?;
                 if name.eq_ignore_ascii_case(want_asset) {
-                    a.get("browser_download_url")
+                    let dl = a
+                        .get("browser_download_url")
                         .and_then(|u| u.as_str())
-                        .map(|s| s.to_string())
+                        .map(|s| s.to_string());
+                    let sha = a
+                        .get("digest")
+                        .and_then(|d| d.as_str())
+                        .and_then(|s| s.strip_prefix("sha256:"))
+                        .filter(|s| is_valid_sha256_hex(s))
+                        .map(|s| s.to_ascii_lowercase());
+                    Some((dl, sha))
                 } else {
                     None
                 }
             })
-        });
-    Ok((version, notes, asset_url))
+        })
+        .unwrap_or((None, None));
+    Ok((version, notes, asset_url, asset_sha256))
 }
 
 /// Rate-limit-free direct GitHub fallback: resolves `github.com/.../releases/latest` redirect
@@ -469,12 +535,13 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
 
     // 1a. Direct GitHub Releases API
     match try_check_direct_github(&client, current_version).await {
-        Ok((ver, notes, asset_url)) => {
+        Ok((ver, notes, asset_url, asset_sha256)) => {
             if is_newer_version(current_version, &ver) {
                 return Ok(Some(make_update_info(
                     ver,
                     notes,
                     asset_url,
+                    asset_sha256,
                     UpdateSource::Direct,
                 )));
             }
@@ -491,6 +558,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
                     ver,
                     notes,
                     asset_url,
+                    None,
                     UpdateSource::Direct,
                 )));
             }
@@ -514,6 +582,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
                 return Ok(Some(make_update_info(
                     ver,
                     notes,
+                    None,
                     None,
                     UpdateSource::GhProxy,
                 )));
@@ -539,6 +608,7 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
                     ver,
                     notes,
                     None,
+                    None,
                     UpdateSource::JsDelivr,
                 )));
             }
@@ -550,7 +620,42 @@ pub async fn check_for_update(current_version: &str, proxy_url: &str) -> Result<
     Err(anyhow!("检查更新失败（{}）", errors.join(" | ")))
 }
 
-/// Download the platform release binary with streaming progress and automatic Direct <-> gh-proxy.com fallback.
+async fn resolve_expected_sha256(client: &Client, info: &UpdateInfo) -> Option<String> {
+    if let Some(ref sha) = info.expected_sha256 {
+        if is_valid_sha256_hex(sha) {
+            return Some(sha.to_ascii_lowercase());
+        }
+    }
+    let direct_sums = format!(
+        "https://github.com/{}/{}/releases/download/{}/SHA256SUMS.txt",
+        REPO_OWNER, REPO_NAME, info.tag
+    );
+    let mirror_sums = format!("https://gh-proxy.com/{}", direct_sums);
+    let mut urls = vec![direct_sums];
+    if info.source != UpdateSource::Direct {
+        urls.push(mirror_sums);
+    }
+    for url in urls {
+        if let Ok(resp) = client
+            .get(&url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if let Some(sha) = parse_sha256sums(&text, &info.asset_name) {
+                        return Some(sha);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Download the platform release binary with streaming progress, SHA-256 verification, and
+/// automatic Direct <-> gh-proxy.com fallback.
 pub async fn download_update_asset<F>(
     info: &UpdateInfo,
     data_dir: &Path,
@@ -566,6 +671,17 @@ where
     let tmp_file = updates_dir.join(format!("{}-{}.part", info.tag, info.asset_name));
 
     let client = build_http_client(proxy_url, 300)?;
+    let expected_sha256 = resolve_expected_sha256(&client, info).await;
+    // Releases >= 1.1.2 always publish SHA256SUMS.txt; require digest verification for them.
+    let require_sha256 = parse_semver(&info.version)
+        .map(|v| v >= (1, 1, 2))
+        .unwrap_or(true);
+    if require_sha256 && expected_sha256.is_none() {
+        return Err(anyhow!(
+            "未能获取官方 SHA256SUMS.txt 校验清单，为保障安装安全已中止更新，请稍后重试或前往 GitHub Releases 手动下载。"
+        ));
+    }
+
     let urls: Vec<(&str, &str)> = match info.source {
         UpdateSource::Direct => vec![
             (info.direct_download_url.as_str(), "GitHub"),
@@ -620,8 +736,8 @@ where
             continue;
         }
 
-        // Sanity validate downloaded binary so an HTML proxy error page can never replace the app
-        if let Err(v_err) = validate_downloaded_asset(&tmp_file) {
+        // Validate downloaded binary (size, OS header, and SHA-256 checksum)
+        if let Err(v_err) = validate_downloaded_asset(&tmp_file, expected_sha256.as_deref()) {
             let _ = fs::remove_file(&tmp_file);
             last_err = anyhow!("{} 下载文件校验未通过: {}", label, v_err);
             continue;
@@ -635,19 +751,28 @@ where
     Err(last_err)
 }
 
-fn validate_downloaded_asset(path: &Path) -> Result<()> {
+fn validate_downloaded_asset(path: &Path, expected_sha256: Option<&str>) -> Result<()> {
     let meta = fs::metadata(path)?;
     if meta.len() < 1_000_000 {
         return Err(anyhow!("文件体积过小（{} 字节）", meta.len()));
     }
     #[cfg(target_os = "windows")]
     {
-        use std::io::Read;
         let mut f = fs::File::open(path)?;
         let mut magic = [0u8; 2];
         f.read_exact(&mut magic)?;
         if &magic != b"MZ" {
             return Err(anyhow!("非有效的 Windows 可执行文件（缺少 MZ 头）"));
+        }
+    }
+    if let Some(expected) = expected_sha256 {
+        let actual = compute_file_sha256(path)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(anyhow!(
+                "SHA-256 校验不一致（期望 {}，实际 {}）",
+                expected,
+                actual
+            ));
         }
     }
     Ok(())

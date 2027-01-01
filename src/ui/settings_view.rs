@@ -554,9 +554,9 @@ impl SteamFolioApp {
                 "Paste the JSON below into any MCP client config (works even when the app is closed):",
             ),
             McpMode::Http => lang.t(
-                "应用打开时实时同步 GUI 状态（修改端口后需重启应用生效）：",
-                "應用程式開啟時即時同步 GUI 狀態（修改連接埠後需重啟生效）：",
-                "Live-syncs with the open GUI (restart app after changing port):",
+                "应用打开时实时同步 GUI 状态（开关与端口修改即时生效，仅允许本机回环访问）：",
+                "應用程式開啟時即時同步 GUI 狀態（開關與連接埠修改即時生效，僅允許本機迴環存取）：",
+                "Live-syncs with the open GUI (toggle & port apply live; loopback-only Host/Origin guarded):",
             ),
         };
         let mcp_tab_btn = |id: &'static str, label: &'static str, mode: McpMode, cx: &mut Context<Self>| {
@@ -656,8 +656,15 @@ impl SteamFolioApp {
                                     .small()
                                     .checked(self.config.mcp.http_enabled)
                                     .on_click(cx.listener(|this, checked, window, cx| {
+                                        let port: u16 = this
+                                            .mcp_port_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse()
+                                            .unwrap_or(this.config.mcp.http_port);
                                         this.apply_config_patch(
-                                            json!({"mcp": {"http_enabled": *checked}}),
+                                            json!({"mcp": {"http_enabled": *checked, "http_port": port}}),
                                             None,
                                             window,
                                             cx,

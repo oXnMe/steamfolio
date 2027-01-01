@@ -76,13 +76,13 @@ fn main() -> Result<()> {
             .build()?,
     );
 
-    // 2. Spawn optional fixed-port Streamable HTTP MCP server sharing live in-memory state
+    // 2. Initialize hot-reloadable Streamable HTTP MCP server manager (default off; live toggleable)
+    let mcp_manager = Arc::new(web::McpHttpManager::new(
+        Arc::clone(&service),
+        Arc::clone(&runtime),
+    ));
     let mcp_cfg = service.get_config().mcp;
-    if mcp_cfg.http_enabled && mcp_cfg.http_port > 0 {
-        let svc_mcp = Arc::clone(&service);
-        let port = mcp_cfg.http_port;
-        let _ = runtime.block_on(web::spawn_mcp_http_server(svc_mcp, port));
-    }
+    let _ = mcp_manager.sync_config(mcp_cfg.http_enabled, mcp_cfg.http_port);
 
     // 3. Launch Native GPU-Accelerated GPUI Desktop Window
     gpui_kit::application()
@@ -120,6 +120,7 @@ fn main() -> Result<()> {
 
             let svc = Arc::clone(&service);
             let rt = Arc::clone(&runtime);
+            let mcp_mgr = Arc::clone(&mcp_manager);
             gpui_kit::open_window(options, cx, move |window, cx| {
                 if let Some(rx) = ipc_rx {
                     let svc_ipc = Arc::clone(&svc);
@@ -165,7 +166,7 @@ fn main() -> Result<()> {
                         })
                         .detach();
                 }
-                cx.new(|cx| SteamFolioApp::new(svc, rt, window, cx))
+                cx.new(|cx| SteamFolioApp::new(svc, rt, mcp_mgr, window, cx))
             })
             .detach_and_log_err(cx);
 

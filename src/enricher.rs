@@ -29,7 +29,13 @@ const CACHE_TTL_WIKI: i64 = 30 * 86400;
 const CACHE_TTL_VNDB: i64 = 30 * 86400;
 const CACHE_TTL_AI: i64 = 90 * 86400;
 
-const USER_AGENT: &str = "steam-cate-rs/1.0 (+https://github.com/steam-cate)";
+const USER_AGENT: &str = "SteamFolio/1.1 (+https://github.com/oXnMe/steamfolio)";
+
+/// Safely truncate a UTF-8 string to at most `max_chars` Unicode scalar values without panicking
+/// on multi-byte character boundaries (e.g. CJK error pages).
+pub fn truncate_utf8(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
 
 pub fn parse_release_year(date_str: &str) -> Option<i32> {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -44,6 +50,8 @@ pub fn strip_html_tags(text: &str) -> String {
 }
 
 pub fn format_reqwest_error(err: &reqwest::Error, redact_key: &str) -> String {
+    static RE_USERINFO: OnceLock<Regex> = OnceLock::new();
+    static RE_QUERY_SECRET: OnceLock<Regex> = OnceLock::new();
     let mut parts = vec![err.to_string()];
     let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(err);
     while let Some(src) = cur {
@@ -54,6 +62,12 @@ pub fn format_reqwest_error(err: &reqwest::Error, redact_key: &str) -> String {
     if !redact_key.is_empty() {
         joined = joined.replace(redact_key, "***");
     }
+    let re_ui = RE_USERINFO
+        .get_or_init(|| Regex::new(r"(https?://|socks5h?://)[^/\s@]+@").unwrap());
+    joined = re_ui.replace_all(&joined, "$1***@").into_owned();
+    let re_qs = RE_QUERY_SECRET
+        .get_or_init(|| Regex::new(r"(?i)([?&](?:key|api_key|token|client_secret)=)[^&\s]+").unwrap());
+    joined = re_qs.replace_all(&joined, "$1***").into_owned();
     joined
 }
 
@@ -270,7 +284,7 @@ impl LibraryEnricher {
         );
         let (status, body) = self.get_text_with_retry(&url, 2).await?;
         if status != 200 {
-            return Err(anyhow!("HTTP {}: {}", status, &body[..body.len().min(200)]));
+            return Err(anyhow!("HTTP {}: {}", status, truncate_utf8(&body, 200)));
         }
         let parsed: Value = serde_json::from_str(&body)?;
         Ok(parsed
@@ -1079,38 +1093,6 @@ impl LibraryEnricher {
         Ok(map)
     }
 
-    #[allow(dead_code)]
-    async fn fetch_store_appdetails(&self, app_id: u64, language: &str) -> Result<Value> {
-        let url = format!(
-            "https://store.steampowered.com/api/appdetails?appids={}&l={}",
-            app_id,
-            urlencoding::encode(language)
-        );
-        let (status, body) = self.get_text_with_retry(&url, 2).await?;
-        if status != 200 {
-            return Err(anyhow!("HTTP {}", status));
-        }
-        let raw: Value = serde_json::from_str(&body)?;
-        let Some(entry) = raw.get(app_id.to_string()) else {
-            return Ok(json!({ "_delisted": true }));
-        };
-        if !entry.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return Ok(json!({ "_delisted": true }));
-        }
-        Ok(entry.get("data").cloned().unwrap_or_else(|| json!({ "_delisted": true })))
-    }
-
-    #[allow(dead_code)]
-    async fn fetch_steamspy_appdetails(&self, app_id: u64) -> Result<Value> {
-        let url = format!("https://steamspy.com/api.php?request=appdetails&appid={}", app_id);
-        let (status, body) = self.get_text_with_retry(&url, 2).await?;
-        if status != 200 {
-            return Err(anyhow!("HTTP {}", status));
-        }
-        let data: Value = serde_json::from_str(&body)?;
-        Ok(data)
-    }
-
     async fn fetch_reviews_summary(&self, app_id: u64) -> Result<Value> {
         let url = format!(
             "https://store.steampowered.com/appreviews/{}?json=1&language=all&purchase_type=all&num_per_page=0",
@@ -1122,36 +1104,6 @@ impl LibraryEnricher {
         }
         let data: Value = serde_json::from_str(&body)?;
         Ok(data.get("query_summary").cloned().unwrap_or_else(|| json!({})))
-    }
-
-    #[allow(dead_code)]
-    async fn fetch_player_achievements(
-        &self,
-        steam_id64: &str,
-        api_key: &str,
-        app_id: u64,
-    ) -> Result<Value> {
-        let url = format!(
-            "https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?key={}&steamid={}&appid={}&format=json",
-            urlencoding::encode(api_key),
-            urlencoding::encode(steam_id64),
-            app_id
-        );
-        let (status, body) = self.get_text_with_retry(&url, 1).await?;
-        if status != 200 {
-            return Ok(json!({ "total": 0, "unlocked": 0 }));
-        }
-        let data: Value = serde_json::from_str(&body)?;
-        let achs = data
-            .pointer("/playerstats/achievements")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let unlocked = achs
-            .iter()
-            .filter(|a| a.get("achieved").and_then(|v| v.as_i64()) == Some(1))
-            .count();
-        Ok(json!({ "total": achs.len(), "unlocked": unlocked }))
     }
 
     /// Zero-config, 100% keyless authoritative game metadata enricher:
@@ -1248,7 +1200,7 @@ impl LibraryEnricher {
                         .header("Accept", "application/sparql-results+json")
                         .header(
                             "User-Agent",
-                            "SteamCate/1.0 (https://github.com/steam-cate; desktop Steam organizer)",
+                            "SteamFolio/1.1 (https://github.com/oXnMe/steamfolio; desktop Steam organizer)",
                         )
                         .form(&[("query", sparql.as_str())])
                         .send()
@@ -1267,7 +1219,7 @@ impl LibraryEnricher {
                                 last_err = Some(format!(
                                     "Wikidata SPARQL 返回 HTTP {}: {}",
                                     status,
-                                    &text[..text.len().min(120)]
+                                    truncate_utf8(&text, 120)
                                 ));
                                 break;
                             }
@@ -1679,7 +1631,7 @@ impl LibraryEnricher {
             return Err(anyhow!(
                 "Twitch OAuth 认证失败 (HTTP {}): {}",
                 status,
-                &text[..text.len().min(180)]
+                truncate_utf8(&text, 180)
             ));
         }
         let data: Value = serde_json::from_str(&text)?;
@@ -1791,7 +1743,7 @@ impl LibraryEnricher {
                         warnings.push(format!(
                             "IGDB external_games 返回 HTTP {}: {}",
                             status,
-                            &text[..text.len().min(120)]
+                            truncate_utf8(&text, 120)
                         ));
                     }
                 }
@@ -1879,7 +1831,7 @@ impl LibraryEnricher {
                         warnings.push(format!(
                             "IGDB games 返回 HTTP {}: {}",
                             status,
-                            &text[..text.len().min(120)]
+                            truncate_utf8(&text, 120)
                         ));
                     }
                 }
@@ -2028,7 +1980,7 @@ impl LibraryEnricher {
                         warnings.push(format!(
                             "AI 接口返回 HTTP {}: {}",
                             status,
-                            &text[..text.len().min(160)]
+                            truncate_utf8(&text, 160)
                         ));
                         continue;
                     }
@@ -2072,7 +2024,11 @@ impl LibraryEnricher {
                         }
                     }
                 }
-                Err(e) => warnings.push(format!("AI 批次 {} 请求失败: {}", b_idx + 1, e)),
+                Err(e) => warnings.push(format!(
+                    "AI 批次 {} 请求失败: {}",
+                    b_idx + 1,
+                    format_reqwest_error(&e, &ai_config.api_key)
+                )),
             }
         }
 
@@ -2130,7 +2086,7 @@ async fn fetch_store_browse_batch(
                 }
                 let text = resp.text().await.unwrap_or_default();
                 if status != 200 {
-                    return Err(anyhow!("HTTP {}: {}", status, &text[..text.len().min(160)]));
+                    return Err(anyhow!("HTTP {}: {}", status, truncate_utf8(&text, 160)));
                 }
                 let parsed: Value = serde_json::from_str(&text)?;
                 let items = parsed

@@ -433,7 +433,7 @@ pub struct McpConfig {
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
-            http_enabled: true,
+            http_enabled: false,
             http_port: 27918,
         }
     }

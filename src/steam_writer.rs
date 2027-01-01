@@ -204,7 +204,17 @@ impl SteamCollectionWriter {
 
         let mut raw_entries: Vec<Value> = if self.cloud_path.exists() {
             let text = fs::read_to_string(&self.cloud_path)?;
-            serde_json::from_str(&text).unwrap_or_default()
+            if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&text).map_err(|e| {
+                    anyhow!(
+                        "写入前检测到 {} 内容损坏（无法解析 JSON: {}），已中止写入以保护原有收藏夹。",
+                        self.cloud_path.display(),
+                        e
+                    )
+                })?
+            }
         } else {
             if let Some(parent) = self.cloud_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -499,14 +509,24 @@ impl SteamCollectionWriter {
                 "检测到 Steam 客户端正在运行！请先退出 Steam 再执行回滚（或开启强制模式）。"
             ));
         }
-        let bak_dir = self.backup_dir.join(backup_id);
+        let trimmed_id = backup_id.trim();
+        if trimmed_id.is_empty()
+            || trimmed_id == "."
+            || trimmed_id == ".."
+            || trimmed_id.contains('/')
+            || trimmed_id.contains('\\')
+            || trimmed_id.contains("..")
+        {
+            return Err(anyhow!("非法的备份 ID: {}", backup_id));
+        }
+        let bak_dir = self.backup_dir.join(trimmed_id);
         let bak_ns1 = bak_dir.join("cloud-storage-namespace-1.json");
         let bak_ns3 = bak_dir.join("cloud-storage-namespace-3.json");
         if !bak_ns1.exists() && !bak_ns3.exists() {
             return Err(anyhow!("备份文件不存在: {}", bak_dir.display()));
         }
 
-        let _ = self.create_backup("pre_rollback", &json!({ "restoring_from": backup_id }));
+        self.create_backup("pre_rollback", &json!({ "restoring_from": trimmed_id }))?;
 
         if let Some(parent) = self.cloud_path.parent() {
             fs::create_dir_all(parent)?;
@@ -521,7 +541,7 @@ impl SteamCollectionWriter {
             fs::copy(&bak_ns1, &tmp)?;
             fs::rename(&tmp, &self.cloud_path)?;
             if sync_to_cloud && !changed_ns1.is_empty() {
-                let _ = append_modified_keys(&self.cloud_ns1_modified_path, &changed_ns1);
+                append_modified_keys(&self.cloud_ns1_modified_path, &changed_ns1)?;
             }
         }
         if bak_ns3.exists() {
@@ -534,7 +554,7 @@ impl SteamCollectionWriter {
             fs::copy(&bak_ns3, &tmp)?;
             fs::rename(&tmp, &self.cloud_ns3_path)?;
             if sync_to_cloud && !changed_ns3.is_empty() {
-                let _ = append_modified_keys(&self.cloud_ns3_modified_path, &changed_ns3);
+                append_modified_keys(&self.cloud_ns3_modified_path, &changed_ns3)?;
             }
         }
 
@@ -867,7 +887,17 @@ impl SteamCollectionWriter {
 
         let mut raw_entries: Vec<Value> = if self.cloud_ns3_path.exists() {
             let text = fs::read_to_string(&self.cloud_ns3_path)?;
-            serde_json::from_str(&text).unwrap_or_default()
+            if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&text).map_err(|e| {
+                    anyhow!(
+                        "写入前检测到 {} 内容损坏（无法解析 JSON: {}），已中止写入以保护原有自定义排序名。",
+                        self.cloud_ns3_path.display(),
+                        e
+                    )
+                })?
+            }
         } else {
             Vec::new()
         };
@@ -1394,8 +1424,8 @@ pub fn format_backup_timestamp(raw: &str) -> String {
         return String::new();
     }
     let replaced = trimmed.replace('T', " ");
-    // Strip trailing fractional seconds or timezone suffix if present after HH:MM:SS
-    if replaced.len() >= 19 && replaced.as_bytes()[10] == b' ' {
+    // Strip trailing fractional seconds or timezone suffix if present after HH:MM:SS (UTF-8 safe)
+    if replaced.is_ascii() && replaced.len() >= 19 && replaced.as_bytes()[10] == b' ' {
         replaced[..19].to_string()
     } else {
         replaced

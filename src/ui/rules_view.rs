@@ -205,9 +205,7 @@ impl SteamFolioApp {
                 );
                 let slot = match lang {
                     crate::i18n::UiLang::ZhCn => slot_raw,
-                    crate::i18n::UiLang::ZhTw => slot_raw
-                        .replace("置顶", "置頂")
-                        .replace("沉底", "沉底"),
+                    crate::i18n::UiLang::ZhTw => slot_raw.replace("置顶", "置頂"),
                     crate::i18n::UiLang::En => slot_raw
                         .replace("#置顶", "#Pin")
                         .replace("~沉底", "~Sink"),
